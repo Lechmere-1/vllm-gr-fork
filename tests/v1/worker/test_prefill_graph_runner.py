@@ -1130,7 +1130,13 @@ def test_fatal_prefill_capture_error_reaches_worker_startup(
     from types import SimpleNamespace
     from unittest.mock import Mock
 
+    # Native imports evaluate Stream type annotations; load them before the
+    # capture-only stream constructor is replaced with a test function.
+    from vllm.v1.worker.gpu_model_runner import GPUModelRunner
+
+    from vllm_gr.config import GRConfig
     from vllm_gr.v1.worker.cuda.v1 import gpu_model_runner_patch as patch
+    from vllm_gr.v1.worker.cuda.v1 import model_runner as concrete
 
     stream = SimpleNamespace(wait_stream=lambda _other: None)
     monkeypatch.setattr(patch, "is_prefill_graph_enabled", lambda runner=None: True)
@@ -1153,11 +1159,6 @@ def test_fatal_prefill_capture_error_reaches_worker_startup(
     assert not getattr(runner, "_prefill_graphs_captured", False)
 
     events: list[str] = []
-
-    from vllm.v1.worker.gpu_model_runner import GPUModelRunner
-
-    from vllm_gr.config import GRConfig
-    from vllm_gr.v1.worker.cuda.v1 import model_runner as concrete
 
     monkeypatch.setattr(GPUModelRunner, "capture_model", lambda self: events.append("native"))
     monkeypatch.setattr(

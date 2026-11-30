@@ -559,10 +559,15 @@ class NPUPrefillGraphRunner(BasePrefillGraphRunner):
         # reading it, so the copy is ordered before the replay's reads.
         live_bt = meta.block_table
         bt_buf = buf.block_table_buf
-        if bt_buf is None or live_bt.shape[1] > bt_buf.shape[1]:
+        if (
+            bt_buf is None
+            or live_bt.ndim != 2
+            or not len(kvlen_list) <= live_bt.shape[0] <= bt_buf.shape[0]
+            or live_bt.shape[1] > bt_buf.shape[1]
+        ):
             logger.warning(
-                "NPU prefill graph replay: block table shape %s exceeds the "
-                "staged buffer; falling back to eager prefill.",
+                "NPU prefill graph replay: block table shape %s is incompatible "
+                "with the batch or staged buffer; falling back to eager prefill.",
                 tuple(live_bt.shape),
             )
             return None

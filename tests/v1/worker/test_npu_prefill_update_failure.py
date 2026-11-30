@@ -105,7 +105,8 @@ class _ForwardCase:
 
 @pytest.fixture
 def backend(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
-    return load_backend(monkeypatch)
+    module: ModuleType = load_backend(monkeypatch)
+    return module
 
 
 @pytest.fixture
@@ -270,3 +271,63 @@ def test_failure_state_belongs_to_the_runner_instance(case: _ForwardCase) -> Non
 
 
 pytestmark = pytest.mark.cpu_test
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize("shape", [(8,), (1, 4), (9, 4), (2, 4, 1)])
+def test_invalid_live_block_table_falls_back_before_staging(
+    case: _ForwardCase, shape: tuple[int, ...]
+) -> None:
+    case.metadata.block_table = torch.zeros(shape, dtype=torch.int32, device="cpu")
+    assert case.run() is case.native.return_value
+    case.graph.replay.assert_not_called()
+    assert not case.cache.api.events and not case.cache.api.calls
+    assert case.runner._task_update_error is None
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize(("batch", "bucket", "fallback"), [(1, 128, False), (4, 512, True)])
+def test_cached_prefill_padding_checks_block_table_capacity_before_update(
+    case: _ForwardCase, batch: int, bucket: int, fallback: bool
+) -> None:
+    module = importlib.import_module("vllm_gr.v1.worker.npu.npu_prefill_graph_runner")
+    total = batch * 116
+    req_ids = [str(row) for row in range(batch)]
+    case.owner.input_batch = SimpleNamespace(
+        req_id_to_index={req_id: row for row, req_id in enumerate(req_ids)},
+        num_computed_tokens_cpu=[8064] * batch,
+        num_prompt_tokens=[8180] * batch,
+    )
+    case.owner._current_scheduler_output = SimpleNamespace(
+        num_scheduled_tokens={req_id: 116 for req_id in req_ids}, total_num_scheduled_tokens=total
+    )
+    case.runner = module.NPUPrefillGraphRunner(case.owner, buckets=[bucket])
+    case.owner._prefill_graph_runner = case.runner
+    case.runner._update_stream = case.cache.update_stream
+    case.metadata.query_start_loc_cpu = [row * 116 for row in range(batch + 1)]
+    case.metadata.seq_lens_cpu = [8180] * batch
+    case.metadata.num_reqs = batch
+    case.metadata.num_actual_tokens = total
+    case.metadata.block_table = torch.zeros((batch, 64), dtype=torch.int32, device="cpu")
+    case.metadata.slot_mapping = torch.arange(total, dtype=torch.int64, device="cpu")
+    for task in case.cache.entry.layers:
+        task.block_size = 128
+    buffer = case.runner.buffers[bucket]
+    buffer.block_table_buf = torch.zeros((8, 64), dtype=torch.int32, device="cpu")
+    buffer.captured_graphs[1] = case.graph
+    buffer.output_bufs[1] = case.output
+    case.runner.entries[bucket] = case.cache.entry
+    inputs = torch.arange(total, dtype=torch.int32, device="cpu")
+    result = case.forward(case.owner, total, input_ids=inputs, positions=inputs.clone())
+    if fallback:
+        assert result is case.native.return_value
+        assert case.cache.api.events == []
+        assert case.cache.api.calls == []
+        case.native.assert_called_once()
+        case.graph.replay.assert_not_called()
+    else:
+        assert result is case.output
+        assert len(case.cache.api.calls) == len(case.cache.entry.layers)
+        case.graph.replay.assert_called_once()
+        case.native.assert_not_called()
+    assert case.runner._task_update_error is None

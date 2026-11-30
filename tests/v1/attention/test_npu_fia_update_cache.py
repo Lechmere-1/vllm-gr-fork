@@ -15,7 +15,8 @@ from tests.helpers.npu_fia_cache import CacheHarness, load_backend
 
 @pytest.fixture
 def backend(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
-    return load_backend(monkeypatch)
+    module: ModuleType = load_backend(monkeypatch)
+    return module
 
 
 @pytest.fixture
@@ -203,3 +204,74 @@ def test_recapture_invalidates_cache_and_restores_capture_state(
 
 
 pytestmark = pytest.mark.cpu_test
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize(("kvlen", "allowed"), [(8192, True), (8193, False), (8228, False)])
+def test_block_table_must_cover_declared_kv_lengths(
+    cache: CacheHarness, kvlen: int, allowed: bool
+) -> None:
+    cache.block_table = torch.zeros((4, 64), dtype=torch.int32, device="cpu")
+    for task in cache.entry.layers:
+        task.block_size = 128
+    cache.qlen = [116, 232, 348, 512]
+    cache.kvlen = [8180, 8180, 8180, kvlen]
+    assert cache.update() is allowed
+    if allowed:
+        assert len(cache.api.calls) == len(cache.entry.layers)
+    else:
+        assert cache.api.events == []
+        assert cache.api.calls == []
+        assert cache.entry._last_update_signature is None
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize("shape", [(), (4,), (1, 4), (2, 4, 1)])
+def test_block_table_requires_one_row_per_request(
+    cache: CacheHarness, shape: tuple[int, ...]
+) -> None:
+    cache.assert_full_update()
+    cache.block_table = torch.zeros(shape, dtype=torch.int32, device="cpu")
+    assert cache.update() is False
+    assert not cache.api.events and not cache.api.calls
+    assert cache.entry._last_update_signature is None
+
+
+@pytest.mark.l1
+def test_workspace_bound_can_be_smaller_than_block_capacity(cache: CacheHarness) -> None:
+    cache.entry.max_kvlen = 8100
+    cache.block_table = torch.zeros((2, 64), dtype=torch.int32, device="cpu")
+    for task in cache.entry.layers:
+        task.block_size = 128
+    cache.kvlen = [8, 8100]
+    cache.assert_full_update()
+    cache.kvlen[-1] = 8101
+    assert cache.update() is False
+    assert not cache.api.events and not cache.api.calls
+    assert cache.entry._last_update_signature is None
+
+
+@pytest.mark.l1
+def test_later_layer_can_reject_before_any_update(cache: CacheHarness) -> None:
+    first, second = cache.entry.layers
+    first.block_size, second.block_size = 128, 64
+    cache.block_table = torch.zeros((2, 2), dtype=torch.int32, device="cpu")
+    cache.kvlen = [8, 129]
+    assert cache.update() is False
+    assert not cache.api.events and not cache.api.calls
+
+
+@pytest.mark.l1
+def test_rejected_padded_extent_invalidates_previous_update(cache: CacheHarness) -> None:
+    cache.block_table = torch.zeros((4, 64), dtype=torch.int32, device="cpu")
+    for task in cache.entry.layers:
+        task.block_size = 128
+    cache.kvlen = [8, 8192]
+    cache.assert_full_update()
+    cache.kvlen[-1] = 8228
+    assert cache.update() is False
+    assert cache.api.events == []
+    assert cache.api.calls == []
+    assert cache.entry._last_update_signature is None
+    cache.kvlen[-1] = 8192
+    cache.assert_full_update()

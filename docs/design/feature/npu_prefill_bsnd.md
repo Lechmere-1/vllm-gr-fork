@@ -42,6 +42,7 @@ buffers is replaced, replay raises a `RuntimeError` with `recapture is required`
 | All prompts fully scheduled, zero computed tokens, batch shape matches a ready BSND capture | Replay BSND and compact the real outputs. |
 | A prefix-cache hit introduces history, no shape fits, or the batch carries `intermediate_tensors`, `inputs_embeds` or extra model kwargs | Skip BSND and try the TND graph or native Prefill. |
 | A required per-call tensor is missing, its dimensions are incompatible, or token counts do not fit the capture | Fall through to TND. |
+| A TND replay has an incompatible block-table shape, or a padded KV length exceeds the captured workspace limit or any layer's page capacity | Decline before task updates and use native Prefill. |
 | The captured-buffer identity check fails, or the capture itself fails on an eligible backend | Propagate the error. |
 
 Every attention group must use the Beam/CUSTOM metadata builder for Beam
