@@ -53,6 +53,17 @@ retained width and then use cascade reorder. Two winners with the same parent
 inherit the same suffix so far and can append distinct tokens at the next
 step; both still read the request's paged prompt KV.
 
+If the same-step fast path is unavailable before dispatch, the worker delegates
+to the session's reorder dispatcher. In `xllm` mode, the dispatcher still calls
+`select_unshared_kv` for full-width parents sorted by source beam. It uses
+cascade reorder for sub-width or unsorted parents.
+
+If a native reorder raises, the worker propagates the error without retrying or
+advancing the affected sessions' `decode_step`. The call may already have
+modified KV in some requests or layers. Decision buffers and the worker-side
+step counter have already been updated, so the affected execution cannot safely
+resume.
+
 ### Candidate selection
 
 In the default full-vocabulary mode, each parent row is normalized in FP32 over

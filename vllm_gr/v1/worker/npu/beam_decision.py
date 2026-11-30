@@ -17,9 +17,6 @@ from __future__ import annotations
 from typing import Any
 
 import torch
-from vllm.logger import init_logger
-
-logger = init_logger(__name__)
 
 # Kernel tiling constraint: beam_search_rec_final_select requires result_width
 # to be a multiple of 32 (verified on device; see ops/npu/beam_ops.py ABI notes).
@@ -53,36 +50,35 @@ def _reorder_kv_same_step(
     # GPU-debug parity runs) go straight to the dispatcher fallback instead of
     # raising through the ACL layer first.
     if beam_index.numel() == pool_beam_width and str(beam_index.device.type) == "npu":
-        try:
-            from vllm_gr.ops.npu import beam_ops
+        from vllm_gr.ops.npu import beam_ops
 
-            if beam_ops.is_available():
-                # Reuse the persistent block-table buffer filled by this
-                # step's execute_model (fixed address, slot already current).
-                block_table = getattr(context, "xllm_block_table_buf", None)
-                if block_table is None:
-                    block_table = torch.tensor(
-                        [session.slot], dtype=torch.int32, device=beam_index.device
-                    )
-                else:
-                    block_table = block_table[session.slot : session.slot + 1]
-                beam_ops.select_unshared_kv(
-                    beam_index.contiguous(),
-                    [p.unshared_key for p in pools],
-                    [p.unshared_value for p in pools],
-                    block_table,
-                    group_token_num.contiguous(),
-                    step + 1,
-                    pool_beam_width,
-                    len(pools),
+        if beam_ops.is_available():
+            # Reuse the persistent block-table buffer filled by this
+            # step's execute_model (fixed address, slot already current).
+            block_table = getattr(context, "xllm_block_table_buf", None)
+            if block_table is None:
+                block_table = torch.tensor(
+                    [session.slot], dtype=torch.int32, device=beam_index.device
                 )
-                state.decode_step += 1
-                return
-        except Exception as exc:  # pragma: no cover - defensive fallback
-            logger.warning("vllm-gr fused same-step KV reorder failed: %s; fallback", exc)
+            else:
+                block_table = block_table[session.slot : session.slot + 1]
+            # The native operator updates KV in place. A raised error may
+            # follow partial writes, so retrying against these pools is unsafe.
+            beam_ops.select_unshared_kv(
+                beam_index.contiguous(),
+                [p.unshared_key for p in pools],
+                [p.unshared_value for p in pools],
+                block_table,
+                group_token_num.contiguous(),
+                step + 1,
+                pool_beam_width,
+                len(pools),
+            )
+            state.decode_step += 1
+            return
 
-    # Sub-width pools / CPU hosts / op-unavailable: the dispatcher picks the
-    # cascade kernel (arbitrary widths) and step_complete advances decode_step.
+    # step_complete dispatches according to decode mode and parent layout,
+    # and advances decode_step after a successful reorder.
     # Runner-owned pools, aux buffers, and device pointer tables were created
     # and validated together with this persistent context.  Avoid rescanning
     # every K/V layer between BeamSearchGroup and SelectUnsharedKV.
@@ -109,41 +105,37 @@ def _reorder_kv_batch_same_step(
     if tuple(beam_index.shape) != expected or tuple(group_token_num.shape) != expected:
         raise RuntimeError("NPU Beam batch reorder tensors have an invalid shape")
 
-    if str(beam_index.device.type) == "npu":
-        try:
-            from vllm_gr.ops.npu import beam_ops
+    pool_beam_width = pools[0].unshared_key.shape[1]
+    if beam_width == pool_beam_width and str(beam_index.device.type) == "npu":
+        from vllm_gr.ops.npu import beam_ops
 
-            if beam_ops.is_available():
-                block_table = getattr(context, "xllm_block_table_buf", None)
-                if block_table is None:
-                    block_table = torch.tensor(
-                        [item.slot for item in sessions],
-                        dtype=torch.int32,
-                        device=beam_index.device,
-                    )
-                else:
-                    block_table = block_table[:batch]
-                # xllm consumes all B*W local parents and B pool slots in one
-                # call. Per-request calls do not preserve its batch geometry
-                # for a non-zero pool slot.
-                beam_ops.select_unshared_kv(
-                    beam_index.reshape(-1).contiguous(),
-                    [pool.unshared_key for pool in pools],
-                    [pool.unshared_value for pool in pools],
-                    block_table,
-                    group_token_num.reshape(-1).contiguous(),
-                    step + 1,
-                    beam_width,
-                    len(pools),
+        if beam_ops.is_available():
+            block_table = getattr(context, "xllm_block_table_buf", None)
+            if block_table is None:
+                block_table = torch.tensor(
+                    [item.slot for item in sessions],
+                    dtype=torch.int32,
+                    device=beam_index.device,
                 )
-                for item in sessions:
-                    item._state.decode_step += 1
-                return
-        except Exception as exc:  # pragma: no cover - defensive fallback
-            logger.warning(
-                "vllm-gr fused batch same-step KV reorder failed: %s; fallback",
-                exc,
+            else:
+                block_table = block_table[:batch]
+            # xllm consumes all B*W local parents and B pool slots in one
+            # call. Per-request calls do not preserve its batch geometry
+            # for a non-zero pool slot. Do not retry a failed in-place call:
+            # some requests or layers may already have been reordered.
+            beam_ops.select_unshared_kv(
+                beam_index.reshape(-1).contiguous(),
+                [pool.unshared_key for pool in pools],
+                [pool.unshared_value for pool in pools],
+                block_table,
+                group_token_num.reshape(-1).contiguous(),
+                step + 1,
+                beam_width,
+                len(pools),
             )
+            for item in sessions:
+                item._state.decode_step += 1
+            return
 
     for row, item in enumerate(sessions):
         _reorder_kv_same_step(item, beam_index[row], group_token_num[row])
