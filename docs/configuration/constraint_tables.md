@@ -12,6 +12,13 @@ to convert each catalog into a triples JSON file. The examples below use a
 trusted local OneRec snapshot. When using a remote model ID, specify its
 revision with `--revision`.
 
+For the offline Ascend example, pass a triples JSON file with `--catalog`.
+To generate `video_constraint_triples.json` after checkout, follow
+[Prepare the OneRec video task catalog](../../examples/offline_inference/beam_search/README.md#prepare-the-onerec-video-task-catalog).
+For a quick check, use the
+[two-SID sample](../../examples/offline_inference/beam_search/README.md#small-catalog-example).
+With `--constraint-backend npu` alone, the example searches the full vocabulary.
+
 Build the table with the same model snapshot and tokenizer you will use for
 inference. The engine checks the tokenizer digest when it loads the artifact.
 
