@@ -209,8 +209,8 @@ def select_unshared_kv(
         )
     return custom_ops.select_unshared_kv(
         beam_index,
-        list(pools_k),
-        list(pools_v),
+        pools_k if isinstance(pools_k, list) else list(pools_k),
+        pools_v if isinstance(pools_v, list) else list(pools_v),
         block_table,
         group_token_num,
         decode_step_1based,

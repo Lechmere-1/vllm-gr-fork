@@ -10,9 +10,9 @@ width to a native in-place reorder with a different physical stride.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from copy import copy
-from typing import Any
+from typing import Any, cast
 
 import torch
 
@@ -227,7 +227,14 @@ class DynamicBeamState:
     order, while final winners remain in descending cumulative score order.
     """
 
-    def __init__(self, context: Any, batch_size: int, max_decode_steps: int) -> None:
+    def __init__(
+        self,
+        context: Any,
+        batch_size: int,
+        max_decode_steps: int,
+        *,
+        kv_reorder: Callable[..., None] | None = None,
+    ) -> None:
         self.context = context
         self.batch_size = _positive_int("batch_size", batch_size)
         self.max_decode_steps = _positive_int("max_decode_steps", max_decode_steps)
@@ -236,6 +243,11 @@ class DynamicBeamState:
         if self.max_decode_steps > context.max_decode_steps:
             raise ValueError("Beam history exceeds the context Decode capacity")
         self.device = context.pools[0].unshared_key.device
+        # The default retains the shared/CUDA gather path. A platform can
+        # specialize KV movement without changing candidate selection.
+        self._kv_reorder: Callable[..., None] = (
+            cast(Callable[..., None], reorder_stage_kv) if kv_reorder is None else kv_reorder
+        )
         self.current_width = 0
         self.num_generated_tokens = 0
         self.sequence: torch.Tensor | None = None
@@ -374,7 +386,7 @@ class DynamicBeamState:
         parent_history[:, :, stage_index].copy_(parents.to(torch.int32))
 
         if not is_last:
-            reorder_stage_kv(
+            self._kv_reorder(
                 self.context, input_width, output_width, parents, history_steps=stage_index
             )
         self.sequence = sequence
