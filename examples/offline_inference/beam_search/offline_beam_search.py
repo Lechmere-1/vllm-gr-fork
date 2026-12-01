@@ -908,14 +908,22 @@ def run(args: argparse.Namespace, artifact_path: Path | None = None) -> None:
 
 def main(*, quickstart: bool = False) -> None:
     args = parse_args(quickstart=True) if quickstart else parse_args()
-    paths = [args.model]
-    if args.prompt is not None:
-        paths.append(args.prompt)
-    if args.catalog is not None and not args.enable_thinking:
-        paths.append(args.catalog)
-    for path in paths:
-        if not path.exists():
+    for path in (args.model, args.prompt):
+        if path is not None and not path.exists():
             raise FileNotFoundError(path)
+    if args.catalog is not None and not args.enable_thinking and not args.catalog.exists():
+        if args.constraint_backend == "npu":
+            raise FileNotFoundError(
+                f"Constraint triples JSON not found: {args.catalog}. "
+                "video_constraint_triples.json is generated from your catalog or dataset; "
+                "it is not bundled with the repository. "
+                "See examples/offline_inference/beam_search/README.md "
+                "(Prepare the OneRec video task catalog) for download and generation "
+                "commands, or use tools/constraints/build_constraint_triples.py "
+                "with your own SID catalog. Pass the generated JSON with --catalog. "
+                "The request has not started; it will not fall back to unconstrained Beam."
+            )
+        raise FileNotFoundError(args.catalog)
     if args.batch_size <= 0:
         raise ValueError("--batch-size must be positive")
     if args.constraint_backend == "npu":
