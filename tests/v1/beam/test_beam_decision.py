@@ -102,6 +102,75 @@ def test_npu_n2_group_receives_two_slot_history(monkeypatch: pytest.MonkeyPatch)
     assert seen_shape == (1, width, 2)
 
 
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+@pytest.mark.parametrize("batch", [1, 4])  # type: ignore[misc]
+def test_npu_small_group_persists_repaired_history(
+    monkeypatch: pytest.MonkeyPatch, batch: int
+) -> None:
+    from vllm_gr.ops.npu import beam_ops
+    from vllm_gr.ops.onerec_decode import _beam_search_group_torch
+
+    width = 2
+    sentinel = -1234567
+    context = _make_context(max_batch=batch, max_beams=width, max_decode_steps=4)
+    sessions = tuple(_make_session(context, f"seq-{i}") for i in range(batch))
+    for session in sessions:
+        session.begin_session(beam_width=width, prefix_len=8)
+    group = SimpleNamespace(context=context, sessions=sessions, beam_width=width)
+    bufs = context.decision
+    bufs.sequence.fill_(sentinel)
+    bufs.sequence[:, :, 0].copy_(torch.arange(batch * width).reshape(batch, width))
+    bufs.worker_decode_steps = 1
+    candidates = torch.arange(100, 100 + batch * width**2, dtype=torch.int32).reshape(-1, width)
+    probabilities = -torch.arange(1, width**2 + 1, dtype=torch.float32).reshape(width, width)
+    probabilities = probabilities.repeat(batch, 1) / 16
+    expected_scores = bufs.beam_scores.clone()
+    expected_history = bufs.sequence.clone()
+    calls = []
+
+    def native(*args: Any) -> Any:
+        scores, tokens, probs, history, step, top_k = args
+        assert history.shape == (batch, width, step + 1)
+        assert history.is_contiguous()
+        calls.append(step)
+        result = _beam_search_group_torch(scores, tokens, probs, history, step, top_k)
+        # Emulate the native defect without changing tokens, parents or scores.
+        result[4][:, :, step].fill_(sentinel)
+        return result
+
+    monkeypatch.setattr(beam_ops, "_custom_ops", lambda: SimpleNamespace(beam_search_group=native))
+    for step in (1, 2):
+        for session in sessions:
+            session._state.is_last_step = step == 2
+        expected = _beam_search_group_torch(
+            expected_scores.reshape(-1, 1),
+            candidates + step * 100,
+            probabilities * step,
+            expected_history[:, :, : step + 1].contiguous(),
+            step,
+            width,
+        )
+        result = beam_decision._run_npu_decision(
+            group, candidates + step * 100, probabilities * step, step == 2, width
+        )
+        assert result is not None
+        expected_scores = expected[2]
+        expected_history[:, :, : step + 1].copy_(expected[4])
+        for name, value in zip(
+            ("out_token_ids", "out_token_index", "out_log_probs", "out_sequence"),
+            (expected[0], expected[1], expected[2], expected[4]),
+            strict=True,
+        ):
+            torch.testing.assert_close(result[name], value, rtol=0, atol=0)
+        torch.testing.assert_close(bufs.sequence, expected_history, rtol=0, atol=0)
+        torch.testing.assert_close(bufs.beam_scores, expected_scores, rtol=0, atol=0)
+        offsets = width * torch.arange(batch, dtype=torch.int32).unsqueeze(1)
+        torch.testing.assert_close(bufs.group_token_num, expected[3] - offsets, rtol=0, atol=0)
+        assert bufs.worker_decode_steps == step + 1
+    assert calls == [1, 2]
+
+
 def test_result_width_decouples_from_max_decode_steps() -> None:
     """Explicit result_width metadata overrides; absent → beam width."""
     context = _make_context()

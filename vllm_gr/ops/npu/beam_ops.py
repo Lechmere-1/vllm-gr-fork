@@ -250,7 +250,7 @@ def beam_search_group(
             "NPU beam_search_group is unavailable "
             f"({unavailable_reason()}); use the Torch implementation instead"
         )
-    return custom_ops.beam_search_group(
+    out_ids, out_index, out_log_probs, out_prefix, out_sequence = custom_ops.beam_search_group(
         log_probs,
         top_tokens,
         top_probs,
@@ -258,6 +258,18 @@ def beam_search_group(
         current_step,
         top_k,
     )
+    # The xLLM operator on CANN 9.2.0 can miswrite the newest history column
+    # when retaining fewer than four beams (vllm-gr#986).
+    if current_step > 0 and 0 < top_k < 4:
+        history_column = out_sequence[:, :, current_step]
+        history_column.copy_(out_ids.reshape(history_column.shape))
+    elif current_step == 0 and sequence.shape[1] < 8:
+        # The initializer's native copy reads a block of eight int32 values.
+        # Preserve its flat request-head layout using candidates, since the
+        # token output is zero on this legacy path.
+        batch = sequence.shape[0]
+        out_sequence.reshape(-1, out_sequence.shape[-1])[:batch, 0].copy_(top_tokens[:batch, 0])
+    return out_ids, out_index, out_log_probs, out_prefix, out_sequence
 
 
 def beam_search_rec_final_select(
