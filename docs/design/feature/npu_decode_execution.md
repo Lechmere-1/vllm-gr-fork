@@ -64,6 +64,23 @@ modified KV in some requests or layers. Decision buffers and the worker-side
 step counter have already been updated, so the affected execution cannot safely
 resume.
 
+Requests with a smaller result width or an explicit per-parent candidate
+schedule can use `DynamicBeamState` even while successive stages retain 128
+beams. On Ascend, these nonfinal steps can also use the all-layer native
+reorder. Eligibility requires input and output widths of 128, a full physical
+batch with identity request slots, unpacked xllm pools, and homogeneous
+contiguous FP16/BF16 K/V tensors that fit the native copy-buffer geometry.
+The NPU runner validates each layer's physical suffix capacity and layout
+once when binding the session's reorder callback. It keeps the validated K/V
+tensor lists and beam positions for the session. At each nonfinal Decode
+step it checks the current widths, parent tensor and valid history length,
+then uses the identity block table filled by that step's attention execution.
+Other layouts and width changes keep the existing gather.
+Selection, scores and parent histories are unchanged. If an in-place native
+call fails after starting, its error propagates without a gather retry against
+potentially modified KV. The shared state keeps its original gather by default;
+only the NPU runner installs this specialization.
+
 ### Candidate selection
 
 In the default full-vocabulary mode, each parent row is normalized in FP32 over
@@ -185,6 +202,10 @@ python -m pytest tests/v1/engine/test_npu_unconstrained_beam.py \
 The [Ascend attention parity tests](../../../tests/kernels/test_beam_attn_npu_xllm_parity.py)
 compare xllm with cascade; the [binding tests](../../../tests/ops/npu/test_npu_xattention_out_binding.py)
 cover discovery of the optional `vllm_gr_xattention_out_ext` extension.
+The [dynamic KV reorder tests](../../../tests/kernels/test_dynamic_kv_reorder_dispatch_npu.py)
+compare the specialized movement against request-local parent gathers for
+multiple layers, B1/B4, duplicate parents and FP16/BF16. Host and device tests
+also cover fallback eligibility and errors after partial native writes.
 
 ## Optional XAttention output binding
 
@@ -244,3 +265,4 @@ intended request geometry and catalog.
 | [Cascade attention](../../../vllm_gr/v1/attention/backends/beam_attn_npu.py) | Computes separate prefix and suffix contributions. |
 | [Ascend stage runner](../../../vllm_gr/v1/worker/npu/npu_beam_stage_runner.py) | Expands requests into beam rows and selects candidates. |
 | [KV reorder dispatcher](../../../vllm_gr/v1/beam/reorder.py) | Checks the decode mode and parent layout to choose fused or cascade reorder. |
+| [NPU dynamic-state KV reorder](../../../vllm_gr/v1/worker/npu/dynamic_kv_reorder.py) | Specializes eligible fixed-width dynamic-state steps and preserves the gather fallback. |

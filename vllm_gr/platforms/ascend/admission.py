@@ -25,11 +25,12 @@ if TYPE_CHECKING:
 # Full-vocabulary Beam has its own validated horizon. SID projection and
 # Constraint Table generation retain their independent three-stage contract.
 NPU_UNCONSTRAINED_MAX_GENERATED_TOKENS = 6
-_NPU_KV_REORDER_BUFFER_BYTES = 95 * 1024
 
 
 def _validate_extended_unconstrained_kv_capacity(limits: BeamLimits, capacity: int) -> None:
     """Keep newly admitted suffixes within the native KV reorder buffer."""
+    from vllm_gr.ops.npu.kv_reorder_layout import fits_select_unshared_kv_tile
+
     heads, head_size = limits.local_kv_heads, limits.head_size
     if heads is None or head_size is None:
         raise ValueError(
@@ -37,13 +38,7 @@ def _validate_extended_unconstrained_kv_capacity(limits: BeamLimits, capacity: i
         )
     if type(heads) is not int or heads < 1 or type(head_size) is not int or head_size < 1:
         raise ValueError("NPU unconstrained beam_search requires positive integer KV-head geometry")
-    # SelectUnsharedKV divides its 95 KiB region by head size when tiling,
-    # but copies the full configured suffix for every selected head. FP16
-    # and BF16 both occupy two bytes. Check pool capacity even for shorter
-    # requests; request.max_tokens does not change the physical KV stride.
-    tile_heads = _NPU_KV_REORDER_BUFFER_BYTES // 2 // head_size
-    copy_bytes = min(heads, tile_heads) * capacity * head_size * 2
-    if tile_heads == 0 or copy_bytes > _NPU_KV_REORDER_BUFFER_BYTES:
+    if not fits_select_unshared_kv_tile(heads, capacity, head_size):
         raise ValueError(
             "NPU unconstrained beam_search configured KV suffix exceeds "
             "the SelectUnsharedKV 95 KiB buffer; reduce beam.max_decode_steps "

@@ -229,10 +229,20 @@ class NPUEagerBeamStageRunner:
             attention_batch = NPUBeamExecutionBatch(execution, sessions)
             if self._uses_dynamic_state(plan):
                 from vllm_gr.v1.beam.dynamic_width import DynamicBeamState
+                from vllm_gr.v1.worker.npu.dynamic_kv_reorder import (
+                    bind_npu_dynamic_kv_reorder,
+                )
 
                 if self.previous is None or self.previous.kind != "prefill":
                     raise RuntimeError("dynamic NPU Beam state requires the preceding Prefill")
-                dynamic_state = DynamicBeamState(context, execution.batch_size, required_steps)
+                dynamic_state = DynamicBeamState(
+                    context,
+                    execution.batch_size,
+                    required_steps,
+                    kv_reorder=bind_npu_dynamic_kv_reorder(
+                        context, tuple(session.slot for session in sessions)
+                    ),
+                )
                 dynamic_state.initialize(self.prefill_candidates, self.previous.output_width)
             else:
                 width = execution.beam_width
