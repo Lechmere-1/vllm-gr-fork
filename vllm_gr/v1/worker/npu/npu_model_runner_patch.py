@@ -144,6 +144,47 @@ def make_patched_reload_weights(original):
     return make_npu_stage_reload_weights(original)
 
 
+def make_gr_decode_reorder(original: Callable[..., Any]) -> Callable[..., Any]:
+    """Align native Decode rows through the Ascend V1 reorder hook."""
+    marker = "_vllm_gr_npu_decode_reorder_patch"
+    if getattr(original, marker, False):
+        return original
+
+    @wraps(original)
+    def reorder(self: Any, scheduler_output: Any) -> Any:
+        owner = getattr(self, "_gr_npu_stage_runner", None)
+        plan = getattr(owner, "pending_plan", None)
+        if plan is None or plan.execution.kind != "decode":
+            return original(self, scheduler_output)
+
+        # A previous Decode can leave a per-beam sampling view. Native row
+        # reordering and the GR permutation both need the logical batch.
+        if isinstance(self.input_batch, InputBatchProxy):
+            self.input_batch = object.__getattribute__(self.input_batch, "_obj")
+
+        result = original(self, scheduler_output)
+        batch = self.input_batch
+        logical = plan.execution.request_ids
+        physical = tuple(batch.req_ids)
+        if physical == logical:
+            return result
+        if len(physical) != len(logical) or set(physical) != set(logical):
+            from vllm_gr.v1.beam.execution_batch import BeamExecutionContractError
+
+            raise BeamExecutionContractError("NPU Decode request membership changed")
+
+        # Beam winners are request-major. Move native KV pages and computed
+        # lengths with their request before Ascend builds attention metadata.
+        for target, request_id in enumerate(logical):
+            current = batch.req_id_to_index[request_id]
+            if target != current:
+                batch.swap_states(target, current)
+        return result
+
+    setattr(reorder, marker, True)
+    return reorder
+
+
 def make_patched_update_states_npu(_orig_update_states):
     """Keep native request progression logical while forward counts are physical."""
     marker = "_vllm_gr_npu_update_states_patch"

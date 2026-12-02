@@ -313,6 +313,23 @@ The contiguous Beam prefix policy accepts the exact `AscendBeamAttentionImpl`
 class. Other implementations and subclasses retain native allocation policy.
 This guard follows the Ascend backend selected through the native platform seam.
 
+### GR-PATCH-023 — Ascend Beam Decode Row Alignment
+
+Scope: `backend`; backend ID: `ascend`
+
+Owner: `vllm_gr/v1/worker/npu/npu_model_runner_patch.py`
+
+Installer: `vllm_gr.v1.worker.npu.npu_model_runner_patch.make_gr_decode_reorder`
+
+Risk: `high`; process roles: `npu_worker`
+
+The Ascend GR V1 subclass wraps `_may_reorder_batch` so native Decode request
+rows match the Beam session order before the runner prepares attention
+metadata. It removes any previous step's per-beam sampling view for the
+native reorder and moves request state with its KV pages. Input preparation
+rejects a mismatch before committing the native block table. The contract
+tests verify the upstream method signature and the order of these operations.
+
 ## Retired patches
 
 Retired IDs stay in the YAML inventory for traceability. They have no active

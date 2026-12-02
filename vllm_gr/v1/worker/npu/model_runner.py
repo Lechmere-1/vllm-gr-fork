@@ -24,6 +24,7 @@ from .npu_beam_stage_runner import (
 
 class AscendGRModelRunner(NPUModelRunner):
     execute_model = make_patched_execute_model(NPUModelRunner.execute_model)
+    _may_reorder_batch = gr.make_gr_decode_reorder(NPUModelRunner._may_reorder_batch)
     _update_states = gr.make_patched_update_states(NPUModelRunner._update_states)
     _prepare_inputs = gr.make_patched_prepare_inputs(NPUModelRunner._prepare_inputs)
     _model_forward = gr.make_patched_model_forward(NPUModelRunner._model_forward)

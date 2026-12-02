@@ -318,6 +318,22 @@ patches:
   contract: npu-contiguous-prefix-kv-allocation
   removal_condition: Ascend exposes a backend contiguous-KV capability covering GR xllm without a native policy
     bridge
+- id: GR-PATCH-023
+  scope: backend
+  backend_id: ascend
+  owner: vllm_gr/v1/worker/npu/npu_model_runner_patch.py
+  installer: vllm_gr.v1.worker.npu.npu_model_runner_patch.make_gr_decode_reorder
+  activation: AscendGRModelRunner overrides the native batch reorder method for active GR Beam Decode
+  validator_or_test:
+  - tests/contract/test_upstream_patch_contracts.py::test_gpu_model_runner_private_method_contracts
+  - tests/v1/worker/test_npu_model_runner_patch.py::test_npu_reorder_keeps_request_kv_pages_and_positions_together
+  - tests/v1/worker/test_npu_model_runner_patch.py::test_npu_decode_preparation_rejects_wrong_request_order_before_native_call
+  process_roles:
+  - npu_worker
+  target: vllm_ascend.worker.model_runner_v1.NPUModelRunner._may_reorder_batch
+  risk: high
+  contract: npu-beam-decode-row-ownership
+  removal_condition: native Ascend can preserve the Beam session's request order before constructing Decode metadata
 retired_patches:
 - id: GR-PATCH-006
   historical_target: OpenAIServingModels.__init__
