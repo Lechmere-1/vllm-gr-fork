@@ -25,6 +25,12 @@ prompt KV and session-owned suffix KV and writes the new KV. Once the worker
 selects the winners, their parent indices identify the histories needed by the
 next Decode.
 
+When prefix-cache hits differ across requests, Ascend can pack the Prefill
+rows in a different order from the Beam session. The stage runner maps native
+last-token indices back to their request IDs before selecting candidates.
+Before Decode expands the winners, the worker aligns native request rows,
+including their prompt KV block tables and computed lengths, with the session.
+
 ### Attention backend selection
 
 | Path | When it runs | What it does |

@@ -412,6 +412,12 @@ class NPUEagerBeamStageRunner:
         prepared_output = scheduler_output
         prepared_counts = num_scheduled_tokens
         if execution.kind == "decode":
+            # Native preparation commits the current row order to attention
+            # metadata. Stop here if the earlier reorder hook did not align it.
+            if tuple(self.worker.input_batch.req_ids) != execution.request_ids:
+                raise BeamExecutionContractError(
+                    "NPU Decode request order does not match Beam rows"
+                )
             physical = {request_id: execution.input_width for request_id in execution.request_ids}
             prepared_output.num_scheduled_tokens = physical
             prepared_output.total_num_scheduled_tokens = plan.model_token_count
@@ -438,6 +444,27 @@ class NPUEagerBeamStageRunner:
             _get_positions_buffers,
             _materialize_logits_indices,
         )
+
+        if execution.kind == "prefill":
+            # Native logits indices follow Ascend's packed request order.
+            # Beam candidates and trie selectors follow the session order.
+            native_ids = tuple(self.worker.input_batch.req_ids)
+            logical = execution.request_ids
+            count = execution.batch_size
+            if (
+                not isinstance(logits_indices, torch.Tensor)
+                or logits_indices.ndim != 1
+                or logits_indices.shape[0] < count
+            ):
+                raise BeamExecutionContractError("NPU Prefill lacks native last-token indices")
+            last = logits_indices[:count]
+            if native_ids != logical:
+                if len(native_ids) != count or set(native_ids) != set(logical):
+                    raise BeamExecutionContractError("NPU Prefill request membership changed")
+                by_request = {request_id: row for row, request_id in enumerate(native_ids)}
+                rows = _materialize_logits_indices(self.worker, [by_request[r] for r in logical])
+                last = last.index_select(0, rows)
+            return last, spec_metadata, total
 
         if execution.kind == "decode":
             if self.latest_token_ids is None:
