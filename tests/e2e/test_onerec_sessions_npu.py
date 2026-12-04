@@ -19,6 +19,7 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -56,6 +57,31 @@ class SessionTraceWorkerExtension:
     """Record how many items each NPU stage execution serves."""
 
     model_runner: Any
+
+    def fail_next_native_finish(self) -> None:
+        """Fail once on the terminal zero-token frame, then restore native updates."""
+        runner = self.model_runner
+        native_update = runner._update_states
+
+        def update(frame: Any, *args: Any, **kwargs: Any) -> Any:
+            if frame.finished_req_ids and frame.total_num_scheduled_tokens == 0:
+                hook.stop()
+                raise RuntimeError("injected terminal NPU cleanup failure")
+            return native_update(frame, *args, **kwargs)
+
+        hook = patch.object(runner, "_update_states", update)
+        hook.start()
+
+    def check_native_finish(self, expect_retirement: bool) -> None:
+        runner = self.model_runner
+        owner = runner._gr_npu_stage_runner
+        assert owner.closed and owner.previous is not None
+        proof = getattr(runner, "_gr_npu_retirement_metadata", None)
+        assert (proof is not None and proof.session_id == owner.previous.session_id) == (
+            expect_retirement
+        )
+        assert runner.execute_model_state is None and runner.kv_connector_output is None
+        assert set(owner.previous.request_ids).isdisjoint(runner.requests)
 
     def session_trace_start(self) -> None:
         runner = self.model_runner
@@ -137,6 +163,7 @@ def _run_session_case(
     legal: set[tuple[int, int, int]] | None,
     vocab_size: int,
     label: str,
+    reset_prefix_cache: bool = True,
 ) -> list[Any]:
     from vllm.inputs import tokens_input
 
@@ -182,12 +209,15 @@ def _run_session_case(
         assert sorted(event["items"]) == sorted(event["request_ids"]), events
         assert len(set(event["items"])) == count, events
     assert not llm.llm_engine.has_unfinished_requests()
-    assert llm.reset_prefix_cache(), "NPU session retained scheduler resources"
+    if reset_prefix_cache:
+        assert llm.reset_prefix_cache(), "NPU session retained scheduler resources"
     print(f"NPU session: items={count}, stages={events}, passed", flush=True)
     return outputs
 
 
-def _run_sessions(work_dir: Path, *, constrained: bool, in_process: bool) -> None:
+def _run_sessions(
+    work_dir: Path, *, constrained: bool, in_process: bool, cleanup_retry: bool
+) -> None:
     from transformers import AutoConfig, AutoTokenizer
 
     from vllm_gr.entrypoints.gr import GRLLM
@@ -249,18 +279,30 @@ def _run_sessions(work_dir: Path, *, constrained: bool, in_process: bool) -> Non
         assert type(llm.llm_engine.engine_core).__name__ == expected_client
         backend = llm.collective_rpc("session_backend")[0]
         assert (backend is None) is (not constrained), backend
-        for count in _SESSION_SIZES:
+        cases = (
+            [(1, True), (4, False), (4, True), (1, False)]
+            if cleanup_retry
+            else [(count, False) for count in _SESSION_SIZES]
+        )
+        for index, (count, inject_failure) in enumerate(cases):
+            if inject_failure:
+                llm.collective_rpc("fail_next_native_finish")
             _run_session_case(
                 llm,
                 tokenizer,
                 prompts[:count],
                 legal=legal,
                 vocab_size=vocab_size,
-                label=f"{mode}-{engine}-{count}",
+                label=f"{mode}-{engine}-{count}-{index}",
+                reset_prefix_cache=not cleanup_retry,
             )
+            if cleanup_retry:
+                llm.collective_rpc("check_native_finish", args=(inject_failure,))
 
 
-def _run_subprocess(tmp_path: Path, *, constrained: bool, in_process: bool) -> None:
+def _run_subprocess(
+    tmp_path: Path, *, constrained: bool, in_process: bool, cleanup_retry: bool = False
+) -> None:
     env = dict(os.environ)
     env.update(
         USE_TF="0",
@@ -276,6 +318,8 @@ def _run_subprocess(tmp_path: Path, *, constrained: bool, in_process: bool) -> N
         "table" if constrained else "none",
         "inproc" if in_process else "mp",
     ]
+    if cleanup_retry:
+        command.append("cleanup-retry")
     with subprocess.Popen(command, cwd=REPO_ROOT, env=env, start_new_session=True) as process:
         try:
             assert process.wait(timeout=600) == 0, "NPU OneRec session E2E subprocess failed"
@@ -301,6 +345,14 @@ def test_onerec_npu_multi_item_session(tmp_path: Path, in_process: bool) -> None
 @pytest.mark.model_test
 @pytest.mark.slow
 @pytest.mark.timeout(660)
+def test_npu_terminal_cleanup_retires_before_next_batch(tmp_path: Path) -> None:
+    _run_subprocess(tmp_path, constrained=True, in_process=False, cleanup_retry=True)
+
+
+@pytest.mark.l3
+@pytest.mark.model_test
+@pytest.mark.slow
+@pytest.mark.timeout(660)
 @pytest.mark.parametrize("in_process", [False, True], ids=["mp", "inproc"])
 def test_onerec_npu_unconstrained_full_vocab(tmp_path: Path, in_process: bool) -> None:
     _run_subprocess(tmp_path, constrained=False, in_process=in_process)
@@ -311,4 +363,5 @@ if __name__ == "__main__":
         Path(sys.argv[1]),
         constrained=sys.argv[2] == "table",
         in_process=sys.argv[3] == "inproc",
+        cleanup_retry=sys.argv[4:] == ["cleanup-retry"],
     )

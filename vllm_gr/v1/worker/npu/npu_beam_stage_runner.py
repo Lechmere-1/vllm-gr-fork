@@ -13,6 +13,7 @@ by this runner for the complete session.
 
 from __future__ import annotations
 
+import logging
 import math
 from collections.abc import Callable
 from copy import copy
@@ -63,6 +64,8 @@ from vllm_gr.v1.worker.npu.npu_beam_stage_adapter import (
     NPUEagerStagePlan,
     validate_npu_eager_capabilities,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class NPUEagerBeamStageRunner:
@@ -570,10 +573,11 @@ class NPUEagerBeamStageRunner:
                     decision["out_log_probs"],
                     parents,
                 )
+        resources_released = False
         if is_last:
             if terminal_result is None:
                 raise RuntimeError("terminal NPU Beam stage produced no result")
-            self._release()
+            resources_released = self._finish_requests(execution.request_ids)
 
         from vllm.v1.outputs import ModelRunnerOutput
 
@@ -591,7 +595,7 @@ class NPUEagerBeamStageRunner:
             device_state=self._metadata(self.worker._current_scheduler_output).output_device_state,
             finished=is_last,
             terminal_result=terminal_result,
-            resources_released=is_last,
+            resources_released=resources_released,
             owner_generation=execution.owner_generation,
         )
         setattr(output, GR_WORKER_RESULT_ATTR, {execution.session_id: worker_result})
@@ -921,6 +925,40 @@ class NPUEagerBeamStageRunner:
             None,
         )
 
+    def _finish_requests(self, request_ids: tuple[str, ...], retirement_output: Any = None) -> bool:
+        from vllm.v1.core.sched.output import SchedulerOutput
+
+        from vllm_gr.v1.worker.npu.npu_model_runner_inputs import InputBatchProxy
+
+        # A released receipt suppresses the scheduler's later native finish frame.
+        if retirement_output is None:
+            cleanup = SchedulerOutput.make_empty()
+        else:
+            cleanup = copy(retirement_output)
+            cleanup.finished_req_ids = set(retirement_output.finished_req_ids)
+        cleanup.finished_req_ids.update(request_ids)
+        event = getattr(self.worker, "prepare_inputs_event", None)
+        if event is not None:
+            event.synchronize()
+        if isinstance(self.worker.input_batch, InputBatchProxy):
+            self.worker.input_batch = object.__getattribute__(self.worker.input_batch, "_obj")
+        try:
+            self.worker._update_states(cleanup)
+        except RuntimeError as error:
+            if retirement_output is not None:
+                raise
+            # The scheduler needs the terminal result to issue a retirement frame.
+            # Keep the owner until that frame retries native bookkeeping.
+            self.execution_error = error
+            logger.warning(
+                "Deferring native cleanup for %d NPU Beam requests to retirement",
+                len(request_ids),
+                exc_info=True,
+            )
+            return False
+        self._release()
+        return True
+
     def _release(self) -> None:
         if self.attention_batch is not None:
             request_ids = tuple(session.session_id for session in self.attention_batch.sessions)
@@ -1034,11 +1072,7 @@ def execute_npu_gr_retirement(worker: Any, scheduler_output: Any) -> Any:
         or owner.previous.owner_generation != metadata.owner_generation
     ):
         raise RuntimeError("Asynchronous scheduling retirement has no matching live NPU owner")
-    owner._release()
-    event = worker.prepare_inputs_event
-    if event is not None:
-        event.synchronize()
-    worker._update_states(scheduler_output)
+    owner._finish_requests(owner.previous.request_ids, scheduler_output)
 
     from vllm.v1.outputs import ModelRunnerOutput
 

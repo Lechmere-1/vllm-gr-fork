@@ -10,7 +10,7 @@ import pytest
 import torch
 
 from tests.helpers.gr_config import worker_config
-from vllm_gr.config import GRConfig
+from vllm_gr.config import ConstraintConfig, GRConfig
 from vllm_gr.constraints.backend import ConstraintOutput
 from vllm_gr.v1.attention.backends.ascend.context import (
     AscendBeamAttentionContext as BeamAttentionContext,
@@ -24,6 +24,7 @@ from vllm_gr.v1.worker.npu.npu_beam_stage_runner import (
     NPUEagerBeamStageRunner,
     execute_npu_gr_retirement,
 )
+from vllm_gr.v1.worker.npu.npu_model_runner_inputs import InputBatchProxy
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
@@ -73,6 +74,7 @@ def _stage(*, dynamic: bool = False) -> tuple[Any, Any, Any, BeamAttentionContex
         vllm_config=worker_config(GRConfig(beam_graph_widths=None)),
         _beam_context=None,
         _beam_sessions={},
+        input_batch=object(),
         execute_model_state=None,
         prepare_inputs_event=None,
         _update_states=Mock(),
@@ -134,13 +136,81 @@ def _retire_failed_owner(stage: Any, worker: Any) -> None:
         assert not stage.closed
     worker._update_states.assert_not_called()
     retirement = _retirement()
+    retirement.finished_req_ids.add("other-finished")
+    retirement.free_encoder_mm_hashes = ["encoder-entry"]
     output = execute_npu_gr_retirement(worker, retirement)
     receipt = getattr(output, GR_RETIRE_RESULT_ATTR)
     assert receipt.released
     assert receipt.session_id == "batch-0" and receipt.owner_generation == 7
     assert stage.closed and stage.execution_error is None
     assert execute_npu_gr_retirement(worker, retirement) is output
-    worker._update_states.assert_called_once_with(retirement)
+    worker._update_states.assert_called_once()
+    (cleanup,) = worker._update_states.call_args.args
+    assert cleanup.finished_req_ids == {"other-finished", "batch-0", "request-0", "request-1"}
+    assert cleanup.free_encoder_mm_hashes == ["encoder-entry"]
+    assert retirement.finished_req_ids == {"other-finished", "batch-0"}
+
+
+def test_native_cleanup_failure_keeps_owner_live_for_retirement_retry() -> None:
+    stage, worker, _, _ = _stage()
+    retirement = _retirement()
+    native_batch = worker.input_batch
+    worker.input_batch = InputBatchProxy(native_batch, [], [], [], device="cpu")
+    worker.prepare_inputs_event = Mock()
+
+    def fail_cleanup(frame: Any) -> None:
+        worker.prepare_inputs_event.synchronize.assert_called_once_with()
+        assert worker.input_batch is native_batch
+        raise RuntimeError("native cleanup failed")
+
+    worker._update_states.side_effect = fail_cleanup
+
+    with pytest.raises(RuntimeError, match="native cleanup failed"):
+        execute_npu_gr_retirement(worker, retirement)
+    assert not stage.closed
+    assert getattr(worker, "_gr_npu_retirement_output", None) is None
+
+    worker._update_states.side_effect = None
+    output = execute_npu_gr_retirement(worker, retirement)
+    assert stage.closed and getattr(output, GR_RETIRE_RESULT_ATTR).released
+    assert worker._update_states.call_count == 2
+
+
+def test_single_step_terminal_cleanup_failure_returns_result_for_retirement() -> None:
+    stage, worker, _, _ = _stage()
+    scheduled = _scheduled(prefill=True)
+    metadata = scheduled.gr_stage_metadata["batch-0"]
+    metadata.is_last_stage = True
+    metadata.beam_params.temperature = 1.0
+    metadata.output_device_state = None
+    worker.vllm_config = worker_config(GRConfig(constraint=ConstraintConfig()))
+    worker._current_scheduler_output = scheduled
+    stage.pending_plan = NPUEagerStagePlan.from_scheduler_output(scheduled)
+    stage.previous = None
+    stage.logits = torch.zeros(2, 32)
+    stage._build_terminal_result = Mock(return_value=object())
+    failure = RuntimeError("terminal native cleanup failed")
+    worker._update_states.side_effect = [failure, None]
+    worker.execute_model_state = object()
+    worker.kv_connector_output = object()
+
+    receipt = stage.sample().gr_worker_results["batch-0"]
+    assert receipt.finished and not receipt.resources_released
+    assert receipt.terminal_result is stage._build_terminal_result.return_value
+    assert worker.execute_model_state is None and worker.kv_connector_output is None
+    assert stage.execution_error is failure and not stage.closed
+    assert stage.pending_plan is stage.logits is None
+    with pytest.raises(RuntimeError, match="execute_model failed"):
+        stage.sample()
+    stage._build_terminal_result.assert_called_once()
+
+    output = execute_npu_gr_retirement(worker, _retirement())
+    assert stage.closed and getattr(output, GR_RETIRE_RESULT_ATTR).released
+    attempted_ids, retried_ids = (
+        call.args[0].finished_req_ids for call in worker._update_states.call_args_list
+    )
+    assert attempted_ids == {"request-0", "request-1"}
+    assert retried_ids == attempted_ids | {"batch-0"}
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]

@@ -1930,6 +1930,8 @@ def test_npu_terminal_result_keeps_batch_identity_and_output_options() -> None:
 def test_npu_single_step_filters_candidates_before_return_limit(
     device: str, batch_size: int, result_width: int, case: str
 ) -> None:
+    from unittest.mock import Mock
+
     if device == "npu":
         pytest.importorskip("torch_npu")
         if not hasattr(torch, "npu") or not torch.npu.is_available():
@@ -1978,6 +1980,8 @@ def test_npu_single_step_filters_candidates_before_return_limit(
     worker = SimpleNamespace(
         _current_scheduler_output=scheduled,
         constraint_backend=_backend_double(max_rows=batch_size, select=select),
+        input_batch=object(),
+        _update_states=Mock(),
     )
     stage = object.__new__(NPUEagerBeamStageRunner)
     stage.worker, stage.pending_plan, stage.execution_error = worker, plan, None
@@ -2436,6 +2440,8 @@ def test_npu_parent_history_follows_output_options_through_session(
         _gr_npu_graph_context=context,
         _gr_npu_beam_graph_shapes={(batch_size, 3)},
         constraint_backend=_backend_double(max_rows=batch_size * 3, select=select),
+        input_batch=object(),
+        _update_states=Mock(),
         execute_model_state=None,
         kv_connector_output=None,
     )
@@ -2474,8 +2480,16 @@ def test_npu_parent_history_follows_output_options_through_session(
         rows = batch_size if index == 0 else batch_size * 3
         stage.logits = torch.zeros(rows, 128)
         output = stage.sample()
-        terminal = output.gr_worker_results["batch-0"].terminal_result
-        assert stage.closed is (index == steps - 1)
+        receipt = output.gr_worker_results["batch-0"]
+        terminal = receipt.terminal_result
+        assert stage.closed is receipt.resources_released is metadata.is_last_stage
+        if metadata.is_last_stage:
+            worker._update_states.assert_called_once()
+            (cleanup,) = worker._update_states.call_args.args
+            assert cleanup.finished_req_ids == {item.request.request_id for item in request.items}
+            assert cleanup.total_num_scheduled_tokens == 0
+        else:
+            worker._update_states.assert_not_called()
 
     assert terminal is not None and terminal.output is not None and terminal.failure is None
     expected_tokens = (
@@ -2649,6 +2663,8 @@ def test_npu_dynamic_parent_history_is_not_advanced_twice(
     )
     stage.worker = SimpleNamespace(
         _current_scheduler_output=scheduled,
+        input_batch=object(),
+        _update_states=Mock(),
         constraint_backend=_backend_double(
             max_rows=execution.num_execution_rows, select=Mock(return_value=candidates)
         ),

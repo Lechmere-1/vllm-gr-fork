@@ -75,11 +75,13 @@ rows. See [Ascend Decode execution](npu_decode_execution.md).
 
 EngineCore delivers the terminal result after issued stages drain and the
 worker confirms release for the matching session and owner generation. On
-Ascend, final sampling builds the result, releases the Beam state and sets
-`resources_released` in the same receipt. If stages have drained but the worker
-still owns resources, the scheduler issues a zero-token cleanup and waits for
-its acknowledgement. The native member requests are then finished and
-suppressed; the frontend-visible finish reason is synthesized as `LENGTH` on
+Ascend, final sampling builds the result and sets `resources_released` once
+native request cleanup and Beam release succeed. If native request cleanup
+needs a retry, the worker returns the completed result with
+`resources_released=False` and clears the consumed sampling state. Once
+issued stages drain, the scheduler sends a zero-token cleanup for resources
+the worker still owns and waits for its acknowledgement. The native member
+requests are then finished and suppressed. The frontend reports `LENGTH` on
 success and `ERROR` on failure.
 
 A queued cancellation can finish immediately. For an active cancellation, the
