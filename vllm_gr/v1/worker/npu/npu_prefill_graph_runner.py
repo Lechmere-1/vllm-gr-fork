@@ -140,10 +140,21 @@ class NPUPrefillGraphRunner(BasePrefillGraphRunner):
             self.buckets,
         )
 
+    def _record_replay(self, bucket: int | tuple[int, int], num_reqs: int) -> int:
+        count = self._replays_by_bucket.get(bucket, 0) + 1
+        self._replays_by_bucket[bucket] = count
+        # The public V1 stats use the actual batch size, even when different
+        # batches share one TND capture bucket.
+        dispatches = getattr(self.model_runner, "_gr_prefill_graph_dispatches", None)
+        if dispatches is None:
+            dispatches = self.model_runner._gr_prefill_graph_dispatches = {}
+        key = f"replay:{num_reqs}"
+        dispatches[key] = dispatches.get(key, 0) + 1
+        return count
+
     def log_replay(self, bucket: int, num_reqs: int, total_tokens: int) -> None:
         """Logs on the first replay of each bucket, then every 100 replays."""
-        self._replays_by_bucket[bucket] = self._replays_by_bucket.get(bucket, 0) + 1
-        count = self._replays_by_bucket[bucket]
+        count = self._record_replay(bucket, num_reqs)
         if bucket not in self._logged_first_replay:
             self._logged_first_replay.add(bucket)
             logger.info(
@@ -878,8 +889,7 @@ class NPUPrefillGraphRunner(BasePrefillGraphRunner):
     def log_replay_bsnd(self, T: int, B: int, total_tokens: int) -> None:
         """BSND replay logging (first + every 100)."""
         key = (T, B)
-        self._replays_by_bucket.setdefault(key, 0)
-        self._replays_by_bucket[key] += 1
+        count = self._record_replay(key, B)
         if key not in self._logged_first_replay:
             self._logged_first_replay.add(key)
             logger.info(
@@ -888,12 +898,12 @@ class NPUPrefillGraphRunner(BasePrefillGraphRunner):
                 B,
                 total_tokens,
             )
-        elif self._replays_by_bucket[key] % 100 == 0:
+        elif count % 100 == 0:
             logger.info(
                 "BSND prefill graph replay: (T=%d,B=%d) reached %d replays.",
                 T,
                 B,
-                self._replays_by_bucket[key],
+                count,
             )
 
 
