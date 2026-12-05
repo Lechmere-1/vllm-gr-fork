@@ -10,6 +10,8 @@ production modules cover wrapper routing, task updates, and retained ownership.
 from __future__ import annotations
 
 import importlib
+import json
+import logging
 import sys
 from collections.abc import Callable
 from types import ModuleType, SimpleNamespace
@@ -112,6 +114,53 @@ def backend(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
 @pytest.fixture
 def case(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> _ForwardCase:
     return _ForwardCase(request.getfixturevalue("backend"), monkeypatch)
+
+
+@pytest.mark.l1
+def test_public_stats_count_prefill_replays_with_quiet_logging(
+    case: _ForwardCase, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from vllm_gr.v1.worker.gr_context import get_beam_graph_runtime_stats
+
+    caplog.set_level(logging.WARNING)
+    worker = SimpleNamespace(model_runner=case.owner)
+
+    def dispatches() -> dict[str, int]:
+        # The offline JSON uses this same collective RPC result.
+        report = json.loads(json.dumps(get_beam_graph_runtime_stats(worker)))
+        return cast(dict[str, int], report["gr_prefill_dispatches"])
+
+    assert dispatches() == {}
+    # B2 and B1 share a TND token bucket. Only the first call uses B2.
+    assert case.run() is case.output
+    case.owner._current_scheduler_output.num_scheduled_tokens = {"a": 4}
+    case.owner.input_batch.num_prompt_tokens[0] = 4
+    tnd = Mock(return_value=case.output)
+    monkeypatch.setattr(case.runner, "execute_model_prefill", tnd)
+    assert case.run() is case.output
+    assert dispatches() == {"replay:2": 1, "replay:1": 1}
+
+    # A successful BSND dispatch must appear under the same public batch key.
+    case.runner._BSND_CAPTURE_SPECS = ((4, 1),)
+    bsnd = Mock(return_value=case.output)
+    monkeypatch.setattr(case.runner, "execute_model_prefill_bsnd", bsnd)
+    assert case.run() is case.output
+    assert dispatches() == {"replay:2": 1, "replay:1": 2}
+    assert case.runner._replays_by_bucket == {4: 2, (4, 1): 1}
+
+    # If BSND misses, only a successful TND retry is counted. A subsequent
+    # native fallback or a rejected task must not increase replay counts.
+    bsnd.return_value = None
+    assert case.run() is case.output
+    tnd.return_value = None
+    assert case.run() is case.native.return_value
+    tnd.side_effect = RuntimeError("injected replay failure")
+    with pytest.raises(RuntimeError, match="injected replay failure"):
+        case.run()
+    assert dispatches() == {"replay:2": 1, "replay:1": 3}
+    assert bsnd.call_count == 4
+    assert case.runner._replays_by_bucket == {4: 3, (4, 1): 1}
+    assert not any("replay active" in record.getMessage().lower() for record in caplog.records)
 
 
 def test_success_and_cache_hit_still_replay(case: _ForwardCase) -> None:
