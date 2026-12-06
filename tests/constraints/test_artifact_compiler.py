@@ -59,6 +59,25 @@ def test_artifact_compiler_matches_legacy_six_tables_exactly() -> None:
     assert canonical.metadata.total_bytes == legacy.total_bytes
 
 
+@pytest.mark.l1  # type: ignore[misc]
+def test_raw_catalog_compiler_preserves_strict_output_without_rebuilding_relations() -> None:
+    rows = [["7", "8", "9"], ["1", "4", "5"], ["1", "2", "3"]]
+    compiler = ConstraintTableArtifactCompiler(_tokenizer(), 20, tokenizer_digest=_TOKENIZER_DIGEST)
+    reference = compiler.compile(compile_relations_json(rows))
+    with patch.object(
+        ConstraintTableCompiler,
+        "_canonical_relations",
+        side_effect=AssertionError("a freshly derived relation was rebuilt"),
+    ):
+        result = compiler.compile_catalog(rows)
+    for name in CONSTRAINT_TABLE_TENSOR_NAMES:
+        np.testing.assert_array_equal(getattr(result, name), getattr(reference, name))
+    assert result.metadata == reference.metadata
+
+    with pytest.raises(ValueError, match="Duplicate triple"):
+        compiler.compile_catalog([*rows, rows[0]])
+
+
 def test_multi_trie_compiler_constructs_only_the_joined_table() -> None:
     compiler = ConstraintTableArtifactCompiler(_tokenizer(), 20, tokenizer_digest=_TOKENIZER_DIGEST)
     documents = [

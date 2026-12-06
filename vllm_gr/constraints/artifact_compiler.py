@@ -15,7 +15,7 @@ from vllm_gr.config.models import (
     MULTI_TRIE_CONSTRAINT_TABLE_FORMAT,
 )
 from vllm_gr.config.validation import validate_tokenizer_digest
-from vllm_gr.constraints.compiler import ConstraintTableCompiler
+from vllm_gr.constraints.compiler import ConstraintTableCompiler, TrieArrays
 from vllm_gr.constraints.table import (
     MAX_CONSTRAINT_TABLE_BYTES,
     ConstraintTable,
@@ -48,7 +48,16 @@ class ConstraintTableArtifactCompiler:
         """Compile one Trie directly into a canonical table."""
 
         compiler = ConstraintTableCompiler(self.tokenizer, self.vocab_size)
-        arrays, max_prefix1_degree, max_prefix2_degree = compiler.compile_arrays(document)
+        return self._single_root_table(*compiler.compile_arrays(document))
+
+    def compile_catalog(self, catalog: Sequence[Sequence[str]]) -> ConstraintTable:
+        """Build a single Trie from its source triples without a document round trip."""
+        compiler = ConstraintTableCompiler(self.tokenizer, self.vocab_size)
+        return self._single_root_table(*compiler.compile_catalog_arrays(catalog))
+
+    def _single_root_table(
+        self, arrays: TrieArrays, max_prefix1_degree: int, max_prefix2_degree: int
+    ) -> ConstraintTable:
         table = ConstraintTable(
             **arrays._asdict(),
             metadata=ConstraintTableMetadata(

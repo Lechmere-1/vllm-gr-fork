@@ -31,7 +31,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, NamedTuple
 
@@ -44,6 +44,7 @@ from vllm_gr.constraints.json_compiler import (
     TRIPLES_KEY,
     ConstraintTriple,
     build_relations,
+    compile_relations_json,
 )
 from vllm_gr.constraints.table import (
     CONSTRAINT_TABLE_TENSOR_NAMES,
@@ -275,7 +276,16 @@ class ConstraintTableCompiler:
         # tokens) cannot silently compile into an invalid resource.
         canonical = self._canonical_relations(document)
         self._validate_relations_match(canonical, relations)
+        return self._compile_relations(canonical)
 
+    def compile_catalog_arrays(
+        self, catalog: Sequence[Sequence[str]]
+    ) -> tuple[TrieArrays, int, int]:
+        """Build canonical relations once from validated source triples."""
+        document = compile_relations_json(catalog)
+        return self._compile_relations(document[RELATIONS_KEY])
+
+    def _compile_relations(self, canonical: dict) -> tuple[TrieArrays, int, int]:
         first_tokens: list[str] = canonical["first"]
         a_to_b: dict[str, list[str]] = canonical["a_to_b"]
         ab_to_c: dict[str, list[str]] = canonical["ab_to_c"]

@@ -10,7 +10,6 @@ from pathlib import Path
 
 from vllm_gr.constraints.artifact import save_constraint_table_artifact
 from vllm_gr.constraints.artifact_compiler import ConstraintTableArtifactCompiler
-from vllm_gr.constraints.json_compiler import compile_relations_json
 from vllm_gr.constraints.tokenizer_digest import compute_tokenizer_digest
 
 
@@ -35,8 +34,8 @@ def build_single_trie_artifact(
 ) -> tuple[str, str]:
     """Build a single-trie artifact for a trusted model and return both digests.
 
-    Accept legacy offline catalogs with only ``triples``. Rebuild the compiler
-    document from those triples, ignoring any supplied ``format_version``,
+    Accept legacy offline catalogs with only ``triples``. Build the table
+    from those triples, ignoring any supplied ``format_version``,
     ``sentinels``, and ``relations`` fields. Model loading always uses
     ``trust_remote_code=True`` and leaves the revision unpinned.
     """
@@ -49,6 +48,6 @@ def build_single_trie_artifact(
         tokenizer,
         int(model_config.vocab_size),
         tokenizer_digest=tokenizer_digest,
-    ).compile(compile_relations_json(load_triples(catalog)))
+    ).compile_catalog(load_triples(catalog))
     artifact_digest = save_constraint_table_artifact(table, artifact_path)
     return artifact_digest, tokenizer_digest
