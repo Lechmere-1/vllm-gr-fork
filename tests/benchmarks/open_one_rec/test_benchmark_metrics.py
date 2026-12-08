@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 
+import json
 import subprocess
 import sys
 import warnings
@@ -33,6 +34,46 @@ def test_accuracy_metrics_require_exact_numeric_fields(tmp_path: Path) -> None:
         assert (result.returncode == 0) is good, result.stderr
         if good:
             assert list(map(float, result.stdout.split())) == [0.1, 0.8, 0.3, 2.5]
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("count", "pass_at_one", "complete"),
+    [
+        (80, 4 / 80, False),
+        (100, 5 / 100, True),
+        (101, 0.05, False),
+        (None, 0.05, False),
+        (100.0, 0.05, False),
+        ("100", 0.05, False),
+    ],
+)
+def test_offline_video_accuracy_checks_requested_sample_count(
+    tmp_path: Path, count: int | float | str | None, pass_at_one: float, complete: bool
+) -> None:
+    from tests.e2e.test_onerec_video_benchmark import check_accuracy
+
+    metrics: dict[str, object] = {
+        "pass@1": pass_at_one,
+        "pass@32": 0.30,
+        "recall@32": 0.30,
+        "elapsed_time": 1.0,
+    }
+    if count is not None:
+        metrics["total_samples"] = count
+    (tmp_path / "metrics.json").write_text(json.dumps(metrics), encoding="utf-8")
+
+    thresholds = [0.05, 0.21, 0.03]
+    # All scores meet the thresholds, including four hits out of only 80 inputs.
+    check_accuracy(tmp_path, "offline", thresholds, "blocking", (2.0, "blocking"))
+    if complete:
+        check_accuracy(
+            tmp_path, "offline", thresholds, "blocking", (2.0, "blocking"), expected_samples=100
+        )
+    else:
+        with pytest.raises(AssertionError, match="offline: expected 100 evaluated samples, got"):
+            check_accuracy(
+                tmp_path, "offline", thresholds, "blocking", (2.0, "blocking"), expected_samples=100
+            )
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
