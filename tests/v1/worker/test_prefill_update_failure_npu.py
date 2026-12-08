@@ -323,7 +323,40 @@ pytestmark = pytest.mark.cpu_test
 
 
 @pytest.mark.l1
-@pytest.mark.parametrize("shape", [(8,), (1, 4), (9, 4), (2, 4, 1)])
+def test_tnd_replay_packs_live_block_tables_in_staging_storage(case: _ForwardCase) -> None:
+    storage = case.runner.buffers[4].block_table_buf
+    tokens = case.input_ids
+    for rows, cols in ((4, 2), (1, 3), (2, 4), (4, 2)):
+        counts = [4 // rows] * rows
+        case.metadata.query_start_loc_cpu = list(range(0, 5, counts[0]))
+        case.metadata.seq_lens_cpu = counts
+        case.metadata.num_reqs = rows
+        # Native tables can be column slices of a larger allocation.
+        source = torch.arange(rows * (cols + 1), dtype=torch.int32, device="cpu")
+        live = source.view(rows, cols + 1)[:, :cols]
+        case.metadata.block_table = live
+        case.cache.api.clear()
+        assert case.runner.execute_model_prefill(4, tokens, tokens, tokens, counts) is case.output
+        assert len(case.cache.api.calls) == len(case.cache.entry.layers)
+        for call in case.cache.api.calls:
+            staged = call["block_table"]
+            assert staged.data_ptr() == storage.data_ptr()
+            assert staged.is_contiguous()
+            assert torch.equal(staged, live)
+
+    # Identical bindings skip the FIA parameter update. The retained view must
+    # still contain the latest page IDs when the graph replays.
+    bound_table = case.cache.api.calls[0]["block_table"]
+    live.add_(100)
+    case.cache.api.clear()
+    assert case.runner.execute_model_prefill(4, tokens, tokens, tokens, counts) is case.output
+    assert not case.cache.api.calls
+    assert torch.equal(bound_table, live)
+    assert case.graph.replay.call_count == 5
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize("shape", [(8,), (1, 4), (9, 4), (2, 4, 1), (2, 0), (2, 5)])
 def test_invalid_live_block_table_falls_back_before_staging(
     case: _ForwardCase, shape: tuple[int, ...]
 ) -> None:
@@ -362,7 +395,8 @@ def test_cached_prefill_padding_checks_block_table_capacity_before_update(
     for task in case.cache.entry.layers:
         task.block_size = 128
     buffer = case.runner.buffers[bucket]
-    buffer.block_table_buf = torch.zeros((8, 64), dtype=torch.int32, device="cpu")
+    # The spare physical page must not extend the limit visible to FIA.
+    buffer.block_table_buf = torch.zeros((8, 65), dtype=torch.int32, device="cpu")
     buffer.captured_graphs[1] = case.graph
     buffer.output_bufs[1] = case.output
     case.runner.entries[bucket] = case.cache.entry
@@ -377,6 +411,7 @@ def test_cached_prefill_padding_checks_block_table_capacity_before_update(
     else:
         assert result is case.output
         assert len(case.cache.api.calls) == len(case.cache.entry.layers)
+        assert all(call["block_table"].shape == (batch, 64) for call in case.cache.api.calls)
         case.graph.replay.assert_called_once()
         case.native.assert_not_called()
     assert case.runner._task_update_error is None

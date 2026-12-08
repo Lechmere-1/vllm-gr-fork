@@ -600,7 +600,7 @@ class NPUPrefillGraphRunner(BasePrefillGraphRunner):
             bt_buf is None
             or live_bt.ndim != 2
             or not len(kvlen_list) <= live_bt.shape[0] <= bt_buf.shape[0]
-            or live_bt.shape[1] > bt_buf.shape[1]
+            or not 1 <= live_bt.shape[1] <= bt_buf.shape[1]
         ):
             logger.warning(
                 "NPU prefill graph replay: block table shape %s is incompatible "
@@ -608,9 +608,10 @@ class NPUPrefillGraphRunner(BasePrefillGraphRunner):
                 tuple(live_bt.shape),
             )
             return None
-        num_cols = min(live_bt.shape[1], bt_buf.shape[1])
-        bt_staged = bt_buf[: live_bt.shape[0], :num_cols]
-        bt_staged.copy_(live_bt[: live_bt.shape[0], :num_cols], non_blocking=True)
+        # FIA requires packed rows. Use the preallocated storage address and expose
+        # only the live columns so the KV capacity check sees the actual width.
+        bt_staged = bt_buf.view(-1)[: live_bt.numel()].view_as(live_bt)
+        bt_staged.copy_(live_bt, non_blocking=True)
 
         from vllm_gr.v1.attention.backends.beam_attn_npu import update_graph_params
 
