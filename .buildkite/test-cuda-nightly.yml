@@ -107,3 +107,14 @@ steps:
           tests/e2e/test_onerec_video_benchmark.py
         artifact_paths:
           - generated_data/benchmark_v1/onerec-results.*/**/*.json
+
+      - label: "GPU E2E Offline Benchmark Matrix"
+        key: gpu-e2e-benchmark
+        depends_on: upload-cuda-nightly-pipeline
+        timeout_in_minutes: 120
+        mirror_hardwares: l4_1
+        command: >-
+          python -m pytest -sv --run-slow --strict-test-levels
+          -m 'l4 and gpu_test' tests/e2e/test_offline_benchmark_gpu.py
+        artifact_paths:
+          - generated_data/benchmark_gpu_e2e/**/vllm-gr-gpu-e2e.json
