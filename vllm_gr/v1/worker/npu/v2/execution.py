@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from time import perf_counter
 from typing import TYPE_CHECKING
 
+import numpy as np
 import torch
 from vllm.logger import init_logger
 
@@ -35,6 +36,12 @@ if TYPE_CHECKING:
     from .beam_state import BeamState
 
 logger = init_logger(__name__)
+
+_BULK_UPLOAD_MIN_ELEMENTS = 8192
+_NUMPY_INT_DTYPES = {
+    torch.int32: np.int32,
+    torch.int64: np.int64,
+}
 
 
 @dataclass(frozen=True)
@@ -339,6 +346,17 @@ class AscendBeamRuntime:
                 inputs_embeds=None,
             )
 
+    def _upload_ints(self, values: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
+        np_dtype = _NUMPY_INT_DTYPES.get(dtype)
+        if np_dtype is None:
+            supported = ", ".join(str(value) for value in _NUMPY_INT_DTYPES)
+            raise TypeError("_upload_ints supports %s, got %s" % (supported, dtype))
+        if len(values) < _BULK_UPLOAD_MIN_ELEMENTS:
+            return torch.tensor(values, dtype=dtype, device=self.device)
+        # Stage large vectors in contiguous host memory before copying to NPU.
+        host = np.fromiter(values, dtype=np_dtype, count=len(values))
+        return torch.from_numpy(host).to(self.device)
+
     def _forward(
         self,
         token_ids: tuple[int, ...] | torch.Tensor,
@@ -355,12 +373,12 @@ class AscendBeamRuntime:
         input_ids = (
             token_ids.to(device=self.device, dtype=torch.long)
             if isinstance(token_ids, torch.Tensor)
-            else torch.tensor(token_ids, dtype=torch.long, device=self.device)
+            else self._upload_ints(token_ids, torch.long)
         )
         position_ids = (
             positions.to(device=self.device, dtype=torch.long)
             if isinstance(positions, torch.Tensor)
-            else torch.tensor(positions, dtype=torch.long, device=self.device)
+            else self._upload_ints(positions, torch.long)
         )
         all_rows = len(logits_indices) == len(input_ids) and all(
             row == i for i, row in enumerate(logits_indices)
@@ -370,12 +388,13 @@ class AscendBeamRuntime:
         )
         with torch.inference_mode(), set_current_vllm_config(self.vllm_config):
             hidden = None
+            graph = self.graph_manager
             if (
-                self.graph_manager is not None
+                graph is not None
                 and self.beam_execution is not None
                 and self.beam_execution.session is not None
             ):
-                hidden = self.graph_manager.replay(
+                hidden = graph.replay(
                     input_ids,
                     position_ids,
                     metadata,
@@ -391,7 +410,16 @@ class AscendBeamRuntime:
                     raise UserKVGraphReplayRejected(
                         "user_kv requires a live xllm Beam Decode FULL graph"
                     )
-                hidden = self._forward_hidden(input_ids, position_ids, metadata)
+                # An oversized Prefill can use the compiled model with ACL Graph disabled.
+                compile_only = (
+                    graph is not None
+                    and isinstance(metadata, AscendAttentionMetadata)
+                    and bool(graph.buckets)
+                    and input_ids.numel() > graph.buckets[-1]
+                )
+                hidden = self._forward_hidden(
+                    input_ids, position_ids, metadata, compile_only=compile_only
+                )
             selected = hidden if indices is None else hidden.index_select(0, indices)
             logits = (
                 self.get_model().compute_logits(selected)
@@ -448,7 +476,7 @@ class AscendBeamRuntime:
             # The native Prefill table is already uploaded and maps the same
             # complete prompt pages that the following Beam Decode consumes.
             prepare_prefix_table(batch.req_ids, batch.block_tables, block_table)
-        slots = torch.tensor(batch.slot_mapping, dtype=torch.int32, device=self.device)
+        slots = self._upload_ints(batch.slot_mapping, torch.int32)
         metadata = AscendAttentionMetadata(
             batch.query_start_loc, batch.seq_lens, block_table, slots, self._mask()
         )

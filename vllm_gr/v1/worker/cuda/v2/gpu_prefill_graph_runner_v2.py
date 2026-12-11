@@ -249,6 +249,11 @@ class GRPrefillCudaGraphManager(ModelCudaGraphManager):
                 full = full[: self._max_full_descs_to_capture]
             for desc in full:
                 self._capture_descs = {CUDAGraphMode.FULL: [desc]}
+                logger.info(
+                    "Capturing GR Prefill FULL graph: %d tokens, %d requests",
+                    desc.num_tokens,
+                    desc.num_reqs,
+                )
                 try:
                     # These graphs replay only for fresh prompts when dense
                     # Prefill is requested (see beam_dense_prefill).
@@ -271,6 +276,11 @@ class GRPrefillCudaGraphManager(ModelCudaGraphManager):
                         str(error),
                     )
                 else:
+                    # Surface an asynchronous device fault at the graph that
+                    # caused it. Otherwise it is reported by the next graph's
+                    # capture_begin synchronize (or much later), which names an
+                    # unrelated shape and hides the failing capture.
+                    torch.accelerator.synchronize(self.device)
                     self._successful.add(desc)
             self._capture_finished = True
         finally:

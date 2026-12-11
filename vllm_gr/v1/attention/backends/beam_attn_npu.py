@@ -19,6 +19,7 @@ from vllm_gr.v1.attention.backends.beam_attn_metadata import (
 )
 from vllm_gr.v1.beam.attention_pool import write_eager_step
 from vllm_gr.v1.worker.prefill_graph_common import SUPPORTED_NUM_REQS
+from vllm_gr.v1.worker.tensor_binding import graph_tensor_binding
 
 logger = init_logger(__name__)
 
@@ -490,20 +491,6 @@ def _prefill_attention_graph(
     )
 
 
-def _graph_tensor_binding(tensor: torch.Tensor | None) -> tuple[Any, ...] | None:
-    """Snapshot an FIA tensor binding without reading or synchronizing its data."""
-    if tensor is None:
-        return None
-    return (
-        tensor.data_ptr(),
-        tuple(tensor.shape),
-        tensor.stride(),
-        tensor.dtype,
-        tensor.device,
-        tensor.storage_offset(),
-    )
-
-
 def update_graph_params(
     update_stream: Any,
     entry: NPUPrefillGraphEntry,
@@ -576,20 +563,20 @@ def update_graph_params(
         serving_stream,
         tuple(qlen_list),
         tuple(kvlen_list),
-        _graph_tensor_binding(block_table),
-        _graph_tensor_binding(entry.workspace),
+        graph_tensor_binding(block_table),
+        graph_tensor_binding(entry.workspace),
         tuple(
             (
                 # Retain the handle as well as its identity so replacement
                 # cannot accidentally match a recycled Python object id.
                 id(task.handle),
                 task.handle,
-                _graph_tensor_binding(task.output),
-                _graph_tensor_binding(task.query),
-                _graph_tensor_binding(task.key),
-                _graph_tensor_binding(task.value),
-                _graph_tensor_binding(task.mask),
-                _graph_tensor_binding(task.lse),
+                graph_tensor_binding(task.output),
+                graph_tensor_binding(task.query),
+                graph_tensor_binding(task.key),
+                graph_tensor_binding(task.value),
+                graph_tensor_binding(task.mask),
+                graph_tensor_binding(task.lse),
                 task.block_size,
                 task.num_heads,
                 task.num_kv_heads,

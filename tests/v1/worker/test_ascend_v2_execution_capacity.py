@@ -794,11 +794,141 @@ def test_ascend_projection_keeps_model_compute_logits_overrides(
     )
     runtime = AscendBeamRuntime(native, GRConfig())
     hidden = torch.tensor([[3.0, 4.0]])
-    monkeypatch.setattr(runtime, "_forward_hidden", lambda *_: hidden)
+    monkeypatch.setattr(runtime, "_forward_hidden", lambda *args, **kwargs: hidden)
     assert not runtime._can_project_stage_logits()
     torch.testing.assert_close(runtime._forward((0,), (0,), (0,), None), torch.tensor([[0.6, 0.8]]))
     monkeypatch.setattr(model, "compute_logits", Qwen2ForCausalLM.compute_logits.__get__(model))
     assert runtime._can_project_stage_logits()
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("has_graph", "tokens", "graph_hit", "compiled"),
+    [
+        (True, 8193, False, True),
+        (True, 8192, False, False),
+        (True, 8192, True, False),
+        (False, 8193, False, False),
+    ],
+)
+def test_ascend_prefill_forward_beyond_graph_buckets(
+    monkeypatch: pytest.MonkeyPatch,
+    has_graph: bool,
+    tokens: int,
+    graph_hit: bool,
+    compiled: bool,
+) -> None:
+    pytest.importorskip("vllm_ascend")
+    from vllm import config as vllm_config
+
+    from vllm_gr.v1.attention.backends.ascend_v2 import AscendAttentionMetadata
+    from vllm_gr.v1.worker.npu.v2.execution import AscendBeamRuntime
+
+    monkeypatch.setattr(vllm_config, "set_current_vllm_config", lambda _: nullcontext())
+    runtime = AscendBeamRuntime(
+        SimpleNamespace(vllm_config=object(), device=torch.device("cpu")), GRConfig()
+    )
+    ids = tuple(range(tokens))
+    hidden = torch.arange(tokens, dtype=torch.float32).view(tokens, 1)
+    forward = Mock(return_value=hidden)
+    monkeypatch.setattr(runtime, "_forward_hidden", forward)
+    runtime.beam_execution = SimpleNamespace(session=object())
+    runtime.graph_manager = (
+        SimpleNamespace(buckets=(8192,), replay=Mock(return_value=hidden if graph_hit else None))
+        if has_graph
+        else None
+    )
+    meta = AscendAttentionMetadata((0, tokens), (tokens,), None, None, None)
+    logits = runtime._forward(ids, ids, (tokens - 1,), meta, logits_projection=lambda rows: rows)
+    torch.testing.assert_close(logits, hidden[-1:])
+
+    if graph_hit:
+        forward.assert_not_called()
+    else:
+        (input_ids, positions, forwarded_meta), kwargs = forward.call_args
+        assert kwargs == {"compile_only": compiled}
+        assert forwarded_meta is meta
+        expected = torch.arange(tokens, dtype=torch.long)
+        torch.testing.assert_close(input_ids, expected)
+        torch.testing.assert_close(positions, expected)
+        torch.testing.assert_close(runtime._upload_ints(ids, torch.int32), expected.to(torch.int32))
+
+
+@pytest.mark.parametrize("buckets", [(8192,), ()], ids=["captured", "disabled"])  # type: ignore[misc]
+def test_ascend_forward_keeps_eager_fallback_outside_graph_coverage(
+    monkeypatch: pytest.MonkeyPatch, buckets: tuple[int, ...]
+) -> None:
+    """Oversized Decode and disabled Prefill graphs stay on the eager fallback."""
+    pytest.importorskip("vllm_ascend")
+    from vllm import config as vllm_config
+
+    from vllm_gr.v1.attention.backends.ascend_v2 import (
+        AscendAttentionMetadata,
+        BeamDecodeMetadata,
+    )
+    from vllm_gr.v1.worker.npu.v2.execution import AscendBeamRuntime
+
+    monkeypatch.setattr(vllm_config, "set_current_vllm_config", lambda _: nullcontext())
+    runtime = AscendBeamRuntime(
+        SimpleNamespace(vllm_config=object(), device=torch.device("cpu")), GRConfig()
+    )
+    tokens = 8193
+    ids = tuple(range(tokens))
+    hidden = torch.arange(tokens, dtype=torch.float32).view(tokens, 1)
+    forward = Mock(return_value=hidden)
+    monkeypatch.setattr(runtime, "_forward_hidden", forward)
+    runtime.beam_execution = SimpleNamespace(session=object())
+    runtime.graph_manager = SimpleNamespace(buckets=buckets, replay=Mock(return_value=None))
+
+    if buckets:
+        meta = BeamDecodeMetadata(
+            block_table=torch.zeros((1, 1), dtype=torch.int32),
+            prefix_lens=torch.tensor([tokens]),
+            suffix_caches={},
+            decode_step=0,
+        )
+    else:
+        meta = AscendAttentionMetadata((0, tokens), (tokens,), None, None, None)
+    logits = runtime._forward(ids, ids, (tokens - 1,), meta, logits_projection=lambda rows: rows)
+    torch.testing.assert_close(logits, hidden[-1:])
+    _, kwargs = forward.call_args
+    assert kwargs == {"compile_only": False}
+
+    # user_kv Prefill still rejects geometry outside the captured buckets. Use
+    # Prefill metadata here to match the real user_kv call signature.
+    from vllm_gr.v1.worker.model_runner_contracts import UserKVGraphReplayRejected
+
+    forward.reset_mock()
+    prefill_meta = AscendAttentionMetadata((0, tokens), (tokens,), None, None, None)
+    with pytest.raises(UserKVGraphReplayRejected, match="live exact TND Prefill graph"):
+        runtime._forward(ids, ids, (tokens - 1,), prefill_meta, user_kv_prefill_tokens=tokens)
+    forward.assert_not_called()
+
+
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64], ids=["int32", "int64"])  # type: ignore[misc]
+@pytest.mark.parametrize("size", [8191, 8192, 8193])  # type: ignore[misc]
+def test_upload_ints_parity_across_bulk_threshold(dtype: torch.dtype, size: int) -> None:
+    pytest.importorskip("vllm_ascend")
+    from vllm_gr.v1.worker.npu.v2.execution import AscendBeamRuntime
+
+    runtime = AscendBeamRuntime(
+        SimpleNamespace(vllm_config=object(), device=torch.device("cpu")), GRConfig()
+    )
+    values = tuple(range(size))
+    actual = runtime._upload_ints(values, dtype)
+    expected = torch.tensor(values, dtype=dtype, device=torch.device("cpu"))
+    assert actual.dtype == expected.dtype
+    torch.testing.assert_close(actual, expected)
+
+
+def test_upload_ints_rejects_unsupported_dtype() -> None:
+    pytest.importorskip("vllm_ascend")
+    from vllm_gr.v1.worker.npu.v2.execution import AscendBeamRuntime
+
+    runtime = AscendBeamRuntime(
+        SimpleNamespace(vllm_config=object(), device=torch.device("cpu")), GRConfig()
+    )
+    with pytest.raises(TypeError, match="supports"):
+        runtime._upload_ints((1, 2, 3), torch.float16)
 
 
 def test_ascend_user_kv_rejection_drains_already_issued_stages() -> None:

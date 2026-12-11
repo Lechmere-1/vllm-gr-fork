@@ -20,7 +20,12 @@ steps:
     mirror_hardwares: l4_1
     env:
       V1_RECALL_OUTPUT_DIR: v1_recall_results
-      V1_RECALL_GPU_MEMORY_UTILIZATION: "0.6"
+      # vLLM 0.34 sizes CUDA-graph memory inside this budget, so 0.6 behaved
+      # like 0.43 and left only ~4.9 GiB (46k tokens) of KV cache. 0.7 lifts
+      # that to ~7.2 GiB while keeping headroom on the 22 GiB L4 (the startup
+      # log's equivalent-size suggestion for 0.6 is 0.7697; 0.7 is a
+      # conservative step that still leaves ~6.6 GiB outside the budget).
+      V1_RECALL_GPU_MEMORY_UTILIZATION: "0.7"
       V1_RECALL_PREFILL_TOKEN_BUCKETS: "12288 16384 22808"
     command: >-
       pytest --run-slow --strict-test-levels -sv
@@ -28,6 +33,10 @@ steps:
     artifact_paths:
       - "v1_recall_results/**/*.json"
       - "v1_recall_results/**/*.log"
+      # commit.txt / gpu.csv identify the exact revision and device of a failed
+      # run; without them a capture failure cannot be attributed after the fact.
+      - "v1_recall_results/**/*.txt"
+      - "v1_recall_results/**/*.csv"
 
   - label: "Unit tests"
     key: unit-tests
