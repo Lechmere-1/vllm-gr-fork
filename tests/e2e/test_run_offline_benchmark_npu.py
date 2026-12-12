@@ -412,7 +412,10 @@ def test_hit_summary_requires_complete_observed_reuse(counts: list[int]) -> None
         {str(i): (value, 384) for i, value in enumerate(counts)}, len(counts)
     )
     repeated = dict(e2e_ms=2.0, **evidence)
-    cold = dict(e2e_ms=3.0, cached_tokens=[0] * len(counts))
+    cold = dict(
+        e2e_ms=3.0,
+        **driver.cache_measurements({str(i): (0, 384) for i in range(len(counts))}, len(counts)),
+    )
     raw = driver.summarize_cache_samples([cold], [repeated])
     assert raw["repeated"]["e2e_ms"] == [2.0]
     if counts == [384]:
@@ -428,6 +431,69 @@ def test_missing_cache_evidence_never_qualifies_hit() -> None:
         assert observed is None
     assert not driver.cache_measurements(observed, 1)["cache_hit_verified"]
     assert not driver.cache_measurements({"row0": (384, 384)}, 2)["cache_hit_verified"]
+
+
+def test_unavailable_miss_p50_survives_cli_and_matrix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    spec = "1:128:128"
+    triples = tmp_path / "triples.json"
+    output = tmp_path / "raw.json"
+    argv = benchmark._scenario_argv(output=output, model="model", triples=triples, spec=spec)
+    raw = {
+        "distributions": {
+            "e2e_ms_miss": {"unavailable": "missing evidence"},
+            "e2e_ms_hit": {"p50": 2},
+        }
+    }
+    monkeypatch.setattr(driver, "run_scenario", Mock(return_value=raw))
+    monkeypatch.setattr(sys, "argv", argv[2:])
+    assert driver.main() == 0
+    assert json.loads(capsys.readouterr().out)["e2e_miss_p50_ms"] is None
+
+    monkeypatch.setenv("NPU_BENCHMARK_SPECS", spec)
+    monkeypatch.setattr(benchmark, "ARTIFACT_ROOT", tmp_path)
+    monkeypatch.setattr(benchmark, "_provision_catalog_triples", Mock(return_value=(None, triples)))
+    monkeypatch.setattr(
+        benchmark, "_run_scenario", Mock(return_value=json.loads(output.read_text()))
+    )
+    benchmark._run_matrix("model", tmp_path)
+    assert "miss p50 (ms)=unavailable" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("counts", [[128, 0, 0], [0, 0, 0, 128]])
+def test_observed_cold_reuse_rejects_even_a_partial_batch(counts: list[int]) -> None:
+    observed = {f"r{i}": (value, 128) for i, value in enumerate(counts)}
+    sample = driver.cache_measurements(observed, 4)
+    assert sample["cached_tokens"] == counts
+    assert sample["request_ids"] == list(observed)
+    with pytest.raises(RuntimeError, match="cold request unexpectedly reused"):
+        driver.check_reset_sample(sample)
+
+
+@pytest.mark.parametrize("counts", [None, [], [0, 0, 0], [0, 0, 0, 0]])
+def test_cold_latency_requires_complete_zero_observations(counts: list[int] | None) -> None:
+    observed = None if counts is None else {str(i): (value, 128) for i, value in enumerate(counts)}
+    cold = driver.check_reset_sample(dict(e2e_ms=2.0, **driver.cache_measurements(observed, 4)))
+    complete = dict(
+        e2e_ms=4.0, **driver.cache_measurements({str(i): (0, 128) for i in range(4)}, 4)
+    )
+    hot = dict(e2e_ms=1.0, **driver.cache_measurements({str(i): (128, 128) for i in range(4)}, 4))
+    raw = driver.summarize_cache_samples([complete, cold], [hot, hot])
+    diag = driver.summarize_diagnostic_samples([complete, cold], [hot, hot], ("e2e_ms",))
+
+    assert raw["after_reset"]["e2e_ms"] == [4.0, 2.0]
+    assert raw["after_reset"]["cached_tokens"][-1] == counts
+    assert diag["after_reset"][-1] == cold
+    for summary in (raw, diag):
+        assert summary["distributions"]["e2e_ms_hit"]["p50"] == 1.0
+        if counts == [0, 0, 0, 0]:
+            assert summary["miss"]["available"]
+            assert summary["distributions"]["e2e_ms_miss"]["p50"] == 3.0
+        else:
+            assert not summary["miss"]["available"]
+            assert summary["miss"]["e2e_ms"] == []
+            assert "p50" not in summary["distributions"]["e2e_ms_miss"]
 
 
 @pytest.mark.parametrize("failure", ["replace", "serialize"])
@@ -619,7 +685,9 @@ def test_multiprocessing_rejected(value: str) -> None:
 @pytest.mark.parametrize("verified", [[], [False], [True, False], [True, True]])
 def test_diagnostic_hit_requires_all_native_observations(verified: list[bool]) -> None:
     repeated = [{"cache_hit_verified": value, "e2e_ms": 1.0} for value in verified]
-    result = driver.summarize_diagnostic_samples([{"e2e_ms": 2.0}], repeated, ("e2e_ms",))
+    result = driver.summarize_diagnostic_samples(
+        [{"e2e_ms": 2.0, "cache_miss_verified": True}], repeated, ("e2e_ms",)
+    )
     available = bool(verified) and all(verified)
     assert result["repeated"] == repeated
     assert result["hit"]["available"] == available

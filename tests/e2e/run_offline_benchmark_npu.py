@@ -11,7 +11,8 @@ GPU-aligned e2e NPU dashboard from the archived results.
 The measured trend is the canonical offline E2E miss/hit pair: a cold prefix
 cache miss followed by an identical repeated call, each bracketed by one outer
 monotonic clock and a final ``torch.npu.synchronize()`` completion fence. A
-repeated call qualifies as a hit only with observed full-prefix reuse. This
+reset call qualifies as a miss only with zero cached tokens observed for every
+request. A repeated call qualifies as a hit only with observed full-prefix reuse. This
 is the difference from the legacy NPU ``Batch latency`` metric, which stopped
 at output-object return without a device fence.
 
@@ -417,38 +418,52 @@ def observe_prefix_cache(llm: Any) -> Iterator[dict[str, tuple[int, int]] | None
 
 
 def cache_measurements(observed: dict[str, tuple[int, int]] | None, count: int) -> dict[str, Any]:
-    if observed is None or len(observed) != count:
-        return {
-            "request_ids": list(observed) if observed is not None else None,
-            "cached_tokens": None,
-            "expected_cached_tokens": None,
-            "cache_hit_verified": False,
-            "cache_unavailable": "missing per-request cache evidence",
-        }
-    values = list(observed.values())
-    cached = [item[0] for item in values]
-    expected = [item[1] for item in values]
-    verified = all(want > 0 and actual == want for actual, want in values)
+    values = list(observed.values()) if observed is not None else []
+    complete = bool(values) and len(values) == count
+    cached = [actual for actual, _ in values]
+    verified = complete and all(want > 0 and actual == want for actual, want in values)
+    reason = None
+    if not complete:
+        reason = "missing per-request cache evidence"
+    elif not verified:
+        reason = "zero or incomplete prefix-cache reuse"
     return {
-        "request_ids": list(observed),
-        "cached_tokens": cached,
-        "expected_cached_tokens": expected,
+        "request_ids": list(observed) if observed is not None else None,
+        "cached_tokens": cached if observed is not None else None,
+        "expected_cached_tokens": [want for _, want in values] if observed is not None else None,
+        "cache_miss_verified": complete and not any(cached),
         "cache_hit_verified": verified,
-        "cache_unavailable": None if verified else "zero or incomplete prefix-cache reuse",
+        "cache_unavailable": reason,
     }
+
+
+def check_reset_sample(sample: dict[str, Any]) -> dict[str, Any]:
+    if any(sample["cached_tokens"] or ()):
+        raise RuntimeError("cold request unexpectedly reused prefix-cache tokens")
+    return sample
 
 
 def summarize_cache_samples(
     miss_samples: list[dict[str, Any]], repeated_samples: list[dict[str, Any]]
 ) -> dict[str, Any]:
+    miss_verified = bool(miss_samples) and all(s["cache_miss_verified"] for s in miss_samples)
+    missing_evidence = "missing per-request cold cache evidence"
+    reset_times = [float(s["e2e_ms"]) for s in miss_samples]
     verified = bool(repeated_samples) and all(
         sample["cache_hit_verified"] for sample in repeated_samples
     )
     reason = None if verified else "not every repeated request reused the expected nonzero prefix"
     return {
-        "miss": {
-            "e2e_ms": [float(s["e2e_ms"]) for s in miss_samples],
+        "after_reset": {
+            "e2e_ms": reset_times,
+            "request_ids": [s["request_ids"] for s in miss_samples],
             "cached_tokens": [s["cached_tokens"] for s in miss_samples],
+        },
+        "miss": {
+            "e2e_ms": reset_times if miss_verified else [],
+            "cached_tokens": [s["cached_tokens"] for s in miss_samples],
+            "available": miss_verified,
+            "unavailable": None if miss_verified else missing_evidence,
         },
         "hit": {
             "e2e_ms": [float(s["e2e_ms"]) for s in repeated_samples] if verified else [],
@@ -463,7 +478,9 @@ def summarize_cache_samples(
             "request_ids": [s["request_ids"] for s in repeated_samples],
         },
         "distributions": {
-            "e2e_ms_miss": distribution_ms([float(s["e2e_ms"]) for s in miss_samples]),
+            "e2e_ms_miss": distribution_ms(reset_times)
+            if miss_verified
+            else {"unavailable": missing_evidence},
             "e2e_ms_hit": distribution_ms([float(s["e2e_ms"]) for s in repeated_samples])
             if verified
             else {"unavailable": str(reason)},
@@ -957,24 +974,34 @@ def verify_graph_execution(
 def summarize_diagnostic_samples(
     miss: list[dict[str, Any]], repeated: list[dict[str, Any]], fields: tuple[str, ...]
 ) -> dict[str, Any]:
-    """Keep repeated measurements raw unless every sample proves cache reuse."""
+    """Qualify reset and repeated diagnostic samples independently."""
+    cold = miss if all(sample["cache_miss_verified"] for sample in miss) else []
     verified = bool(repeated) and all(sample["cache_hit_verified"] for sample in repeated)
     hit = repeated if verified else []
-    unavailable: dict[str, Any] = {"available": False, "reason": "prefix-cache hit not verified"}
+
+    def availability(samples: list[dict[str, Any]], state: str) -> dict[str, Any]:
+        if samples:
+            return {"available": True}
+        return {"available": False, "reason": f"prefix-cache {state} not verified"}
+
     return {
-        "miss": {field: [float(sample[field]) for sample in miss] for field in fields},
+        "after_reset": miss,
+        "miss": {
+            **availability(cold, "miss"),
+            **{field: [float(sample[field]) for sample in cold] for field in fields},
+        },
         "repeated": repeated,
         "hit": {
-            **({"available": True} if verified else unavailable),
+            **availability(hit, "hit"),
             **{field: [float(sample[field]) for sample in hit] for field in fields},
         },
         "distributions": {
             f"{field}_{state}": (
                 distribution_ms([float(sample[field]) for sample in samples])
                 if samples
-                else dict(unavailable)
+                else availability(samples, state)
             )
-            for state, samples in (("miss", miss), ("hit", hit))
+            for state, samples in (("miss", cold), ("hit", hit))
             for field in fields
         }
         if miss
@@ -1089,10 +1116,7 @@ def run_scenario(args: argparse.Namespace) -> dict[str, Any]:
         for index, group in enumerate(groups, start=1):
             if not llm.reset_prefix_cache():
                 raise RuntimeError(f"prefix cache reset failed before measured batch {index}")
-            cold = measure_request_canonical(llm, group, params)
-            if cold["cached_tokens"] is not None and any(cold["cached_tokens"]):
-                raise RuntimeError("cold request unexpectedly reused prefix-cache tokens")
-            miss_samples.append(cold)
+            miss_samples.append(check_reset_sample(measure_request_canonical(llm, group, params)))
             hit_samples.append(measure_request_canonical(llm, group, params))
 
         # Stage timing deliberately runs after every canonical sample so its
@@ -1105,7 +1129,9 @@ def run_scenario(args: argparse.Namespace) -> dict[str, Any]:
             if not llm.reset_prefix_cache():
                 raise RuntimeError(f"prefix cache reset failed before diagnostic batch {index}")
             try:
-                diagnostic_miss_samples.append(measure_request_diagnostic(llm, group, params))
+                diagnostic_miss_samples.append(
+                    check_reset_sample(measure_request_diagnostic(llm, group, params))
+                )
                 diagnostic_hit_samples.append(measure_request_diagnostic(llm, group, params))
             except Exception as exc:  # noqa: BLE001 - stage timing is best-effort
                 # The NPU stage timing is a hardware-unvalidated first draft. A
@@ -1298,7 +1324,7 @@ def run_scenario(args: argparse.Namespace) -> dict[str, Any]:
         "phase_definition": {
             "version": "vllm-gr-canonical-beam-search-v1-npu-e2e-v1",
             "e2e": "direct GRLLM.beam_search_v1 call start through NPU-complete return, including cache-lookup observation",
-            "cache_protocol": "paired cold miss and repeated call; hit requires observed complete nonzero prefix reuse",
+            "cache_protocol": "paired reset and repeated calls; miss requires observed zero cached tokens for every request; hit requires observed complete nonzero prefix reuse",
             "cache_observation": "per-request native get_computed_blocks result; arrays are grouped by logical batch",
             "internal_stages": "reported separately from post-canonical diagnostic samples",
         },
@@ -1474,7 +1500,7 @@ def main() -> int:
             {
                 "beam_width": args.beam_width,
                 "input_length": args.input_length,
-                "e2e_miss_p50_ms": raw["distributions"]["e2e_ms_miss"]["p50"],
+                "e2e_miss_p50_ms": raw["distributions"]["e2e_ms_miss"].get("p50"),
                 "e2e_hit_p50_ms": raw["distributions"]["e2e_ms_hit"].get("p50"),
             },
             ensure_ascii=False,

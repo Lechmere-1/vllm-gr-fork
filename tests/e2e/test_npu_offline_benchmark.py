@@ -273,8 +273,8 @@ def _run_matrix(model: str, work_dir: Path) -> None:
         try:
             raw = _run_scenario(output=output, model=model, triples=triples, spec=spec)
             print(
-                f"[npu-e2e] ok {slug}: miss p50={raw['distributions']['e2e_ms_miss']['p50']}ms "
-                f"hit p50={raw['distributions']['e2e_ms_hit'].get('p50', 'unavailable')}ms",
+                f"[npu-e2e] ok {slug}: miss p50 (ms)={raw['distributions']['e2e_ms_miss'].get('p50', 'unavailable')} "
+                f"hit p50 (ms)={raw['distributions']['e2e_ms_hit'].get('p50', 'unavailable')}",
                 flush=True,
             )
         except Exception as exc:  # noqa: BLE001 - run the rest, report all failures
