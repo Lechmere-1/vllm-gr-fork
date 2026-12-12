@@ -223,6 +223,23 @@ one. The logical Beam batch size is 1 through 8, subject to
 keys its automatic KV budget by the effective Beam batch limit and the GR
 memory budget version. Changing that limit triggers new profiling.
 
+### xLLM fixed-width Beam decision
+
+On Ascend V2 with xLLM Decode, `gr.npu_xllm_beam_decision` defaults to
+`true`. Set it to `false` to use the standard V2 decision path for all
+shapes. Ascend V2 prefers xLLM operators for eligible steps. Intermediate
+Decode uses `beam_search_group` and `select_unshared_kv` for fixed widths
+that are multiples of 8 up to 128, with the same per-parent candidate count.
+The largest copy of the physical BF16 suffix bank must fit in the
+`select_unshared_kv` buffer for each K/V plane. Wider middle-step shapes use
+standard V2 pending device validation. The final Decode uses
+`beam_search_rec_final_select` for aligned result widths (multiples of 32)
+and candidate counts (multiples of 8) that fit its merge buffer. Prefill,
+dynamic schedules, and unsupported shapes use the standard decision path.
+
+xLLM groups intermediate results by parent. Exact score ties at the selection
+boundary can retain different candidates from the standard stable V2 ordering.
+
 ### Full-vocabulary generation
 
 Set `gr.constraint_mode: none` and leave `gr.sid_stage_vocab: false` to

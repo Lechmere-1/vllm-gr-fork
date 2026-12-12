@@ -11,7 +11,7 @@ import triton
 import triton.language as tl
 
 if TYPE_CHECKING:
-    from ..beam_state import BeamState
+    from vllm_gr.v1.worker.npu.v2.beam_state import BeamState
 
 
 class BeamAdvanceWorkspace:

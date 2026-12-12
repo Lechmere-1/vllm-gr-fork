@@ -32,7 +32,7 @@ from tests.helpers.paths import REPO_ROOT
 require_npu(allow_module_level=True)
 
 from tests.e2e.npu_beam_diagnostics import NPUV2BeamTrace  # noqa: E402
-from vllm_gr.v1.worker.npu.v2.ops import xattention  # noqa: E402
+from vllm_gr.v1.attention.backends.ascend import xattention  # noqa: E402
 
 assert xattention.is_available(), "NPU XAttention operators are required"
 

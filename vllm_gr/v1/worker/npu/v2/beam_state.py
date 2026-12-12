@@ -8,14 +8,19 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
+import torch.nn.functional as F
 
 if TYPE_CHECKING:
-    from .ops.beam_kernel import BeamAdvanceWorkspace
+    from vllm_gr.ops.npu.beam_kernel import BeamAdvanceWorkspace
 
 
 @dataclass(frozen=True)
 class BeamState:
-    """Ranked active paths in request-major order, with no Host token readback."""
+    """Active paths in request-major order, with ranked results at termination.
+
+    Middle-step xLLM decisions group paths by parent. Read score-ranked paths
+    from the terminal state.
+    """
 
     sequences: torch.Tensor  # [B, W, steps], token ids
     scores: torch.Tensor  # [B, W], cumulative FP32 log probabilities
@@ -86,7 +91,7 @@ def advance_beams(
     if token_ids.device.type == "npu":
         if workspace is None:
             raise ValueError("NPU Beam advance requires a runner-owned workspace")
-        from .ops.beam_kernel import advance_beams_npu
+        from vllm_gr.ops.npu.beam_kernel import advance_beams_npu
 
         sequences, scores, history, valid, parents = advance_beams_npu(
             previous,
@@ -130,6 +135,63 @@ def advance_beams(
         parent_history = parent_history.masked_fill(~valid.unsqueeze(-1), 0)
 
     return BeamState(sequences, scores, parent_history, valid), parents
+
+
+def advance_beams_xllm(
+    previous: BeamState,
+    token_ids: torch.Tensor,
+    logprobs: torch.Tensor,
+    valid_mask: torch.Tensor,
+    *,
+    result_width: int,
+    workspace: BeamAdvanceWorkspace,
+    kv_slots: torch.Tensor,
+    suffix: PackedSuffixKV | None,
+) -> BeamState:
+    """Run the fixed-width xLLM decision and consume its grouping before Decode."""
+    from vllm_gr.ops.npu import beam_ops
+
+    batch, width, steps = previous.sequences.shape
+    parent_scores = previous.scores.masked_fill(~previous.valid_mask, -float("inf")).reshape(-1, 1)
+    candidate_valid = valid_mask & torch.isfinite(parent_scores + logprobs)
+    candidate_scores = logprobs.masked_fill(~candidate_valid, -float("inf"))
+    # xLLM uses the physical history stride to locate the next token slot.
+    history_input = F.pad(previous.sequences, (0, 1))
+    inputs = (parent_scores, token_ids.contiguous(), candidate_scores, history_input)
+    # xLLM encodes parents and prefix sums by request row in its inputs.
+    request_offsets = (
+        torch.arange(batch, dtype=torch.int32, device=token_ids.device)[:, None] * width
+    )
+    if suffix is None:
+        _, indices, selected_scores, sequences = beam_ops.beam_search_rec_final_select(
+            *inputs, steps, result_width
+        )
+    else:
+        _, indices, selected_scores, prefix, sequences = beam_ops.beam_search_group(
+            *inputs, steps, result_width
+        )
+        # KV consumes the vendor grouping, including the slots for invalid scores.
+        suffix.reorder_xllm(
+            (indices.reshape(batch, width) - request_offsets).flatten(),
+            (prefix.reshape(batch, width) - request_offsets).flatten(),
+            kv_slots,
+            steps,
+        )
+
+    sequences_out, scores, history, valid, parents = workspace.output_view(
+        previous, batch, result_width, steps + 1, token_ids.dtype
+    )
+    scores.copy_(selected_scores.reshape(batch, result_width))
+    valid.copy_(torch.isfinite(scores))
+    scores.masked_fill_(~valid, -float("inf"))
+    parents.copy_(indices.reshape(batch, result_width) - request_offsets)
+    parents.masked_fill_(~valid, 0)
+    sequences_out.copy_(sequences.reshape_as(sequences_out)).masked_fill_(~valid.unsqueeze(-1), 0)
+    history_indices = parents.unsqueeze(-1).expand(-1, -1, steps)
+    history[..., :steps].copy_(previous.parent_history.gather(1, history_indices))
+    history[..., steps].copy_(parents)
+    history.masked_fill_(~valid.unsqueeze(-1), 0)
+    return BeamState(sequences_out, scores, history, valid)
 
 
 class PackedSuffixKV:
@@ -191,6 +253,21 @@ class PackedSuffixKV:
     def new_scratch(self) -> torch.Tensor:
         """Allocate one compact stage-owned bank before same-width selection."""
         return torch.empty_like(self.storage)
+
+    def reorder_xllm(
+        self,
+        parents: torch.Tensor,
+        prefix: torch.Tensor,
+        slots: torch.Tensor,
+        step: int,
+    ) -> None:
+        """Reorder the fixed-width packed bank in place using xLLM's parent groups."""
+        from vllm_gr.ops.npu import beam_ops
+
+        pools_k, pools_v = zip(*self.caches.values(), strict=True)
+        beam_ops.select_unshared_kv(
+            parents, pools_k, pools_v, slots, prefix, step, self.beam_width, len(pools_k)
+        )
 
     @torch.inference_mode()
     def reorder_to(

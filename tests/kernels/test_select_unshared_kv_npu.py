@@ -309,3 +309,399 @@ def test_select_unshared_kv_npu_untouched_blocks_stay_intact() -> None:
     for block in untouched:
         torch.testing.assert_close(npu_key.cpu()[block], key_pool[block], rtol=0, atol=0)
         torch.testing.assert_close(npu_value.cpu()[block], value_pool[block], rtol=0, atol=0)
+
+
+@pytest.mark.l2
+def test_v2_xllm_decision_updates_beams_and_packed_kv(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from vllm_gr.config import GRConfig
+    from vllm_gr.constraints.backend import ConstraintOutput
+    from vllm_gr.ops.npu import beam_ops
+    from vllm_gr.ops.npu.beam_kernel import BeamAdvanceWorkspace
+    from vllm_gr.v1.beam.dispatch import GRStageKind
+    from vllm_gr.v1.worker.npu.v2.beam_runner import AscendBeamExecution
+    from vllm_gr.v1.worker.npu.v2.beam_state import (
+        BeamState,
+        PackedSuffixKV,
+        advance_beams,
+    )
+
+    batch, width, steps = 2, 64, 2
+    workspace = BeamAdvanceWorkspace(batch, width, width, steps + 2, DEVICE)
+    vllm_config = SimpleNamespace(
+        additional_config={"vllm_gr": {"gr": {"npu_decode_execution": "xllm"}}}
+    )
+    runner = AscendBeamExecution(
+        SimpleNamespace(beam_workspace=workspace, vllm_config=vllm_config), GRConfig(), {}
+    )
+    slots = torch.tensor([1, 0], dtype=torch.int32)
+    runner._beam_slots = slots.to(DEVICE)
+    runner.suffix = suffix = PackedSuffixKV(
+        ("layer0", "layer1"), batch, width, 2, 3, 128, device=DEVICE, dtype=torch.bfloat16
+    )
+    generator = torch.Generator().manual_seed(7403)
+    kv = torch.randn(suffix.storage.shape, generator=generator).to(torch.bfloat16)
+    kv[:, :, :, :, :, steps:].zero_()
+    suffix.storage.copy_(kv.to(DEVICE))
+
+    previous = BeamState(
+        torch.arange(batch * width * steps, dtype=torch.int32, device=DEVICE).view(
+            batch, width, steps
+        ),
+        torch.zeros((batch, width), device=DEVICE),
+        torch.arange(batch * width * steps, dtype=torch.int64, device=DEVICE).view(
+            batch, width, steps
+        ),
+        torch.ones((batch, width), dtype=torch.bool, device=DEVICE),
+    )
+    runner.beams = previous
+    tokens = torch.arange(batch * width * width, dtype=torch.int32).view(batch * width, width)
+    logprobs = -torch.rand((batch * width, width), generator=generator)
+    valid = torch.zeros_like(logprobs, dtype=torch.bool)
+    valid[:3, :4] = True
+    logprobs[0, 0] = float("nan")
+    candidates = ConstraintOutput(tokens.to(DEVICE), logprobs.to(DEVICE), valid.to(DEVICE))
+    view = SimpleNamespace(
+        batch_size=batch,
+        beam_width=width,
+        input_width=width,
+        output_width=width,
+        candidate_top_k=width,
+        dynamic_beam_widths=None,
+        per_parent_beam_widths=None,
+    )
+    metadata = SimpleNamespace(kind=GRStageKind.DECODE, is_last_stage=False)
+    group = Mock(wraps=beam_ops.beam_search_group)
+    select_unshared_kv = beam_ops.select_unshared_kv
+
+    def checked_reorder(
+        parents: torch.Tensor,
+        pools_k: tuple[torch.Tensor, ...],
+        pools_v: tuple[torch.Tensor, ...],
+        block_table: torch.Tensor,
+        prefix: torch.Tensor,
+        step: int,
+        num_beams: int,
+        num_layers: int,
+    ) -> None:
+        local_parents = parents.cpu().view(batch, width)
+        assert ((0 <= local_parents) & (local_parents < width)).all()
+        torch.testing.assert_close(prefix.cpu(), _prefix_from_parents(local_parents, width))
+        torch.testing.assert_close(block_table.cpu(), slots)
+        select_unshared_kv(
+            parents, pools_k, pools_v, block_table, prefix, step, num_beams, num_layers
+        )
+
+    reorder = Mock(side_effect=checked_reorder)
+    final = Mock(wraps=beam_ops.beam_search_rec_final_select)
+    monkeypatch.setattr(beam_ops, "beam_search_group", group)
+    monkeypatch.setattr(beam_ops, "select_unshared_kv", reorder)
+    monkeypatch.setattr(beam_ops, "beam_search_rec_final_select", final)
+
+    state = runner._advance(metadata, view, candidates)
+    group.assert_called_once()
+    reorder.assert_called_once()
+    final.assert_not_called()
+    assert state.valid_mask.sum(1).tolist() == [11, 0]
+    assert not state.sequences[~state.valid_mask].any()
+    assert not state.parent_history[~state.valid_mask].any()
+    assert torch.isneginf(state.scores[~state.valid_mask]).all()
+    local_parents = reorder.call_args.args[0].cpu().view(batch, width)
+    index = local_parents[slots.argsort()].reshape(1, 1, batch, width, 1, 1, 1)
+    expected_kv = kv.gather(3, index.to(torch.int64).expand_as(kv))
+    torch.testing.assert_close(suffix.storage.cpu(), expected_kv, rtol=0, atol=0)
+    selected_parents = state.sequences[0, state.valid_mask[0], -1].cpu().long() // width
+    expected_history = previous.parent_history[0].cpu()[selected_parents]
+    actual_history = state.parent_history[0, state.valid_mask[0]].cpu()
+    torch.testing.assert_close(actual_history[:, :-1], expected_history)
+    torch.testing.assert_close(actual_history[:, -1], selected_parents)
+
+    runner.beams = state
+    view.dynamic_beam_widths = (width, width // 2)
+    assert runner._xllm_result_width(metadata, view, candidates) is None
+    view.dynamic_beam_widths = None
+    metadata.is_last_stage = True
+    metadata.beam_params = SimpleNamespace(ignore_stop_tokens=True, stop_token_ids=())
+    metadata.output_options = SimpleNamespace(num_return_sequences=31)
+    assert runner._xllm_result_width(metadata, view, candidates) is None
+    metadata.output_options.num_return_sequences = 32
+
+    terminal = runner._advance(metadata, view, candidates)
+    final.assert_called_once()
+    group.assert_called_once()
+    reorder.assert_called_once()
+    expected, _ = advance_beams(
+        BeamState(
+            state.sequences.cpu(),
+            state.scores.cpu(),
+            state.parent_history.cpu(),
+            state.valid_mask.cpu(),
+        ),
+        tokens,
+        logprobs,
+        valid,
+        batch_size=batch,
+        output_width=32,
+    )
+    torch.testing.assert_close(terminal.scores.cpu(), expected.scores, rtol=0, atol=1e-5)
+    torch.testing.assert_close(terminal.valid_mask.cpu(), expected.valid_mask)
+    torch.testing.assert_close(terminal.sequences.cpu(), expected.sequences)
+    torch.testing.assert_close(terminal.parent_history.cpu(), expected.parent_history)
+
+    runner.runner.vllm_config = SimpleNamespace(
+        additional_config={"vllm_gr": {"gr": {"npu_decode_execution": "cascade"}}}
+    )
+    assert runner._xllm_result_width(metadata, view, candidates) is None
+    runner._advance(metadata, view, candidates)
+    final.assert_called_once()
+
+    runner.runner.vllm_config = vllm_config
+    runner.gr_config = GRConfig(npu_xllm_beam_decision=False)
+    assert runner._xllm_result_width(metadata, view, candidates) is None
+    runner._advance(metadata, view, candidates)
+    final.assert_called_once()
+
+
+@pytest.mark.l2
+@pytest.mark.parametrize(
+    "batch,width,kv_heads,use_xllm",
+    [
+        pytest.param(1, 128, 76, True, id="76-heads"),
+        pytest.param(1, 128, 77, False, id="77-heads"),
+        pytest.param(4, 128, 2, True, id="b4-w128"),
+        pytest.param(1, 256, 2, False, id="wide-beam"),
+    ],
+)
+def test_v2_xllm_middle_step_respects_suffix_capacity_and_width(
+    monkeypatch: pytest.MonkeyPatch,
+    batch: int,
+    width: int,
+    kv_heads: int,
+    use_xllm: bool,
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from vllm_gr.config import GRConfig
+    from vllm_gr.constraints.backend import ConstraintOutput
+    from vllm_gr.ops.npu import beam_ops
+    from vllm_gr.ops.npu.beam_kernel import BeamAdvanceWorkspace
+    from vllm_gr.v1.beam.dispatch import GRStageKind
+    from vllm_gr.v1.worker.npu.v2.beam_runner import AscendBeamExecution
+    from vllm_gr.v1.worker.npu.v2.beam_state import (
+        BeamState,
+        PackedSuffixKV,
+        advance_beams,
+    )
+
+    steps = 2
+    workspace = BeamAdvanceWorkspace(batch, width, width, steps + 1, DEVICE)
+    vllm_config = SimpleNamespace(
+        additional_config={"vllm_gr": {"gr": {"npu_decode_execution": "xllm"}}}
+    )
+    runner = AscendBeamExecution(
+        SimpleNamespace(beam_workspace=workspace, vllm_config=vllm_config), GRConfig(), {}
+    )
+    runner._beam_slots = torch.arange(batch, dtype=torch.int32, device=DEVICE)
+    # Only two slots are populated, but the operator copies all five physical slots.
+    runner.suffix = suffix = PackedSuffixKV(
+        ("layer0",), batch, width, kv_heads, 5, 128, device=DEVICE, dtype=torch.bfloat16
+    )
+    generator = torch.Generator().manual_seed(6102)
+    kv = torch.randn(suffix.storage.shape, generator=generator).to(torch.bfloat16)
+    kv[..., steps:, :].zero_()
+    suffix.storage.copy_(kv.to(DEVICE))
+
+    history = torch.arange(batch * width * steps, dtype=torch.int64).reshape(batch, width, steps)
+    previous = BeamState(
+        history.to(torch.int32),
+        torch.zeros((batch, width), dtype=torch.float32),
+        history,
+        torch.ones((batch, width), dtype=torch.bool),
+    )
+    runner.beams = BeamState(
+        previous.sequences.to(DEVICE),
+        previous.scores.to(DEVICE),
+        previous.parent_history.to(DEVICE),
+        previous.valid_mask.to(DEVICE),
+    )
+    shape = (batch * width, width)
+    tokens = torch.arange(batch * width * width, dtype=torch.int32).reshape(shape)
+    logprobs = -torch.randperm(tokens.numel(), generator=generator).reshape(shape).float()
+    valid = torch.ones(shape, dtype=torch.bool)
+    candidates = ConstraintOutput(tokens.to(DEVICE), logprobs.to(DEVICE), valid.to(DEVICE))
+    view = SimpleNamespace(
+        batch_size=batch,
+        beam_width=width,
+        input_width=width,
+        output_width=width,
+        candidate_top_k=width,
+        dynamic_beam_widths=None,
+        per_parent_beam_widths=None,
+    )
+    metadata = SimpleNamespace(kind=GRStageKind.DECODE, is_last_stage=False)
+
+    unexpected = AssertionError("this shape must fall back before either xLLM operator")
+    group = Mock(wraps=beam_ops.beam_search_group) if use_xllm else Mock(side_effect=unexpected)
+    reorder = Mock(wraps=beam_ops.select_unshared_kv) if use_xllm else Mock(side_effect=unexpected)
+    monkeypatch.setattr(beam_ops, "beam_search_group", group)
+    monkeypatch.setattr(beam_ops, "select_unshared_kv", reorder)
+    assert runner._xllm_result_width(metadata, view, candidates) == (width if use_xllm else None)
+    actual = runner._advance(metadata, view, candidates)
+    assert group.call_count == reorder.call_count == int(use_xllm)
+    assert runner.suffix is suffix
+    if use_xllm:
+        parents, _, _, slots, prefix, *_ = reorder.call_args.args
+        local_parents = parents.cpu().reshape(batch, width)
+        torch.testing.assert_close(local_parents, actual.parent_history[..., -1].cpu().int())
+        torch.testing.assert_close(local_parents, local_parents.sort(dim=1).values)
+        torch.testing.assert_close(prefix.cpu(), _prefix_from_parents(local_parents, width))
+        torch.testing.assert_close(slots.cpu(), torch.arange(batch, dtype=torch.int32))
+
+    expected, expected_parents = advance_beams(
+        previous, tokens, logprobs, valid, batch_size=batch, output_width=width
+    )
+    # xLLM groups by parent; unique scores give a common ranked order for comparison.
+    order = actual.scores.cpu().argsort(dim=1, descending=True)
+    rows = torch.arange(batch)[:, None]
+    for name in ("sequences", "scores", "parent_history", "valid_mask"):
+        torch.testing.assert_close(
+            getattr(actual, name).cpu()[rows, order], getattr(expected, name), rtol=0, atol=0
+        )
+    actual_index = order.reshape(1, 1, batch, width, 1, 1, 1).expand_as(kv)
+    expected_index = expected_parents.reshape(1, 1, batch, width, 1, 1, 1).expand_as(kv)
+    torch.testing.assert_close(
+        suffix.storage.cpu().gather(3, actual_index), kv.gather(3, expected_index), rtol=0, atol=0
+    )
+
+
+@pytest.mark.l2
+@pytest.mark.parametrize(
+    "batch,candidate_width,requested_width,stop_aware,expected_xllm_width",
+    [
+        pytest.param(1, 128, 32, False, None, id="over-capacity"),
+        pytest.param(4, 64, 64, False, 64, id="unequal-widths"),
+        pytest.param(4, 128, 32, True, 128, id="stop-aware"),
+    ],
+)
+def test_v2_xllm_final_select_respects_capacity_and_stop_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+    batch: int,
+    candidate_width: int,
+    requested_width: int,
+    stop_aware: bool,
+    expected_xllm_width: int | None,
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from vllm_gr.config import GRConfig
+    from vllm_gr.constraints.backend import ConstraintOutput
+    from vllm_gr.ops.npu import _xllm_loader, beam_ops
+    from vllm_gr.ops.npu.beam_kernel import BeamAdvanceWorkspace
+    from vllm_gr.v1.beam.dispatch import GRStageKind
+    from vllm_gr.v1.worker.npu.v2.async_output import format_terminal
+    from vllm_gr.v1.worker.npu.v2.beam_runner import AscendBeamExecution
+    from vllm_gr.v1.worker.npu.v2.beam_state import BeamState, advance_beams
+
+    width = 128
+    workspace = BeamAdvanceWorkspace(batch, width, candidate_width, 2, DEVICE)
+    vllm_config = SimpleNamespace(
+        additional_config={"vllm_gr": {"gr": {"npu_decode_execution": "xllm"}}}
+    )
+    runner = AscendBeamExecution(
+        SimpleNamespace(beam_workspace=workspace, vllm_config=vllm_config), GRConfig(), {}
+    )
+    runner._beam_slots = torch.arange(batch, dtype=torch.int32, device=DEVICE)
+    rows = batch * width
+    stop_token_id = rows * candidate_width
+    history = torch.arange(rows, dtype=torch.int32).view(batch, width, 1)
+    if stop_aware:
+        # Early stops keep the top path and push raw rank 25 below the return cutoff.
+        history[0, [0, 25], 0] = stop_token_id
+    previous = BeamState(
+        history,
+        torch.zeros((batch, width), dtype=torch.float32),
+        torch.arange(width, dtype=torch.int64).view(1, width, 1).repeat(batch, 1, 1),
+        torch.ones((batch, width), dtype=torch.bool),
+    )
+    runner.beams = BeamState(
+        previous.sequences.to(DEVICE),
+        previous.scores.to(DEVICE),
+        previous.parent_history.to(DEVICE),
+        previous.valid_mask.to(DEVICE),
+    )
+    tokens = torch.arange(rows * candidate_width, dtype=torch.int32).view(rows, candidate_width)
+    ranks = torch.arange(tokens.numel()).view(batch, candidate_width, width).transpose(1, 2)
+    logprobs = -ranks.reshape_as(tokens).to(torch.float32)
+    valid = torch.ones_like(tokens, dtype=torch.bool)
+    candidates = ConstraintOutput(tokens.to(DEVICE), logprobs.to(DEVICE), valid.to(DEVICE))
+    view = SimpleNamespace(
+        batch_size=batch,
+        beam_width=width,
+        input_width=width,
+        output_width=width,
+        candidate_top_k=candidate_width,
+        dynamic_beam_widths=None,
+        per_parent_beam_widths=None,
+    )
+    metadata = SimpleNamespace(
+        kind=GRStageKind.DECODE,
+        is_last_stage=True,
+        session_id="final-select",
+        num_prompt_tokens_by_request=(1,) * batch,
+        beam_params=SimpleNamespace(
+            ignore_stop_tokens=not stop_aware,
+            stop_token_ids=(stop_token_id,) if stop_aware else (),
+            length_penalty=1.0,
+        ),
+        output_options=SimpleNamespace(
+            num_return_sequences=requested_width,
+            include_parent_beam_indices=True,
+            include_cumulative_logprob=False,
+            include_stop_token=True,
+        ),
+    )
+    if expected_xllm_width is None:
+        monkeypatch.setattr(
+            _xllm_loader, "has_op", lambda name: name == "beam_search_rec_final_select"
+        )
+        final = Mock(
+            side_effect=AssertionError("xLLM final select must not run above merge capacity")
+        )
+    else:
+        final = Mock(wraps=beam_ops.beam_search_rec_final_select)
+    monkeypatch.setattr(beam_ops, "beam_search_rec_final_select", final)
+
+    runner.beams = state = runner._advance(metadata, view, candidates)
+    if expected_xllm_width is None:
+        final.assert_not_called()
+        assert state.width == width
+    else:
+        final.assert_called_once()
+        assert final.call_args.args[-1] == state.width == expected_xllm_width
+    packed_width = width if stop_aware else requested_width
+    actual = state.results(packed_width)
+    expected, _ = advance_beams(
+        previous, tokens, logprobs, valid, batch_size=batch, output_width=width
+    )
+    expected = expected.results(packed_width)
+    torch.testing.assert_close(actual.sequences.cpu(), expected.sequences)
+    torch.testing.assert_close(actual.parent_history.cpu(), expected.parent_history)
+    torch.testing.assert_close(actual.scores.cpu(), expected.scores, rtol=0, atol=0)
+    torch.testing.assert_close(actual.valid_mask.cpu(), expected.valid_mask)
+    packed, steps = runner._pack_terminal(metadata)
+    assert packed.shape[:2] == (batch, packed_width)
+    if stop_aware:
+        request_ids = tuple(f"req-{i}" for i in range(batch))
+        terminal = format_terminal(packed.cpu(), metadata, request_ids, steps)
+        assert terminal.output is not None
+        assert len(terminal.output.items) == batch
+        sequences = terminal.output.items[0].sequences
+        assert isinstance(sequences, tuple)
+        assert len(sequences) == requested_width
+        assert sequences[0].finish_reason == "stop"
+        assert sequences[0].token_ids == (stop_token_id,)
+        assert sequences[-1].token_ids == (requested_width, requested_width * candidate_width)

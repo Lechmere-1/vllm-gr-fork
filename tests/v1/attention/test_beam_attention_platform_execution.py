@@ -29,14 +29,19 @@ def unexpected_platform_resolution():
     raise AssertionError("shared attention import must not resolve hardware")
 
 vllm_gr.platforms.get_current_gr_platform = unexpected_platform_resolution
+import vllm_gr.ops.npu
 import vllm_gr.v1.attention.backends.beam_attn
+import vllm_gr.v1.worker.npu.v2.beam_state
+import vllm_gr.v1.worker.npu.v2.candidates
 
+assert "vllm_gr.ops.npu.beam_kernel" not in sys.modules
+assert "vllm_gr.ops.npu.candidate_topk" not in sys.modules
 assert "vllm_gr.v1.attention.backends.cuda.beam_attn" not in sys.modules
 assert "vllm_gr.v1.attention.backends.ascend.beam_attn" not in sys.modules
 assert "vllm_gr.v1.attention.backends.beam_attn_gpu" not in sys.modules
 assert "vllm_gr.v1.attention.backends.beam_attn_npu" not in sys.modules
-assert "vllm_gr.v1.worker.npu.v2.ops.cascade" not in sys.modules
-assert "vllm_gr.v1.worker.npu.v2.ops.xattention" not in sys.modules
+assert "vllm_gr.v1.attention.backends.ascend.cascade" not in sys.modules
+assert "vllm_gr.v1.attention.backends.ascend.xattention" not in sys.modules
 """
     subprocess.run(
         [sys.executable, "-c", code],

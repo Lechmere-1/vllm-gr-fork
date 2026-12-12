@@ -81,10 +81,9 @@ class AscendBeamRuntime:
 
         from vllm_gr.config import resolve_candidate_width
         from vllm_gr.config.models import runtime_constraint_table
+        from vllm_gr.ops.npu.beam_kernel import BeamAdvanceWorkspace
+        from vllm_gr.ops.npu.candidate_topk import CandidateWorkspace
         from vllm_gr.v1.worker.hot_update import versioned_constraint_table
-
-        from .ops.beam_kernel import BeamAdvanceWorkspace
-        from .ops.candidate_topk import CandidateWorkspace
 
         gr = self.gr
         model = self.model_config

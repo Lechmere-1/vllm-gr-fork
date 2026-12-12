@@ -15,7 +15,7 @@ import torch.nn.functional as F
 from vllm_gr.constraints.backend import ConstraintOutput
 
 if TYPE_CHECKING:
-    from .ops.candidate_topk import CandidateWorkspace
+    from vllm_gr.ops.npu.candidate_topk import CandidateWorkspace
 
 
 _SID_TOKEN = re.compile(r"<s_([abc])_([0-9]+)>")
@@ -45,7 +45,7 @@ def select_unconstrained_candidates(
         raise ValueError("temperatures must be one or one per row on logits.device")
 
     if logits.device.type == "npu":
-        from .ops.candidate_topk import select_npu_candidates
+        from vllm_gr.ops.npu.candidate_topk import select_npu_candidates
 
         return ConstraintOutput(
             *select_npu_candidates(logits, temperatures, top_k, workspace=workspace)

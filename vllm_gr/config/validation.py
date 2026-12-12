@@ -205,6 +205,12 @@ def validate_npu_decode_execution(value: object) -> NPUDecodeExecution | None:
         ) from exc
 
 
+def validate_npu_xllm_beam_decision(value: object) -> bool:
+    if not isinstance(value, bool):
+        raise TypeError("gr.npu_xllm_beam_decision must be a boolean")
+    return value
+
+
 def validate_prefill_flash_attn_version(value: object) -> int | str | None:
     if value is None or (isinstance(value, str) and value == "auto"):
         return value

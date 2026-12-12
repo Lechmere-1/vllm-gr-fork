@@ -271,8 +271,8 @@ def test_x_attention_npu_explicit_scale_matches_default() -> None:
 
 @pytest.mark.parametrize("mode", ["cascade", "xllm"])
 def test_vendor_v2_decode_writes_suffix_and_output(mode: str) -> None:
+    from vllm_gr.v1.attention.backends.ascend import cascade, xattention
     from vllm_gr.v1.attention.backends.ascend_v2 import BeamDecodeMetadata
-    from vllm_gr.v1.worker.npu.v2.ops import cascade, xattention
 
     execution = {"cascade": cascade, "xllm": xattention}[mode]
     assert execution.DECODE_MODE == mode

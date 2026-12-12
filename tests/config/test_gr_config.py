@@ -38,6 +38,23 @@ _TOKENIZER_DIGEST = "sha256:" + "b" * 64
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
 
+def test_npu_xllm_beam_decision_defaults_to_enabled_and_round_trips_opt_out() -> None:
+    assert GRConfig.from_vllm_config(config_host()).npu_xllm_beam_decision is True
+    assert load_gr_config().npu_xllm_beam_decision is True
+    assert (
+        load_gr_config(overrides={"npu_xllm_beam_decision": False}).npu_xllm_beam_decision is False
+    )
+    config = GRConfig.from_vllm_config(
+        config_host({"vllm_gr": {"gr": {"npu_xllm_beam_decision": False}}})
+    )
+    assert config.npu_xllm_beam_decision is False
+    assert gr_config_from_mapping(gr_config_to_mapping(config)).npu_xllm_beam_decision is False
+    with pytest.raises(TypeError, match="npu_xllm_beam_decision"):
+        GRConfig.from_vllm_config(
+            config_host({"vllm_gr": {"gr": {"npu_xllm_beam_decision": "true"}}})
+        )
+
+
 def test_npu_decode_execution_defaults_to_unset() -> None:
     # Unset (None): the runtime resolves per platform (xllm on NPU with the
     # operator library, cascade otherwise).

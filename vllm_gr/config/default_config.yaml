@@ -112,4 +112,5 @@ gr:
   npu_bsnd_capture_specs: ""               # Empty: TND only. Example "256,2;512,4": total tokens and request count per shape.
                                            # B must be 1, 2, or 4; T must be a token bucket divisible by B.
   npu_decode_execution: null               # null: xllm when xllm-ops is available, else cascade; explicit xllm/cascade allowed.
+  npu_xllm_beam_decision: true             # Use xLLM selection and grouped KV reorder for supported Ascend V2 Beam shapes.
   npu_stage_lm_head: true                  # Allow stage-specific SID LM heads on NPU.

@@ -36,7 +36,7 @@ from tests.helpers.processes import stop_process_group
 
 require_npu(allow_module_level=True)
 
-from vllm_gr.v1.worker.npu.v2.ops import xattention  # noqa: E402
+from vllm_gr.v1.attention.backends.ascend import xattention  # noqa: E402
 
 if not xattention.is_available():
     pytest.skip("NPU XAttention operators are unavailable", allow_module_level=True)

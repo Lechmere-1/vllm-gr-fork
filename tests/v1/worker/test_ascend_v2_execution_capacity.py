@@ -118,6 +118,38 @@ def test_eager_workspaces_follow_engine_limit(
         runtime.close()
 
 
+def test_v2_candidate_selection_reuses_npu_workspace(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tests.helpers.npu import require_npu
+
+    require_npu()
+    from vllm_gr.ops.npu import candidate_topk
+    from vllm_gr.v1.worker.npu.v2.candidates import select_unconstrained_candidates
+
+    logits = torch.tensor([[3.0, 3.0, 1.0, -float("inf")]])
+    temperature = torch.ones(1)
+    expected = select_unconstrained_candidates(logits, temperature, 4)
+    assert expected.token_ids.tolist() == [[0, 1, 2, 0]]
+    assert expected.valid_mask.tolist() == [[True, True, True, False]]
+
+    device = torch.device("npu")
+    workspace = candidate_topk.CandidateWorkspace(1, 4, 4, device)
+    select = Mock(wraps=candidate_topk.select_npu_candidates)
+    monkeypatch.setattr(candidate_topk, "select_npu_candidates", select)
+
+    actual = select_unconstrained_candidates(
+        logits.to(device), temperature.to(device), 4, workspace=workspace
+    )
+
+    select.assert_called_once()
+    assert select.call_args.kwargs["workspace"] is workspace
+    assert actual.token_ids.data_ptr() == workspace.ids.data_ptr()
+    assert actual.logprobs.data_ptr() == workspace.probs.data_ptr()
+    assert actual.valid_mask.data_ptr() == workspace.valid.data_ptr()
+    torch.testing.assert_close(actual.token_ids.cpu(), expected.token_ids)
+    torch.testing.assert_close(actual.valid_mask.cpu(), expected.valid_mask)
+    torch.testing.assert_close(actual.logprobs.cpu(), expected.logprobs, rtol=0, atol=1e-5)
+
+
 def test_disabled_prefill_profiles_and_captures_full_decode(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

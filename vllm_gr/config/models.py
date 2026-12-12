@@ -406,6 +406,17 @@ class GRConfig:
         },
     )
     """NPU decode mode; None leaves platform selection to the runtime."""
+    npu_xllm_beam_decision: bool = field(
+        default=True,
+        metadata={
+            "gr": ConfigFieldSpec(
+                "validate_npu_xllm_beam_decision",
+                canonical_path=("gr", "npu_xllm_beam_decision"),
+            )
+        },
+    )
+    """Enable xLLM's fixed-width Beam decision and grouped suffix KV reorder."""
+
     # None = unset (the Driver applies platform defaults).  True moves the beam
     # decision (beam_search_group / beam_search_rec_final_select +
     # select_unshared_kv) into the V1 stage runner, which owns the result.

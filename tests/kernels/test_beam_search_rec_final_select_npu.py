@@ -193,7 +193,6 @@ def test_final_select_compacts_history_from_configured_capacity(
         (1, 128, 128, 128, 1),
         (1, 128, 128, 128, 5),
         (8, 128, 128, 128, 3),
-        (2, 128, 256, 64, 5),
         (1, 64, 128, 128, 2),
     ],
 )
@@ -271,6 +270,26 @@ def test_final_select_npu_rejects_unaligned_widths(
         beam_ops.beam_search_rec_final_select(
             *(tensor.to(DEVICE) for tensor in inputs), 2, result_width
         )
+
+
+@pytest.mark.l2
+def test_final_select_npu_rejects_candidates_above_merge_capacity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import Mock
+
+    from vllm_gr.ops.npu import beam_ops
+
+    request_num, beam_width, candidate_top_k, result_width, current_step = 2, 128, 256, 64, 5
+    inputs = _build_inputs(request_num, beam_width, candidate_top_k, current_step)
+    final_select = Mock(side_effect=AssertionError("oversized candidates reached the NPU kernel"))
+    monkeypatch.setattr(
+        beam_ops, "_custom_ops", lambda: SimpleNamespace(beam_search_rec_final_select=final_select)
+    )
+
+    with pytest.raises(ValueError, match="exceeds the final-select merge buffer capacity"):
+        beam_ops.beam_search_rec_final_select(*inputs, current_step, result_width)
+    final_select.assert_not_called()
 
 
 def test_final_select_npu_output_contract() -> None:

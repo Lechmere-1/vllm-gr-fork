@@ -273,7 +273,7 @@ def beam_search_rec_final_select(
     Args:
         log_probs: fp32 ``[request_num * beam_width, 1]``.
         top_tokens / top_probs: ``[request_num * beam_width, candidate_top_k]``
-            with ``candidate_top_k`` a multiple of 8 (tiling constraint).
+            with ``candidate_top_k`` a multiple of 8 and at most twice ``result_width``.
         sequence: int32 ``[request_num, beam_width, current_step + 1]``.
         current_step: 1-based step of the final decode round.
         result_width: number of output sequences; must be a multiple of 32.
@@ -299,6 +299,11 @@ def beam_search_rec_final_select(
     if candidate_top_k and candidate_top_k % 8 != 0:
         raise ValueError(
             f"candidate_top_k must be a multiple of 8 for the NPU kernel, got {candidate_top_k}"
+        )
+    if candidate_top_k > 2 * result_width:
+        raise ValueError(
+            f"candidate_top_k={candidate_top_k} exceeds the final-select merge buffer capacity "
+            f"of {2 * result_width} for result_width={result_width}"
         )
     return custom_ops.beam_search_rec_final_select(
         log_probs,

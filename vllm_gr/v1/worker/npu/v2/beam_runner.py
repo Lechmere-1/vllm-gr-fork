@@ -28,7 +28,7 @@ from vllm_gr.v1.beam.execution_batch import BeamBatchExecutionView
 from vllm_gr.v1.worker.model_runner_contracts import UserKVGraphReplayRejected
 
 from .async_output import AscendAsyncBeamOutput, attach_stage_receipt
-from .beam_state import PackedSuffixKV, advance_beams
+from .beam_state import PackedSuffixKV, advance_beams, advance_beams_xllm
 from .candidates import (
     StageProjection,
     build_sid_stage_vocab,
@@ -307,9 +307,13 @@ class AscendBeamExecution:
                 steps = graph.steps
             self.suffix = self._suffix_bank(batch, width, steps)
             self.suffix.reset()
-        if not metadata.is_last_stage and view.output_width == width:
-            if self._suffix_scratch is None:
-                self._suffix_scratch = self.suffix.new_scratch()
+        if (
+            not self.gr_config.npu_xllm_beam_decision
+            and not metadata.is_last_stage
+            and view.output_width == width
+            and self._suffix_scratch is None
+        ):
+            self._suffix_scratch = self.suffix.new_scratch()
         rows = tuple(
             states[req_id].block_ids[: (prompt_len + cache.block_size - 1) // cache.block_size]
             for req_id, prompt_len in zip(view.request_ids, view.num_prompt_tokens_by_request)
@@ -405,7 +409,80 @@ class AscendBeamExecution:
                 workspace=self.runner.candidate_workspace,
             )
 
-        self.beams, parents = advance_beams(
+        self.beams = self._advance(metadata, view, candidates)
+        self.previous = metadata
+        output = _logical_output(view.request_ids)
+        if metadata.is_last_stage:
+            return self._terminal(metadata, view, output)
+        return attach_stage_receipt(output, metadata)
+
+    def _xllm_result_width(self, metadata, view, candidates) -> int | None:
+        if (
+            not self.gr_config.npu_xllm_beam_decision
+            or metadata.kind is not GRStageKind.DECODE
+            or self._beam_slots is None
+            or engine_mode(self.runner.vllm_config) != "xllm"
+            or candidates.token_ids.device.type != "npu"
+            or candidates.token_ids.dtype != torch.int32
+            or candidates.logprobs.dtype != torch.float32
+            or view.per_parent_beam_widths is not None
+            or any(width != view.beam_width for width in view.dynamic_beam_widths or ())
+            or view.input_width != view.output_width
+            or view.input_width % 8
+        ):
+            return None
+
+        from vllm_gr.ops.npu._xllm_loader import has_op
+
+        if metadata.is_last_stage:
+            # Stop-aware packing examines every retained path before truncating.
+            result_width = (
+                view.output_width
+                if self._stop_aware(metadata)
+                else min(metadata.output_options.num_return_sequences, view.output_width)
+            )
+            if (
+                result_width % 32 == 0
+                and view.candidate_top_k % 8 == 0
+                # xLLM copies all candidates into a merge buffer of size 2 * result_width.
+                and view.candidate_top_k <= 2 * result_width
+                and has_op("beam_search_rec_final_select")
+            ):
+                return result_width
+        elif (
+            view.input_width <= 128  # Wider middle-step shapes need device validation.
+            and view.candidate_top_k == view.input_width
+            and self.suffix is not None
+            and self.suffix.storage.dtype == torch.bfloat16
+            and has_op("beam_search_group")
+            and has_op("select_unshared_kv")
+        ):
+            storage = self.suffix.storage
+            kv_heads, suffix_slots, head_size = storage.shape[-3:]
+            buffer_bytes = 95 * 1024  # Pinned select_unshared_kv UB capacity per K/V plane.
+            head_bytes = head_size * storage.element_size()
+            # The vendor tiler ignores the suffix axis when choosing its head chunk.
+            copy_heads = min(kv_heads, buffer_bytes // head_bytes)
+            if copy_heads and copy_heads * suffix_slots * head_bytes <= buffer_bytes:
+                return view.output_width
+        return None
+
+    def _advance(self, metadata, view, candidates):
+        result_width = self._xllm_result_width(metadata, view, candidates)
+        if result_width is not None:
+            assert self.beams is not None and self._beam_slots is not None
+            return advance_beams_xllm(
+                self.beams,
+                candidates.token_ids,
+                candidates.logprobs,
+                candidates.valid_mask,
+                result_width=result_width,
+                workspace=self.runner.beam_workspace,
+                kv_slots=self._beam_slots[: view.batch_size],
+                suffix=None if metadata.is_last_stage else self.suffix,
+            )
+
+        beams, parents = advance_beams(
             self.beams,
             candidates.token_ids,
             candidates.logprobs,
@@ -414,25 +491,28 @@ class AscendBeamExecution:
             output_width=view.output_width,
             workspace=self.runner.beam_workspace,
         )
-        self.previous = metadata
-        output = _logical_output(view.request_ids)
-        if metadata.is_last_stage:
-            return self._terminal(metadata, view, output)
-        if metadata.kind is GRStageKind.DECODE:
+        if metadata.kind is GRStageKind.DECODE and not metadata.is_last_stage:
             assert self.suffix is not None
             target = self.suffix
             if view.input_width != view.output_width:
                 target = self._suffix_bank(view.batch_size, view.output_width, self.suffix.steps)
                 self._suffix_scratch = None
+            elif self._suffix_scratch is None:
+                # Same-width V2 fallback allocates scratch here after the model forward.
+                self._suffix_scratch = self.suffix.new_scratch()
             self.suffix.reorder_to(target, parents, self._suffix_scratch)
             self.suffix = target
-        return attach_stage_receipt(output, metadata)
+        return beams
+
+    @staticmethod
+    def _stop_aware(metadata) -> bool:
+        params = metadata.beam_params
+        return not params.ignore_stop_tokens and bool(params.stop_token_ids)
 
     def _pack_terminal(self, metadata):
         assert self.beams is not None
         options = metadata.output_options
-        params = metadata.beam_params
-        stop_aware = not params.ignore_stop_tokens and bool(params.stop_token_ids)
+        stop_aware = self._stop_aware(metadata)
         result = (
             self.beams
             if stop_aware

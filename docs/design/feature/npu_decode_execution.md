@@ -49,6 +49,21 @@ windows, ALiBi, nonzero logits softcap, attention sinks and FP8 KV caches.
 After selection, the worker reorders the surviving suffix histories from the
 old beam order to the new one.
 
+On Ascend V2, `gr.npu_xllm_beam_decision` defaults to `true` and prefers
+xLLM operators where eligible. A fixed-width middle Decode step can use
+`beam_search_group` at aligned widths up to 128. It passes request-local
+parent indices and prefix sums to `select_unshared_kv` if the largest copy
+fits its 95 KiB buffer per K/V plane. The capacity check uses the full
+physical suffix axis in the active bank. In-place reorder keeps the graph's
+suffix bank at the same address. The terminal step uses
+`beam_search_rec_final_select` for aligned result and candidate widths and
+skips KV reorder. Unsupported steps use the standard V2 decision and gather
+path. Set `gr.npu_xllm_beam_decision: false` to use that path for all shapes.
+xLLM's parent grouping and exact-tie selection may differ from the standard
+V2 order.
+
+The V1 runner uses the following reorder paths.
+
 | Reorder path | Requirements |
 | --- | --- |
 | Fused `select_unshared_kv` | Decode mode is `xllm`; the pool's beam dimension is full width (`beam_max_width`); parent indices are grouped by ascending source beam index. |
