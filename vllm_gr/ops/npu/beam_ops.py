@@ -244,6 +244,15 @@ def beam_search_group(
         out_beam_count_prefix_sums, out_sequence)``; the index and prefix
         outputs carry global ``request * beam_width`` offsets.
     """
+    # The native initializer needs one block of eight input lanes. Later
+    # stages need at least four survivors for their history scratch buffer.
+    if (current_step == 0 and sequence.shape[1] < 8) or (current_step > 0 and 0 < top_k < 4):
+        from vllm_gr.ops.onerec_decode import _beam_search_group_torch
+
+        return _beam_search_group_torch(
+            log_probs, top_tokens, top_probs, sequence, current_step, top_k
+        )
+
     custom_ops = _custom_ops()
     if custom_ops is None or not callable(getattr(custom_ops, "beam_search_group", None)):
         raise RuntimeError(

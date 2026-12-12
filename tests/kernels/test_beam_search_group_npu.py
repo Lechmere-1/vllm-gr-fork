@@ -18,6 +18,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from vllm_gr.ops.npu import beam_ops
 from vllm_gr.ops.onerec_decode import _beam_search_group_torch
 
 # mypy: disable-error-code="misc"
@@ -133,6 +134,102 @@ def test_beam_search_group_npu_matches_torch_reference(
     torch.testing.assert_close(npu_logprobs.cpu(), exp_logprobs, rtol=0, atol=1e-5)
     torch.testing.assert_close(npu_prefix.cpu(), exp_prefix, rtol=0, atol=0)
     torch.testing.assert_close(npu_sequence.cpu(), exp_sequence, rtol=0, atol=0)
+
+
+def _build_small_width_inputs(
+    batch: int, width: int, step: int, *, one_per_parent: bool, token_offset: int = 100
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    scores = torch.zeros((batch * width, 1), dtype=torch.float32)
+    tokens = torch.arange(token_offset, token_offset + batch * width * width, dtype=torch.int32)
+    ranks = torch.arange(width * width, dtype=torch.float32).reshape(width, width)
+    if one_per_parent:
+        ranks = ranks.t().contiguous()
+    # Unique binary fractions make every selection and accumulated score exact.
+    probabilities = -(ranks + 1).repeat(batch, 1) / 1024
+    history = 10000 + 10 * torch.arange(batch * width, dtype=torch.int32).reshape(batch, width, 1)
+    history = history + torch.arange(step + 1, dtype=torch.int32)
+    return scores, tokens.reshape(batch * width, width), probabilities, history
+
+
+@pytest.mark.l2
+@pytest.mark.parametrize("batch", [1, 4])
+@pytest.mark.parametrize("beam_width", [1, 2, 3, 4])
+@pytest.mark.parametrize("step", [0, 1, 2, 5])
+@pytest.mark.parametrize("one_per_parent", [False, True])
+def test_small_beam_group_history_matches_reference(
+    batch: int, beam_width: int, step: int, one_per_parent: bool
+) -> None:
+    inputs = _build_small_width_inputs(batch, beam_width, step, one_per_parent=one_per_parent)
+    expected = _beam_search_group_torch(*inputs, step, beam_width)
+    actual = beam_ops.beam_search_group(*(item.to(DEVICE) for item in inputs), step, beam_width)
+    for observed, reference in zip(actual, expected, strict=True):
+        torch.testing.assert_close(observed.cpu(), reference, rtol=0, atol=0)
+
+
+@pytest.mark.l2
+@pytest.mark.parametrize("batch", [1, 4])
+@pytest.mark.parametrize("width", [7, 8])
+def test_beam_group_step_zero_boundary(batch: int, width: int) -> None:
+    inputs = _build_small_width_inputs(batch, width, 0, one_per_parent=False)
+    expected = _beam_search_group_torch(*inputs, 0, width)
+    actual = beam_ops.beam_search_group(*(item.to(DEVICE) for item in inputs), 0, width)
+    for observed, reference in zip(actual, expected, strict=True):
+        torch.testing.assert_close(observed.cpu(), reference, rtol=0, atol=0)
+
+
+@pytest.mark.l2
+@pytest.mark.parametrize("batch", [1, 4])
+@pytest.mark.parametrize("beam_width,top_k", [(4, 1), (4, 2), (4, 3), (4, 4), (2, 4), (3, 4)])
+def test_beam_group_history_with_independent_survivor_count(
+    batch: int, beam_width: int, top_k: int
+) -> None:
+    # Vary the two widths independently: the issue follows the survivor count.
+    inputs = _build_small_width_inputs(batch, beam_width, 1, one_per_parent=True)
+    expected = _beam_search_group_torch(*inputs, 1, top_k)
+    actual = beam_ops.beam_search_group(*(item.to(DEVICE) for item in inputs), 1, top_k)
+    for observed, reference in zip(actual, expected, strict=True):
+        torch.testing.assert_close(observed.cpu(), reference, rtol=0, atol=0)
+
+
+@pytest.mark.l2
+@pytest.mark.parametrize("batch", [1, 4])
+@pytest.mark.parametrize("beam_width", [1, 2, 3, 4])
+def test_small_beam_group_reuses_history_across_two_decode_steps(
+    batch: int, beam_width: int
+) -> None:
+    first_inputs = _build_small_width_inputs(batch, beam_width, 1, one_per_parent=False)
+    first_expected = _beam_search_group_torch(*first_inputs, 1, beam_width)
+    first_actual = beam_ops.beam_search_group(
+        *(item.to(DEVICE) for item in first_inputs), 1, beam_width
+    )
+    for observed, reference in zip(first_actual, first_expected, strict=True):
+        torch.testing.assert_close(observed.cpu(), reference, rtol=0, atol=0)
+
+    _, tokens, probabilities, _ = _build_small_width_inputs(
+        batch, beam_width, 2, one_per_parent=True, token_offset=1000
+    )
+    probabilities = probabilities * 16
+    # The actual second call consumes the first call's selected scores and
+    # history. The CPU oracle follows the same two calls independently.
+    history = torch.nn.functional.pad(first_actual[4], (0, 1), value=-1)
+    actual = beam_ops.beam_search_group(
+        first_actual[2].reshape(-1, 1),
+        tokens.to(DEVICE),
+        probabilities.to(DEVICE),
+        history,
+        2,
+        beam_width,
+    )
+    expected = _beam_search_group_torch(
+        first_expected[2].reshape(-1, 1),
+        tokens,
+        probabilities,
+        torch.nn.functional.pad(first_expected[4], (0, 1), value=-1),
+        2,
+        beam_width,
+    )
+    for observed, reference in zip(actual, expected, strict=True):
+        torch.testing.assert_close(observed.cpu(), reference, rtol=0, atol=0)
 
 
 @pytest.mark.l2
