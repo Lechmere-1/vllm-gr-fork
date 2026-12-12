@@ -56,6 +56,12 @@ class SessionTraceWorkerExtension:
     model_runner: Any
     _session_trace: NPUV2BeamTrace
 
+    def check_session_released(self, request_ids: tuple[str, ...]) -> None:
+        runtime = self.model_runner._gr_ascend_beam
+        beam = runtime.beam_execution
+        assert beam is not None and beam.session is None and not beam.request_ids
+        assert set(request_ids).isdisjoint(runtime.requests)
+
     def session_trace_start(self) -> None:
         self._session_trace = NPUV2BeamTrace(self.model_runner)
 
@@ -152,6 +158,7 @@ def _run_session_case(
         assert event["request_ids"] == first["session_items"], events
     assert all("session_items" not in event for event in events[1:]), events
     assert not llm.llm_engine.has_unfinished_requests()
+    llm.collective_rpc("check_session_released", args=(tuple(first["session_items"]),))
     assert llm.reset_prefix_cache(), "NPU session retained scheduler resources"
     print(f"NPU session: items={count}, stages={events}, passed", flush=True)
     return outputs
