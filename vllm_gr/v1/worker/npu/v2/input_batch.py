@@ -115,9 +115,13 @@ def prepare_input_batch(
             raise ValueError(f"Invalid KV block ID for {req_id}")
         token_ids.extend(tokens)
         positions.extend(range(start, end))
-        slots.extend(
-            table[pos // block_size] * block_size + pos % block_size for pos in range(start, end)
-        )
+        pos = start
+        while pos < end:
+            page, offset = divmod(pos, block_size)
+            count = min(block_size - offset, end - pos)
+            first_slot = table[page] * block_size + offset
+            slots.extend(range(first_slot, first_slot + count))
+            pos += count
         seq_lens.append(end)
         tables.append(table)
         query_starts.append(len(token_ids))
