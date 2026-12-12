@@ -11,6 +11,8 @@ import signal
 import subprocess
 import sys
 import time
+from collections import defaultdict
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -640,18 +642,27 @@ def test_prefill_capture_budget(batch: int, length: int) -> None:
 
 
 @pytest.mark.parametrize(
-    "reports",
-    [
-        [],
-        [{}],
-        [{"captured_shapes": [[2, 256]], "full_dispatches": 0}],
-        [{"captured_shapes": [[1, 256]], "full_dispatches": 1}],
-    ],
+    ("replays", "fallbacks"),
+    [(2, 100), (2, 0), (101, 0), (102, 1), (103, 0)],
 )
-def test_graph_execution_requires_capture_and_replay(reports: Any) -> None:
-    schedule = driver.build_beam_schedule(beam_width=256, generated_steps=3)
+def test_graph_execution_requires_every_measured_decode(replays: int, fallbacks: int) -> None:
+    # B4, 100 prompts: 25 cold and 25 repeated calls, each with two Decode steps.
+    schedule = driver.build_beam_schedule(beam_width=128, generated_steps=3)
+    before = {"captured_shapes": [[4, 128]], "full_dispatches": 2, "fallbacks": 0}
+    good = {**before, "full_dispatches": 102}
+    bad = {**before, "full_dispatches": replays, "fallbacks": fallbacks}
+    with pytest.raises(RuntimeError, match="worker 1: measured"):
+        driver.verify_graph_execution(
+            [before, before], [good, bad], 4, schedule, 128, measured_calls=50
+        )
+
+
+@pytest.mark.parametrize("after", [[], [{}], [{"full_dispatches": 4}]])
+def test_graph_execution_requires_worker_counters(after: list[dict[str, Any]]) -> None:
+    before = [{"full_dispatches": 0, "fallbacks": 0}]
+    schedule = driver.build_beam_schedule(beam_width=128, generated_steps=3)
     with pytest.raises(RuntimeError, match="capture/replay"):
-        driver.verify_graph_execution(reports, 2, schedule, 256)
+        driver.verify_graph_execution(before, after, 4, schedule, 128, measured_calls=2)
 
 
 def test_graph_execution_checks_dynamic_widths() -> None:
@@ -661,8 +672,119 @@ def test_graph_execution_checks_dynamic_widths() -> None:
         dynamic_beam_widths=[256, 512, 512],
         per_parent_beam_widths=[256, 64, 64],
     )
-    reports = [{"captured_shapes": [[2, 256], [2, 512]], "full_dispatches": 1}]
-    driver.verify_graph_execution(reports, 2, schedule, 512)
-    reports[0]["captured_shapes"] = [[2, 512]]
-    with pytest.raises(RuntimeError, match="capture/replay"):
-        driver.verify_graph_execution(reports, 2, schedule, 512)
+    before = [{"full_dispatches": 10, "fallbacks": 3}]
+    after = [{"captured_shapes": [[2, 256], [2, 512]], "full_dispatches": 14, "fallbacks": 3}]
+    assert driver.verify_graph_execution(before, after, 2, schedule, 512, measured_calls=2) == [
+        {"full_dispatches": 4, "expected": 4, "fallbacks": 0}
+    ]
+    after[0]["captured_shapes"] = [[2, 512]]
+    with pytest.raises(RuntimeError, match="missing shapes"):
+        driver.verify_graph_execution(before, after, 2, schedule, 512, measured_calls=2)
+
+
+@pytest.mark.parametrize(
+    ("failure", "warmup"),
+    [
+        ("before", 0),
+        ("after", 0),
+        ("refresh", 0),
+        ("empty-refresh", 0),
+        (None, 0),
+        pytest.param(None, 1, id="live-measurement-boundaries"),
+    ],
+)
+def test_graph_stats_preserve_measured_window(
+    failure: str | None, warmup: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A B4 run measures 25 cold/repeated pairs, with two Decode steps per call.
+    replays = 0
+    snapshots: list[int] = []
+
+    def read_stats(method: str) -> list[dict[str, Any]]:
+        assert method == "get_gr_beam_graph_runtime_stats"
+        snapshots.append(replays)
+        phase = ("before", "after", "refresh")[len(snapshots) - 1]
+        if phase == failure:
+            raise TimeoutError("stats RPC timed out")
+        if phase == "refresh" and failure == "empty-refresh":
+            return []
+        return [{"captured_shapes": [[4, 128]], "full_dispatches": replays, "fallbacks": 0}]
+
+    llm = Mock()
+    llm.collective_rpc.side_effect = read_stats
+    monkeypatch.setitem(sys.modules, "transformers", Mock())
+    monkeypatch.setitem(sys.modules, "vllm_gr.sampling_params", Mock())
+    monkeypatch.setitem(
+        sys.modules, "vllm_gr.entrypoints.gr", SimpleNamespace(GRLLM=lambda **kw: nullcontext(llm))
+    )
+    monkeypatch.setattr(driver, "_npu_event_sanity", Mock())
+    monkeypatch.setattr(driver, "verify_npu_runner", Mock(return_value=["AscendGRModelRunner"]))
+    monkeypatch.setattr(driver, "make_prompt", Mock(return_value=[1] * 128))
+    monkeypatch.setattr(driver, "build_v1_constraint_config", Mock(return_value=({}, {})))
+    cold = {
+        "e2e_ms": 2.0,
+        "cached_tokens": [0] * 4,
+        "expected_cached_tokens": [128] * 4,
+        "request_ids": ["a", "b", "c", "d"],
+        "cache_hit_verified": False,
+        "sequences_per_request": [128] * 4,
+        "returned_beams": 512,
+        "aggregate_output_tokens": 1536,
+    }
+    hit = dict(cold, e2e_ms=1.0, cached_tokens=[128] * 4, cache_hit_verified=True)
+    canonical_samples = iter([cold, hit] * (warmup + 25))
+
+    def canonical(*args: Any) -> dict[str, Any]:
+        nonlocal replays
+        replays += 2
+        return next(canonical_samples)
+
+    def diagnostic(*args: Any) -> dict[str, Any]:
+        nonlocal replays
+        replays += 2
+        return defaultdict(float)
+
+    monkeypatch.setattr(driver, "measure_request_canonical", canonical)
+    monkeypatch.setattr(driver, "measure_request_diagnostic", diagnostic)
+    output = tmp_path / "raw.json"
+    argv = benchmark._scenario_argv(
+        output=output, model="model", triples=tmp_path / "triples.json", spec="4:128:128"
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            *argv[2:],
+            "--num-prompts",
+            "100",
+            "--warmup-requests",
+            str(warmup),
+            "--diagnostic-prompts",
+            "1",
+        ],
+    )
+    if failure in ("before", "after"):
+        with pytest.raises(RuntimeError, match="cannot verify NPU graph execution"):
+            driver.main()
+        assert not output.exists()
+        assert llm.collective_rpc.call_count == (1 if failure == "before" else 2)
+        return
+
+    assert driver.main() == 0
+    assert snapshots == ([4, 104, 108] if warmup else [0, 100, 104])
+    raw = json.loads(output.read_text())
+    assert raw["miss"]["e2e_ms"] == [2.0] * 25
+    assert raw["hit"]["e2e_ms"] == [1.0] * 25
+    engine = raw["engine_config"]
+    assert engine["measured_decode_graph"] == [
+        {"full_dispatches": 100, "expected": 100, "fallbacks": 0}
+    ]
+    expected = snapshots[1] if failure else snapshots[2]
+    assert raw["npu_beam_graph"]["full_dispatches"] == expected
+    assert engine["graph_execution"] == [raw["npu_beam_graph"]]
+    if failure == "refresh":
+        assert "stats RPC timed out" in engine["graph_execution_refresh_error"]
+    elif failure == "empty-refresh":
+        assert engine["graph_execution_refresh_error"] == "incomplete worker counters"
+    else:
+        assert "graph_execution_refresh_error" not in engine
