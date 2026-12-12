@@ -7,10 +7,12 @@ import argparse
 import json
 import logging
 import os
+from itertools import groupby
 from json import JSONDecodeError
 from pathlib import Path
 from typing import Any, Optional
 
+import numpy as np
 import pandas as pd
 import regex as re
 
@@ -63,19 +65,33 @@ def _maybe_parse_json(value: Any) -> Any:
 
 def _extract_sid_sequences(answer: Any) -> list[list[str]]:
     """Extract all SID sequences in reduced_catalog format from answer payload."""
+    # pandas returns NumPy arrays for native Parquet list cells.
+    if isinstance(answer, np.ndarray):
+        answer = answer.tolist()
     answer = _maybe_parse_json(answer)
     if _is_empty_value(answer):
         return []
 
     if isinstance(answer, (list, tuple, set)):
         sequences: list[list[str]] = []
-        for item in answer:
-            sequences.extend(_extract_sid_sequences(item))
+        # Wrappers and complete answers delimit runs of individual semantic tokens.
+        ordered = not isinstance(answer, set)
+        for fragments, items in groupby(
+            answer,
+            key=lambda item: ordered
+            and isinstance(item, str)
+            and bool(SID_TOKEN_PATTERN.fullmatch(item)),
+        ):
+            if fragments:
+                sequences.append([SID_BEGIN_TOKEN, *items, SID_END_TOKEN])
+            else:
+                for item in items:
+                    sequences.extend(_extract_sid_sequences(item))
         return sequences
 
     if isinstance(answer, dict):
         for key in ("answer", "answers", "sid", "sids", "result", "results"):
-            if key in answer:
+            if not _is_empty_value(answer.get(key)):
                 return _extract_sid_sequences(answer[key])
         return []
 
