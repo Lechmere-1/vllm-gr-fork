@@ -940,18 +940,57 @@ def prefill_buckets(batch_size: int, input_length: int, max_model_len: int) -> l
     )
 
 
+def read_graph_execution(llm: Any, *, required: bool) -> list[dict[str, Any]]:
+    try:
+        return cast(list[dict[str, Any]], llm.collective_rpc("get_gr_beam_graph_runtime_stats"))
+    except Exception as exc:
+        if required:
+            raise RuntimeError("cannot verify NPU graph execution") from exc
+        return [{"unavailable": f"{type(exc).__name__}: {exc}"}]
+
+
 def verify_graph_execution(
-    reports: Any, batch_size: int, schedule: dict[str, Any], beam_width: int
-) -> None:
-    """Require observed native Decode capture and replay on every worker."""
+    before: list[dict[str, Any]],
+    after: list[dict[str, Any]],
+    batch_size: int,
+    schedule: dict[str, Any],
+    beam_width: int,
+    *,
+    measured_calls: int,
+) -> list[dict[str, int]]:
+    """Require every measured Decode step to replay on every worker."""
     widths = schedule["dynamic_beam_widths"] or [beam_width] * schedule["generated_steps"]
-    expected = {(batch_size, width) for width in widths[:-1]}
-    if not reports or not isinstance(reports, list):
-        raise RuntimeError("NPU Beam graph capture/replay was not observed")
-    for stats in reports:
+    expected_shapes = {(batch_size, width) for width in widths[:-1]}
+    expected_replays = measured_calls * (len(widths) - 1)
+    if (
+        not isinstance(before, list)
+        or not isinstance(after, list)
+        or not before
+        or len(before) != len(after)
+    ):
+        raise RuntimeError("NPU Beam graph capture/replay requires matching worker reports")
+    measured = []
+    for rank, (baseline, stats) in enumerate(zip(before, after, strict=True)):
+        for report in (baseline, stats):
+            if not isinstance(report, dict) or not all(
+                isinstance(report.get(key), int) for key in ("full_dispatches", "fallbacks")
+            ):
+                raise RuntimeError(
+                    f"NPU Beam graph capture/replay counters missing on worker {rank}"
+                )
         captured = {tuple(shape) for shape in stats.get("captured_shapes", ())}
-        if not expected.issubset(captured) or stats.get("full_dispatches", 0) <= 0:
-            raise RuntimeError(f"NPU Beam graph capture/replay was not observed: {stats}")
+        replays = stats["full_dispatches"] - baseline["full_dispatches"]
+        fallbacks = stats["fallbacks"] - baseline["fallbacks"]
+        if not expected_shapes.issubset(captured) or replays != expected_replays or fallbacks != 0:
+            raise RuntimeError(
+                f"NPU Beam graph capture/replay failed on worker {rank}: "
+                f"measured {replays}/{expected_replays} Decode replays, {fallbacks} fallbacks, "
+                f"missing shapes {sorted(expected_shapes - captured)}"
+            )
+        measured.append(
+            {"full_dispatches": replays, "expected": expected_replays, "fallbacks": fallbacks}
+        )
+    return measured
 
 
 def summarize_diagnostic_samples(
@@ -1086,6 +1125,8 @@ def run_scenario(args: argparse.Namespace) -> dict[str, Any]:
 
         miss_samples: list[dict[str, Any]] = []
         hit_samples: list[dict[str, Any]] = []
+        graph_required = args.execution == "graph"
+        before = read_graph_execution(llm, required=True) if graph_required else []
         for index, group in enumerate(groups, start=1):
             if not llm.reset_prefix_cache():
                 raise RuntimeError(f"prefix cache reset failed before measured batch {index}")
@@ -1094,6 +1135,18 @@ def run_scenario(args: argparse.Namespace) -> dict[str, Any]:
                 raise RuntimeError("cold request unexpectedly reused prefix-cache tokens")
             miss_samples.append(cold)
             hit_samples.append(measure_request_canonical(llm, group, params))
+
+        measured_decode_graph = None
+        if graph_required:
+            graph_execution = read_graph_execution(llm, required=True)
+            measured_decode_graph = verify_graph_execution(
+                before,
+                graph_execution,
+                args.batch_size,
+                schedule,
+                args.beam_width,
+                measured_calls=2 * len(groups),  # One cold and one repeated call per batch.
+            )
 
         # Stage timing deliberately runs after every canonical sample so its
         # monkeypatches cannot inflate the official daily E2E trend.
@@ -1121,15 +1174,9 @@ def run_scenario(args: argparse.Namespace) -> dict[str, Any]:
                 )
                 break
 
-        graph_execution: Any = None
-        try:
-            graph_execution = llm.collective_rpc("get_gr_beam_graph_runtime_stats")
-        except Exception as exc:
-            if args.execution == "graph":
-                raise RuntimeError("cannot verify NPU graph execution") from exc
-            graph_execution = [{"unavailable": f"{type(exc).__name__}: {exc}"}]
-        if args.execution == "graph":
-            verify_graph_execution(graph_execution, args.batch_size, schedule, args.beam_width)
+        # Preserve the cumulative snapshot in the existing raw artifact fields.
+        if not graph_required or diagnostic_count:
+            graph_execution = read_graph_execution(llm, required=graph_required)
 
     finished_at = datetime.now(timezone.utc)
     fields = (
@@ -1334,6 +1381,7 @@ def run_scenario(args: argparse.Namespace) -> dict[str, Any]:
                 "oversized_cold_prefill": "eager; Decode graph capture/replay remains required",
             },
             "graph_execution": graph_execution,
+            "measured_decode_graph": measured_decode_graph,
         },
         "npu_beam_graph": npu_beam_graph,
     }

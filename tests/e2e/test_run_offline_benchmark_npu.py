@@ -640,18 +640,27 @@ def test_prefill_capture_budget(batch: int, length: int) -> None:
 
 
 @pytest.mark.parametrize(
-    "reports",
-    [
-        [],
-        [{}],
-        [{"captured_shapes": [[2, 256]], "full_dispatches": 0}],
-        [{"captured_shapes": [[1, 256]], "full_dispatches": 1}],
-    ],
+    ("replays", "fallbacks"),
+    [(2, 100), (2, 0), (101, 0), (102, 1), (103, 0)],
 )
-def test_graph_execution_requires_capture_and_replay(reports: Any) -> None:
-    schedule = driver.build_beam_schedule(beam_width=256, generated_steps=3)
+def test_graph_execution_requires_every_measured_decode(replays: int, fallbacks: int) -> None:
+    # B4, 100 prompts: 25 cold and 25 repeated calls, each with two Decode steps.
+    schedule = driver.build_beam_schedule(beam_width=128, generated_steps=3)
+    before = {"captured_shapes": [[4, 128]], "full_dispatches": 2, "fallbacks": 0}
+    good = {**before, "full_dispatches": 102}
+    bad = {**before, "full_dispatches": replays, "fallbacks": fallbacks}
+    with pytest.raises(RuntimeError, match="worker 1: measured"):
+        driver.verify_graph_execution(
+            [before, before], [good, bad], 4, schedule, 128, measured_calls=50
+        )
+
+
+@pytest.mark.parametrize("after", [[], [{}], [{"full_dispatches": 4}]])
+def test_graph_execution_requires_worker_counters(after: list[dict[str, Any]]) -> None:
+    before = [{"full_dispatches": 0, "fallbacks": 0}]
+    schedule = driver.build_beam_schedule(beam_width=128, generated_steps=3)
     with pytest.raises(RuntimeError, match="capture/replay"):
-        driver.verify_graph_execution(reports, 2, schedule, 256)
+        driver.verify_graph_execution(before, after, 4, schedule, 128, measured_calls=2)
 
 
 def test_graph_execution_checks_dynamic_widths() -> None:
@@ -661,8 +670,11 @@ def test_graph_execution_checks_dynamic_widths() -> None:
         dynamic_beam_widths=[256, 512, 512],
         per_parent_beam_widths=[256, 64, 64],
     )
-    reports = [{"captured_shapes": [[2, 256], [2, 512]], "full_dispatches": 1}]
-    driver.verify_graph_execution(reports, 2, schedule, 512)
-    reports[0]["captured_shapes"] = [[2, 512]]
-    with pytest.raises(RuntimeError, match="capture/replay"):
-        driver.verify_graph_execution(reports, 2, schedule, 512)
+    before = [{"full_dispatches": 10, "fallbacks": 3}]
+    after = [{"captured_shapes": [[2, 256], [2, 512]], "full_dispatches": 14, "fallbacks": 3}]
+    assert driver.verify_graph_execution(before, after, 2, schedule, 512, measured_calls=2) == [
+        {"full_dispatches": 4, "expected": 4, "fallbacks": 0}
+    ]
+    after[0]["captured_shapes"] = [[2, 512]]
+    with pytest.raises(RuntimeError, match="missing shapes"):
+        driver.verify_graph_execution(before, after, 2, schedule, 512, measured_calls=2)
