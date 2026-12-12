@@ -10,6 +10,7 @@ import json
 import os
 import sys
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 from statistics import mean
 from time import perf_counter
@@ -331,11 +332,18 @@ def execute_beam_batch(
 
 
 def benchmark_beam_search(
-    llm: Any, args: argparse.Namespace, prompts: list[Any], params: Any
+    llm: Any,
+    args: argparse.Namespace,
+    prompts: list[Any],
+    params: Any,
+    *,
+    start_measurement: Callable[[], None] | None = None,
 ) -> tuple[list[Any], dict[str, Any]]:
     for iteration in range(args.warmup_runs):
         execute_beam_batch(llm, args, isolate_prompts(prompts, f"warmup-{iteration}"), params)
 
+    if start_measurement is not None:
+        start_measurement()
     latencies_ms: list[float] = []
     returned_beams: list[int] = []
     outputs: list[Any] = []
@@ -409,11 +417,18 @@ def benchmark_beam_search(
 
 
 def run_beam_search(
-    llm: Any, args: argparse.Namespace, prompts: list[Any], params: Any
-) -> list[Any]:
+    llm: Any,
+    args: argparse.Namespace,
+    prompts: list[Any],
+    params: Any,
+    *,
+    start_measurement: Callable[[], None] | None = None,
+) -> tuple[list[Any], int]:
     if args.profile_dir is None:
+        if start_measurement is not None:
+            start_measurement()
         outputs: list[Any] = execute_beam_batch(llm, args, prompts, params)
-        return outputs
+        return outputs, 1
 
     def run_once(iteration: int) -> list[Any]:
         isolated = isolate_prompts(prompts, f"profile-{iteration}")
@@ -422,15 +437,19 @@ def run_beam_search(
 
     for iteration in range(args.profile_warmup_runs):
         run_once(iteration)
+    if start_measurement is not None:
+        start_measurement()
     llm.start_profile(f"offline_beam_v1_{args.execution}_b{args.batch_size}_w{args.beam_width}")
+    measured_runs = 0
     try:
         for iteration in range(
             args.profile_warmup_runs, args.profile_warmup_runs + args.profile_runs
         ):
             outputs = run_once(iteration)
+            measured_runs += 1
     finally:
         llm.stop_profile()
-    return outputs
+    return outputs, measured_runs
 
 
 def make_prompt(tokenizer: Any, path: Path | None, input_len: int | None) -> list[int]:
@@ -822,10 +841,21 @@ def run(args: argparse.Namespace, artifact_path: Path | None = None) -> None:
             for request_index in range(args.batch_size)
         ]
         benchmark = None
+        before: dict[str, Any] = {}
+
+        def snapshot_graph_stats() -> None:
+            before.update(llm.collective_rpc("get_gr_beam_graph_runtime_stats")[0])
+
+        start_measurement = snapshot_graph_stats if is_npu and args.execution == "graph" else None
         if args.repeat is not None:
-            outputs, benchmark = benchmark_beam_search(llm, args, request_prompts, params)
+            outputs, benchmark = benchmark_beam_search(
+                llm, args, request_prompts, params, start_measurement=start_measurement
+            )
+            runs = len(benchmark["runs"])
         else:
-            outputs = run_beam_search(llm, args, request_prompts, params)
+            outputs, runs = run_beam_search(
+                llm, args, request_prompts, params, start_measurement=start_measurement
+            )
         if getattr(args, "cot", False):
             print(json.dumps({"cot_beam": args.cot_last_report}, ensure_ascii=False))
             if any(row["thinking_truncated"] for row in args.cot_last_report["requests"]):
@@ -835,6 +865,22 @@ def run(args: argparse.Namespace, artifact_path: Path | None = None) -> None:
                 )
         if is_npu and args.execution == "graph":
             stats = llm.collective_rpc("get_gr_beam_graph_runtime_stats")[0]
+            expected_full = runs * (args.generated_steps - 1)
+            full = stats["full_dispatches"] - before["full_dispatches"]
+            replays = {
+                name: stats.get("replays", {}).get(name, 0) - before.get("replays", {}).get(name, 0)
+                for name in ("TND", "BSND", "piecewise_decode")
+            }
+            stats = {
+                **stats,
+                "measured": {
+                    "runs": runs,
+                    "full_dispatches": full,
+                    "expected_full_dispatches": expected_full,
+                    "fallbacks": stats.get("fallbacks", 0) - before.get("fallbacks", 0),
+                    **replays,
+                },
+            }
             print(
                 json.dumps(
                     {"npu_beam_graph": stats},
@@ -846,10 +892,17 @@ def run(args: argparse.Namespace, artifact_path: Path | None = None) -> None:
             expected_shapes = {(args.batch_size, width) for width in decode_widths}
             captured_shapes = {tuple(shape) for shape in stats.get("captured_shapes", ())}
             # N=1 finishes in Prefill and must not require a Decode graph.
-            if args.generated_steps > 1 and (
-                not expected_shapes.issubset(captured_shapes) or not stats["full_dispatches"]
-            ):
-                raise RuntimeError("NPU Beam graph capture/replay was not observed")
+            missing_shapes = sorted(expected_shapes - captured_shapes)
+            if args.generated_steps > 1 and missing_shapes:
+                raise RuntimeError(
+                    f"NPU Beam Decode graph missing captured shapes: {missing_shapes}"
+                )
+            if args.generated_steps > 1 and full != expected_full:
+                raise RuntimeError(
+                    f"NPU Beam Decode replay mismatch over {runs} measured run(s): "
+                    f"expected {expected_full} FULL dispatches, observed {full} "
+                    f"(delta {full - expected_full:+d})"
+                )
             if benchmark is not None:
                 benchmark["npu_beam_graph"] = stats
 

@@ -616,8 +616,10 @@ done
 Keep the model, prompt, generation budget, memory setting and device identical
 across B values. Request throughput is `B * repeat / total_timed_seconds`; batch
 latency divided by B is only amortized cost, not individual request latency.
-NPU graph counters saved in the report include both warmup and measured runs;
-check the captured shape and `fallbacks` when comparing graph performance.
+The `npu_beam_graph.measured` counters cover only measured runs. For multi-step
+generation, the example requires one FULL Decode replay per measured Decode
+stage. Check `TND` and `BSND` for actual Prefill graph replays. The surrounding
+worker counters include warmup and are retained for diagnostics.
 
 ### Per-stage Beam widths through the Python API
 
