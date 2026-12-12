@@ -7,10 +7,13 @@ import argparse
 import json
 import logging
 import os
+from collections.abc import Iterator
+from itertools import groupby
 from json import JSONDecodeError
 from pathlib import Path
 from typing import Any, Optional
 
+import numpy as np
 import pandas as pd
 import regex as re
 
@@ -21,11 +24,15 @@ SID_BEGIN_TOKEN = "<|sid_begin|>"
 SID_END_TOKEN = "<|sid_end|>"
 SID_BLOCK_PATTERN = re.compile(r"<\|sid_begin\|>(.*?)<\|sid_end\|>", re.DOTALL)
 SID_TOKEN_PATTERN = re.compile(r"<s_[^>\s]+>")
+# An unwrapped three-token SID may be split into one- or two-token elements.
+SID_FRAGMENT_PATTERN = re.compile(
+    rf"{SID_TOKEN_PATTERN.pattern}(?:\s*{SID_TOKEN_PATTERN.pattern})?"
+)
 
 
 def _is_empty_value(value: Any) -> bool:
     """Check if a value is None, NaN, or empty."""
-    if value is None:
+    if value is None or value is pd.NA:
         return True
 
     if isinstance(value, float):
@@ -61,22 +68,69 @@ def _maybe_parse_json(value: Any) -> Any:
         return value
 
 
+def _join_wrapped_fragments(items: list[Any] | tuple[Any, ...]) -> Iterator[Any]:
+    """Keep a wrapped SID together when Parquet splits it across string elements."""
+    pending: list[str] = []
+    for item in items:
+        if not isinstance(item, str):
+            if pending and _is_empty_value(item):
+                continue
+            yield from pending
+            pending.clear()
+            yield item
+            continue
+        item = item.strip()
+        if pending:
+            pending.append(item)
+            if SID_END_TOKEN not in item:
+                continue
+            item = "".join(pending)
+            pending.clear()
+        if item.rfind(SID_BEGIN_TOKEN) > item.rfind(SID_END_TOKEN):
+            pending.append(item)
+        else:
+            yield item
+    yield from pending
+
+
 def _extract_sid_sequences(answer: Any) -> list[list[str]]:
     """Extract all SID sequences in reduced_catalog format from answer payload."""
+    # pandas returns NumPy arrays for native Parquet list cells.
+    if isinstance(answer, np.ndarray):
+        answer = answer.tolist()
     answer = _maybe_parse_json(answer)
     if _is_empty_value(answer):
         return []
 
-    if isinstance(answer, (list, tuple, set)):
+    if isinstance(answer, set):
+        return [sequence for item in answer for sequence in _extract_sid_sequences(item)]
+
+    if isinstance(answer, (list, tuple)):
         sequences: list[list[str]] = []
-        for item in answer:
-            sequences.extend(_extract_sid_sequences(item))
+        # Complete SID strings and nested answers delimit runs of bare fragments.
+        for fragments, items in groupby(
+            _join_wrapped_fragments(answer),
+            key=lambda item: isinstance(item, str) and bool(SID_FRAGMENT_PATTERN.fullmatch(item)),
+        ):
+            if fragments:
+                tokens: list[str] = []
+                for item in items:
+                    part = SID_TOKEN_PATTERN.findall(item)
+                    if tokens and part[0].startswith("<s_a_"):
+                        sequences.append([SID_BEGIN_TOKEN, *tokens, SID_END_TOKEN])
+                        tokens = []
+                    tokens.extend(part)
+                sequences.append([SID_BEGIN_TOKEN, *tokens, SID_END_TOKEN])
+            else:
+                for item in items:
+                    sequences.extend(_extract_sid_sequences(item))
         return sequences
 
     if isinstance(answer, dict):
         for key in ("answer", "answers", "sid", "sids", "result", "results"):
-            if key in answer:
-                return _extract_sid_sequences(answer[key])
+            candidate = _maybe_parse_json(answer.get(key))
+            if not _is_empty_value(candidate):
+                return _extract_sid_sequences(candidate)
         return []
 
     text = str(answer)
@@ -105,7 +159,7 @@ def _extract_answer_from_row(row: pd.Series, columns: pd.Index) -> Any:
         metadata_raw = row.get("metadata")
         metadata_raw = _maybe_parse_json(metadata_raw)
         if isinstance(metadata_raw, dict):
-            answer = metadata_raw.get("answer")
+            answer = _maybe_parse_json(metadata_raw.get("answer"))
 
     if _is_empty_value(answer) and "answer" in columns:
         answer = row.get("answer")
