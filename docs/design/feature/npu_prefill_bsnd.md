@@ -10,13 +10,13 @@ reuses the fused attention parameters captured for every layer.
 ## Capture selection
 
 A capture shape `(T, B)` reserves `T` token slots for exactly `B` requests, so
-each request gets `T / B` slots. The runner selects the smallest ready BSND
-capture that satisfies both conditions:
+each request gets `T / B` slots. The
+[Ascend V2 graph manager](../../../vllm_gr/v1/worker/npu/v2/acl_graph.py)
+selects the smallest captured BSND shape that satisfies both conditions:
 
 - `B` equals the batch's request count. A `(512, 4)` capture cannot serve two
   requests.
-- `T / B` is at least the longest scheduled prompt length
-  (`num_prompt_tokens`) in the batch.
+- `T / B` is at least the longest scheduled prompt length in the batch.
 
 `B` may be 1, 2 or 4; `T` must be positive and divisible by `B`. Ascend V2
 accepts sizes from the TND Prefill buckets and from the previous bucket grid
@@ -26,8 +26,8 @@ the effective batch limit and `T / B` to fit the per-request KV bound.
 ## Replay and fallback
 
 1. **Place prompts.** Write complete prompts in native input-batch order and
-   pad each region on the right. A padding slot maps to token slot `-1` and
-   skips the KV write.
+   pad each region on the right. A padding slot maps to a graph-owned scratch
+   page, so its KV write never reaches a scheduler-visible page.
 2. **Replay.** Fused attention reads Q/K/V for this Prefill, materializing
    contiguous tensors when the inputs are not contiguous. The causal mask
    protects real-token results, and the model writes real K/V to the paged
@@ -35,28 +35,38 @@ the effective batch limit and `T / B` to fit the per-request KV bound.
 3. **Compact.** Gather the real hidden states in the order expected by the
    logits indices.
 
-Per-call input tensors can change between requests. The runner copies their
-contents into the input buffers bound at capture. If one of those captured
-buffers is replaced, replay raises a `RuntimeError` with `recapture is required`.
+Per-call input tensors can change between requests. Before replay, the graph
+manager copies the live values into the buffers bound at capture. BSND replay
+copies the token IDs, positions and slot mappings; a TND replay also copies
+the block table, because TND fused attention reads the paged cache while BSND
+FIA reads the projected Q/K/V for this Prefill.
 
 | Dispatch condition | Action |
 | --- | --- |
-| All prompts fully scheduled, zero computed tokens, batch shape matches a ready BSND capture | Replay BSND and compact the real outputs. |
-| A prefix-cache hit introduces history, no shape fits, or the batch carries `intermediate_tensors`, `inputs_embeds` or extra model kwargs | Skip BSND and try the TND graph or native Prefill. |
-| A required per-call tensor is missing, its dimensions are incompatible, or token counts do not fit the capture | Fall through to TND. |
-| A TND replay has an incompatible block-table shape, or a padded KV length exceeds the captured workspace limit or any layer's page capacity | Decline before task updates and use native Prefill. |
-| The captured-buffer identity check fails, or the capture itself fails on an eligible backend | Propagate the error. |
+| Every prompt is fully scheduled with zero computed tokens, and a captured BSND shape matches the request count and the longest prompt | Replay BSND and compact the real outputs. |
+| A prompt has computed tokens, or no BSND shape fits | Skip BSND and try the TND graph. |
+| A TND bucket fits the scheduled tokens, the padded KV length stays within the capture's KV bound, and the block table fits the capture | Replay the TND graph. |
+| The batch exceeds the captured request limit | Skip BSND and every TND bucket; both layouts share the graph manager's `max_batch` limit. |
+| A User-history KV Prefill reaches replay | Bypass BSND even on a cold miss and replay only a TND capture whose token bucket exactly matches the scheduled token count. |
+| A User-history KV Prefill finds no matching TND capture | Raise `UserKVGraphReplayRejected` before the eager fallback. |
+| An ordinary Prefill misses every bucket and its token count exceeds the largest effective TND bucket | Run the compiled model with ACL Graph replay disabled. |
+| Any other Prefill miss | Use eager Prefill. |
+| A capture fails | Propagate the error and fail startup. |
 
-Every attention group must use the Beam/CUSTOM metadata builder for Beam
-Prefill capture; native or mixed-backend models skip these captures. BSND
-rejects KV sharing, sliding windows, softcap, sinks, ALiBi and FP8 KV. FIA
-workspace and log-sum-exp buffers are cached per BSND shape in the capture
-metadata (`bsnd_resources`), so their addresses are baked into the graph and
-reused on every replay.
+If an attention task update fails after it starts, the error propagates and
+later replays raise a `RuntimeError` until the worker restarts.
 
-**TND capture with BSND enabled.** A TND capture failure is fatal when a
-BSND spec is configured. The runner captures BSND first, and the TND capture
-loop re-raises while that spec is active.
+The Beam attention backend rejects KV sharing, sliding windows, softcap,
+sinks, ALiBi and KV caches other than FP16 and BF16 when its layers are built.
+Each captured graph caches its fused-attention workspace and log-sum-exp
+buffer, so their addresses are baked into the graph. TND captures reuse
+fixed-address scratch: the graph manager captures the largest bucket first,
+and a later bucket reuses an earlier workspace whenever the dtype and device
+match and the earlier buffer is at least as large. Shape-based reuse applies
+only to the per-layer workspaces inside one capture.
+
+**Capture order with BSND enabled.** The graph manager captures BSND shapes
+first, then TND buckets from largest to smallest.
 
 ## Configuration
 
@@ -68,7 +78,7 @@ gr:
 
 `gr.npu_bsnd_capture_specs` is a semicolon-separated string. An empty string
 or an absent key disables BSND; YAML `null` is rejected. Shapes are parsed and
-validated when the Prefill graph runner initializes, so invalid shapes fail
+validated when the Ascend V2 graph manager initializes, so invalid shapes fail
 initialization only when `gr.prefill_graph_enabled` is true.
 
 ## Performance
@@ -80,17 +90,17 @@ to the first keeps the total at 512 while requiring a 1024-slot capture.
 
 ## Validation
 
-The [BSND tests](../../../tests/v1/worker/test_prefill_bsnd_npu.py) cover shape
-selection, row order, compaction, fallback, buffer identity and the decline
-path; padding writes are checked indirectly through the compaction destination
-and the slot buffer. Run `python tools/pre_commit/mypy.py 3.12 tests/v1/worker/test_prefill_bsnd_npu.py`
-for the host regression file.
+The [Ascend V2 Prefill graph test](../../../tests/v1/worker/test_ascend_v2_prefill.py)
+replays real graphs on an NPU. It covers TND replay with padding routed to
+private scratch pages, the declined replay when a batch exceeds the KV bound
+and the safe replay that follows it, BSND replay with unequal prompt lengths
+and compaction, and the dispatch of User-history KV requests.
 
 ## Source map
 
 | File | Responsibility |
 | --- | --- |
-| [Ascend V2 graph manager](../../../vllm_gr/v1/worker/npu/v2/acl_graph.py) | Parses shapes, captures buffers and compacts replay output. |
-| [Ascend V2 Beam runner](../../../vllm_gr/v1/worker/npu/v2/beam_runner.py) | Select BSND at dispatch and fall back to TND or native Prefill. |
+| [Ascend V2 graph manager](../../../vllm_gr/v1/worker/npu/v2/acl_graph.py) | Parses shapes, selects BSND or TND at dispatch, captures buffers and compacts replay output. |
+| [Ascend V2 Beam runtime](../../../vllm_gr/v1/worker/npu/v2/execution.py) | Replays a graph for the Prefill stage, raises `UserKVGraphReplayRejected` for a User-history KV Prefill without a live graph, and falls back to the compiled model or eager Prefill when no graph fits. |
 | [Packaged configuration](../../../vllm_gr/config/default_config.yaml) | Defines Prefill buckets and BSND settings. |
 | [Ascend Decode execution](npu_decode_execution.md) | Describes how beams consume the prompt pages after Prefill. |

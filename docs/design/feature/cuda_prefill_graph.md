@@ -51,8 +51,8 @@ is used unchanged.
 
 Paged attention reads KV from the cache. For a fresh, complete prompt, dense
 attention can read contiguous K/V from the current layer's projection. Both
-paths populate the real KV cache for Decode. Only the GR runners' fresh-Prefill
-capture scope permits dense attention during graph capture.
+paths populate the real KV cache for Decode. Only the GR fresh-Prefill capture
+scope on CUDA ModelRunner V2 permits dense attention during graph capture.
 
 Dense Prefill requires prefix caching, chunked Prefill and KV connectors to be
 disabled. The worker checks live context and scheduled lengths. Batch-invariant
@@ -99,7 +99,7 @@ compare attention outputs on CUDA.
 | File | Responsibility |
 | --- | --- |
 | [Prefill graph runner](../../../vllm_gr/v1/worker/cuda/v2/gpu_prefill_graph_runner_v2.py) | Builds the FULL and PIECEWISE plan and selects a descriptor at dispatch. |
-| [Shared Prefill graph utilities](../../../vllm_gr/v1/worker/prefill_graph_common.py) | Resolves bucket limits, allocates buffers and matches live token counts. The NPU Prefill graph runner also resolves its KV bound here. |
+| [Shared Prefill graph utilities](../../../vllm_gr/v1/worker/prefill_graph_common.py) | Resolves bucket limits, allocates buffers and matches live token counts. The [Ascend V2 graph manager](npu_prefill_bsnd.md) also takes its default Prefill buckets from here. |
 | [Dense Prefill attention](../../../vllm_gr/v1/attention/backends/beam_attn_gpu.py) | Checks whether attention can use projected KV. |
 
 The next generation stage uses [CUDA Decode attention](cuda_decode_attention.md).

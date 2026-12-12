@@ -20,7 +20,8 @@ the change affects runtime behavior.
   `false`, or empty values where the contract does. For renamed or retired
   settings, identify existing callers and establish compatibility behavior
   before editing.
-- Identify the supported devices, runner generations, and affected entrypoints.
+- Identify the supported devices, the ModelRunner V2 implementation each one
+  uses, and affected entrypoints.
   Trace actual producers and consumers. A frontend-only option does not need
   to cross into the worker snapshot.
 
@@ -35,8 +36,8 @@ callers, and consumers rather than changing every layer indiscriminately.
 | YAML layering and canonical mapping | `vllm_gr/config/parser.py`, `vllm_gr/engine/startup.py` |
 | Public Python and CLI startup | `vllm_gr/entrypoints/llm.py`, `vllm_gr/entrypoints/cli/serve.py`, `vllm_gr/entrypoints/cli/serve_config.py`, `vllm_gr/engine/arg_utils.py` (`vllm_gr/engine/arg_utils_gr.py` is its compatibility import) |
 | Frontend/listener settings | `vllm_gr/entrypoints/grpc/serve.py`, `vllm_gr/entrypoints/serve/management.py`, applicable startup parser |
-| Device admission and backend plan | `vllm_gr/config/execution.py`, `vllm_gr/config/backend_plan.py`, `vllm_gr/platforms/config.py`, `vllm_gr/platforms/planning.py`, applicable CUDA/Ascend services |
-| Worker binding and consumers | `vllm_gr/v1/worker/runner_binding.py`, `vllm_gr/v1/worker/gr_context.py`, the relevant runner, attention, or constraint implementation |
+| Device admission and backend plan | `vllm_gr/config/execution.py`, the platform implementations under `vllm_gr/platforms/`, applicable CUDA/Ascend services |
+| Worker binding and consumers | `vllm_gr/v1/worker/gr_context.py`, the CUDA (`vllm_gr/v1/worker/cuda/worker.py`) and Ascend (`vllm_gr/v1/worker/npu/worker.py`) `_make_model_runner()` factories, the relevant runner, attention, or constraint implementation |
 
 Preserve these boundaries where applicable:
 
@@ -56,8 +57,8 @@ Preserve these boundaries where applicable:
   path resolution, admitted backend plan identity, and worker validation. Do
   not silently reinterpret a previously published field or change the wire
   schema unless the task calls for it.
-- Inspect applicable CUDA/Ascend and V1/V2 paths, fallbacks, tests, examples,
-  and CLI arguments. Update consumers that need the change and preserve
+- Inspect applicable CUDA/ROCm and Ascend ModelRunner V2 paths, fallbacks,
+  tests, examples, and CLI arguments. Update consumers that need the change and preserve
   unaffected behavior. After editing, search for superseded names, defaults,
   mapping keys, and aliases; determine whether each remaining reference is an
   intentional compatibility path or an omission.

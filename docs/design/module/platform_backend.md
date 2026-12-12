@@ -77,7 +77,6 @@ only runner it supports.
 | `get_attn_backend_cls(...)` | Native platform seam: answer the Beam backend path for this engine's GR CUSTOM attention, defer to the vendor platform otherwise. |
 | `get_beam_limits(config)` / `validate_gr_request(config, request)` | Advertise portable admission limits and enforce the platform's authoritative request policy. |
 | `create_constraint_backend(...)` | Construct a worker-owned canonical operator when `constraint_table.backend=platform`. |
-| `get_v1_prefill_graph_runner_cls()` | Supply the ModelRunner V1 Prefill graph runner; V2 owns its native graph integration. |
 
 CUDA and Ascend reuse the canonical constraint loader and select its existing
 `cuda` or `npu` implementation. A vendor may reuse these algorithms or implement
@@ -124,9 +123,11 @@ and the portable admission checks used by frontends and EngineCore.
 owns Ascend-specific request validation and local KV geometry checks.
 
 Both workers use the native 0.34 `_make_model_runner()` factory after device
-initialization. CUDA constructs `CudaGRModelRunnerV2` for GR, and an
-explicitly resolved native `use_v2_model_runner` value of False fails Worker
-construction. Ascend calls the vendor factory, then binds the GR Beam
+initialization. CUDA constructs `CudaGRModelRunnerV2` for GR. vLLM 0.34.0
+removed Model Runner V1, so the Worker does not select a runner. The retired
+`VLLM_USE_V2_MODEL_RUNNER` variable fails native environment validation with
+any value other than `1`, and `1` only logs a warning that it is redundant.
+Ascend calls the vendor factory, then binds the GR Beam
 execution methods on the resulting runner instance when the configuration
 enables Beam. Native device initialization and workspace allocation remain
 with each platform worker.
@@ -222,11 +223,6 @@ only the relevant methods. Plugins target a specific vllm-gr release;
 compatibility is enforced structurally at discovery (a `GRPlatform` subclass,
 a zero-argument probe, and the declared `native_platform_type`), not by a
 version number.
-
-Plugins override `get_v1_prefill_graph_runner_cls()` to select their ModelRunner
-V1 Prefill implementation. The same hook applies to direct `GRPlatform`
-subclasses and platforms that inherit a built-in implementation. ModelRunner V2
-uses its native graph integration.
 
 Plugins import the `get_beam_limits()` return type from its owning module:
 

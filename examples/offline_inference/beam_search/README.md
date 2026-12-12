@@ -829,7 +829,7 @@ the capacity when no schedule is supplied. Giving R alone retains fixed search
 widths. An empty legal continuation can leave fewer valid results than R.
 
 For a schedule with Decode stages, the example configures
-`beam.graph_widths = sorted(set(schedule[:-1]))` before starting the engine.
+`gr.decode_graph_widths = sorted(set(schedule[:-1]))` before starting the engine.
 These are previous-stage winner counts, hence Decode input widths; the engine
 also captures the capacity width. For `128,64,32`, the required Decode inputs
 are 128 and 64. The final 32 is a selection width, not another model-forward

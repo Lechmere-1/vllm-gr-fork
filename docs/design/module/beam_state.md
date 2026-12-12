@@ -35,11 +35,15 @@ implements `dynamic_beam_widths`, `per_parent_beam_widths`, `input_width`,
 
 ### Ascend NPU
 
-The `NPUEagerBeamStageRunner` keeps the admitted batch, current winners and
-per-request KV ownership across stages. `BeamDecisionBuffers` hold scores
-and sequence history. `BeamSearchSession` and `NPUBeamExecutionBatch` bind the
-logical requests to their physical KV rows. The runner retains additional
-parent history when the caller requests that output.
+`AscendBeamExecution` keeps the admitted batch, current winners and suffix KV
+bank across stages. The device-resident `BeamState` stores active sequences,
+cumulative scores, request-local parent history and validity masks in
+request-major order, with no host token readback. The standard path uses
+`advance_beams` and gathers parent KV before the next Decode. On eligible
+fixed-width xLLM Decode steps, `advance_beams_xllm` groups intermediate
+survivors by parent and reorders suffix KV in place. Read score-ranked paths
+from the terminal state; an intermediate xLLM state is ordered by parent.
+The terminal output includes parent Beam indices when requested.
 
 ## Stage ordering and completion
 
@@ -72,6 +76,8 @@ the next tokens and their request-local parents. Fixed-width and dynamic
 width execution both apply the needed KV reorder before the next Decode.
 The runner constructs terminal output in request order. See
 [Ascend Beam Decode execution](../feature/npu_decode_execution.md#kv-reorder)
+for the suffix KV gather and
+[attention backend selection](../feature/npu_decode_execution.md#attention-backend-selection)
 for the fused and cascade paths.
 
 ## Streams, graphs and retirement
@@ -117,5 +123,5 @@ and [Decode graph requirements](../feature/npu_decode_execution.md#decode-graph-
 | [Session facade](../../../vllm_gr/v1/beam/session.py) | Per-request view of the worker context. |
 | [Execution batch](../../../vllm_gr/v1/beam/execution_batch.py) | Fixed and dynamic width schedules and cross-stage validation. |
 | [CUDA runner](../../../vllm_gr/v1/worker/cuda/beam_search_runner.py) | Device updates and session reset. |
-| [Ascend stage runner](../../../vllm_gr/v1/worker/npu/npu_beam_stage_runner.py) | Candidate state, width changes, terminal output and retirement. |
-| [Ascend Beam decisions](../../../vllm_gr/v1/worker/npu/beam_decision.py) | Fixed-width candidate selection and same-step KV reorder. |
+| [Ascend Beam runner](../../../vllm_gr/v1/worker/npu/v2/beam_runner.py) | Stage execution, candidate selection, terminal output and retirement. |
+| [Ascend Beam state](../../../vllm_gr/v1/worker/npu/v2/beam_state.py) | Request-major Beam state with ranked terminal results; suffix KV reorder. |

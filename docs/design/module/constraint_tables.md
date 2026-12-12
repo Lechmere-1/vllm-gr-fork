@@ -69,8 +69,8 @@ normalization statistics. Unsupported projection dtypes, batch-invariant
 execution, dynamic widths and windows without workspace savings use the native
 projection and existing selector.
 
-Sliced sampling runs outside native Forward CUDA Graphs. V1 and V2 borrow a
-single ModelRunner workspace, not one workspace per cached batch adapter.
+Sliced sampling runs outside native Forward CUDA Graphs. The CUDA runner
+borrows a single ModelRunner workspace, not one workspace per cached batch adapter.
 Smaller batches reuse the existing row capacity when the tile and candidate
 geometry fit the configured budget. A table replacement or a slice-width
 change may resize the workspace; model reload and shutdown release it.

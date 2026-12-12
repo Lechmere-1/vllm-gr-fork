@@ -93,8 +93,8 @@ Trie 0 for all prompts. To use other catalogs, supply one non-negative ID per
 prompt in input order. IDs are local to the artifact. The caller maps business
 identifiers, such as region names, to these IDs.
 
-Choose a supported [ModelRunner](README.md#modelrunner-selection) before
-starting Python or the server.
+The entry points use the platform's ModelRunner V2 without a runner setting;
+see [ModelRunner selection](README.md#modelrunner-selection).
 
 ### Python
 
@@ -160,7 +160,7 @@ For HTTP, use the [saved-response verifier](../../examples/online_serving/catalo
 | A prompt list runs as independent Beam sessions | Check the [HTTP batching conditions](../serving/completions.md#batching-several-prompts-in-one-http-request). |
 
 The [CUDA OneRec system test](../../tests/e2e/test_onerec_scheduler_gpu.py)
-checks HTTP routing, graph reuse and cleanup across the CUDA model runners.
+checks HTTP routing, graph reuse and cleanup on the CUDA ModelRunner V2.
 
 ## Device behavior and updates
 

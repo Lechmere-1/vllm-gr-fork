@@ -70,7 +70,8 @@ to understand how a feature works.
 
 Use CUDA for the platform and Ascend NPU for the device family. Preserve
 literal option names, backend IDs, package names and source paths. Spell out
-ModelRunner V1 or ModelRunner V2 when describing runner behavior. Link to the
+ModelRunner V2 when describing runner behavior. Name ModelRunner V1 only in
+historical evidence that states the vLLM version it was recorded on. Link to the
 [runtime compatibility table](../getting_started/installation.md#runtime-compatibility)
 for current pins, and retain the recorded versions in historical evidence
 and version-bound artifacts.

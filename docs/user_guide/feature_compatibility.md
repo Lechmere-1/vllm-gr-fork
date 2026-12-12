@@ -5,7 +5,7 @@ or send an [HTTP Beam request](../serving/completions.md#request). Use the
 matrix to choose settings for your device.
 
 The [ModelRunner selection reference](../configuration/README.md#modelrunner-selection)
-describes how to configure the runner for a Python integration or server.
+describes the ModelRunner V2 that each platform uses for a Python integration or server.
 CPU packages support packaging and host checks only.
 Both backends target vLLM 0.34.0. Ascend uses vLLM-Ascend 0.34.0rc1.
 The Ascend feature entries below describe the existing GR paths; prior device
@@ -15,7 +15,7 @@ results cover their recorded vendor runtime.
 
 | Feature | CUDA | Ascend NPU | Details |
 | --- | --- | --- | --- |
-| vLLM ModelRunner | ModelRunner V2 for the Python and CLI entry points. | Vendor ModelRunner V2 with GR Beam execution | [ModelRunner selection](../configuration/README.md#modelrunner-selection), [example defaults](../../examples/README.md#choose-a-modelrunner) |
+| vLLM ModelRunner | ModelRunner V2 for the Python and CLI entry points. | Vendor ModelRunner V2 with GR Beam execution | [ModelRunner selection](../configuration/README.md#modelrunner-selection), [example runner](../../examples/README.md#modelrunner) |
 | Catalog-constrained Beam (constraint table) | Supported | Supported | [Configure a constraint table](../configuration/README.md#constraint-table) |
 | Full-vocabulary Beam without a catalog | Supported | Supported within the NPU execution limits | [Ascend execution limits](../configuration/README.md#ascend-npu-execution-limits) |
 | Dynamic Beam widths | Supported | Supported with or without a table | [Beam settings](../configuration/README.md#beam-settings), [Ascend execution limits](../configuration/README.md#ascend-npu-execution-limits) |

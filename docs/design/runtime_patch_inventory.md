@@ -12,8 +12,7 @@ process lifecycle.
 ## Activation and maintenance
 
 vLLM loads the GR general plugin in the processes that run inference. The
-plugin discovers an independent GR platform, resolves ModelRunner defaults and
-checks runtime compatibility. See the
+plugin discovers an independent GR platform and checks runtime compatibility. See the
 [GR platform integration guide](module/platform_backend.md) for platform
 selection and ownership.
 

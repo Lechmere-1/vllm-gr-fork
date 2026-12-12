@@ -19,7 +19,7 @@ settings and supported combinations, see
 
 ### Prefill execution
 
-- [CUDA Prefill graph capture](feature/cuda_prefill_graph.md) covers token buckets in both model runners, padded replay and the fresh-prompt requirement for dense attention.
+- [CUDA Prefill graph capture](feature/cuda_prefill_graph.md) covers token buckets, padded replay and the fresh-prompt requirement for dense attention.
 - [Ascend BSND Prefill graphs](feature/npu_prefill_bsnd.md) describes how complete prompts fit into fixed per-request regions and when the worker falls back.
 
 ### Decode attention
@@ -38,7 +38,7 @@ settings and supported combinations, see
 | [Beam state](module/beam_state.md) | CUDA and Ascend NPU candidate state, parent history and buffer lifetime |
 | [Constraint tables](module/constraint_tables.md) | Catalog layout and per-prompt Trie routing |
 | [CUDA ModelRunner V2](module/model_runner_v2.md) | Native request integration, graph ownership and cleanup |
-| [GR platform integration](module/platform_backend.md) | Independent platform discovery, Worker and ModelRunner selection, and device-specific operations |
+| [GR platform integration](module/platform_backend.md) | Independent platform discovery, Worker and ModelRunner construction, and device-specific operations |
 | [Runtime patches](runtime_patch_inventory.md#activation-and-maintenance) | Patch activation, process ownership and maintenance |
 
 The [runtime patch inventory](runtime_patch_inventory.md) pairs each hook's

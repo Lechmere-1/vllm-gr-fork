@@ -119,7 +119,9 @@ the complete measurement from
 [build 129](https://buildkite.com/vllm/vllm-gr/builds/129).
 Each reference metric is the arithmetic mean of that metric across the four
 runs. In particular, reference p50 and p90 are averages of the per-run
-percentiles, rather than percentiles of pooled samples.
+percentiles, rather than percentiles of pooled samples. All four measurements
+were recorded on vLLM 0.30.0 with ModelRunner V1. The gate compares
+ModelRunner V2 runs against this calibration until a new calibration replaces it.
 
 | Batch size | Mean reference (ms) | p50 reference (ms) | p90 reference (ms) |
 | --- | ---: | ---: | ---: |
@@ -178,7 +180,7 @@ uses the same five tasks and fixed inputs and checks actual native
 ModelRunner V2 FULL replay for every batch of four.
 
 The L4 Ready lane passes `V1_RECALL_PREFILL_TOKEN_BUCKETS="12288 16384 22808"`
-to bound the v2 capture plan. The runtime also adds its short bucket and
+to bound the ModelRunner V2 capture plan. The runtime also adds its short bucket and
 clamps the requested sizes to each group's scheduler budget. The comparison
 checks the requested override and the calibrated input identities.
 

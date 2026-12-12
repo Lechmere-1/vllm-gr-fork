@@ -55,7 +55,7 @@ gr:
     namespace: null
     max_users: null
     max_blocks: null
-  beam_batch_sizes: [1, 2, 4]              # Shared policy: HTTP atomic Beam batches and CUDA V1/V2 Prefill/Decode capture.
+  beam_batch_sizes: [1, 2, 4]              # Shared policy: HTTP atomic Beam batches and CUDA V2 Prefill/Decode capture.
                                            # Strictly increasing integers in 1..8; maximum atomic Beam batch is 8.
                                            # Defaults enable 1, 2, 4; add 8 explicitly to enable that HTTP batch size.
                                            # Requests are not combined into batches.
@@ -83,7 +83,7 @@ gr:
   admin_port: null                         # null: disable the management service; otherwise a port in 1..65535.
 
   # GPU: CUDA graphs and vocabulary projection
-  adapter_cache_enabled: false             # Cache execution adapters by B; V1 retains buffers for multiple captured B values.
+  adapter_cache_enabled: false             # Cache adapters by B to avoid recapture for dynamic widths. Fixed-width Decode inputs are worker-owned.
   enable_radix_topk: false                 # Opt into Radix Top-K for fixed-width CUDA Beam Decode selection.
   prefill_flash_attn_version: auto         # auto: upgrade eligible FA2 to FA3; 2 or 3: explicit version; null: follow Decode.
   unconstrained_head_layout: transposed    # Cache a transposed LM head using extra weight memory; null: original layout.

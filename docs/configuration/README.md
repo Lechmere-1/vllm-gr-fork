@@ -150,8 +150,11 @@ integration's worker-decision default before that validation.
 ## ModelRunner selection
 
 The Python and CLI entry points use [CUDA ModelRunner V2](../design/module/model_runner_v2.md)
-on CUDA and the vendor ModelRunner V2 on Ascend with vLLM-Ascend 0.34.0rc1.
-Remove the legacy `VLLM_USE_V2_MODEL_RUNNER` override from launch scripts.
+on CUDA and ROCm, and the vendor ModelRunner V2 on Ascend with vLLM-Ascend
+0.34.0rc1. No runner needs to be selected. vLLM 0.34.0 has removed Model
+Runner V1 and retired `VLLM_USE_V2_MODEL_RUNNER`: remove the variable from
+launch scripts. vLLM rejects any value other than `1` when it validates the
+environment, and logs a warning for `1`, which is redundant.
 
 CUDA Beam defaults `compilation_config.inductor_compile_config.dynamic_scale_rblock`
 to `false` when the compilation backend is Inductor. This keeps the reduction
@@ -197,7 +200,7 @@ or the [Ascend quickstart](../getting_started/quickstart.md#ascend).
 - `gr.beam_batch_sizes` selects the prompt counts eligible for one atomic
   multi-prompt HTTP completion. The default is `[1, 2, 4]`. Add `8` to enable
   the maximum size. Separate HTTP requests are not combined to fill a batch.
-  Both CUDA model runners use this list for Prefill and Decode graph capture.
+  CUDA ModelRunner V2 uses this list for Prefill and Decode graph capture.
   Ascend has separate Decode graph settings.
 - `max-num-seqs` must cover the number of prompts in the Beam batch. For
   example, two prompts at width 128 count as two requests for this check.

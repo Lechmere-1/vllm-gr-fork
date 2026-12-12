@@ -68,7 +68,8 @@ The V2 runner also has these limits:
 
 Use the shared [Beam admission contract](../feature/beam_batch_execution.md#validation-boundaries)
 and [CUDA Prefill capture requirements](../feature/cuda_prefill_graph.md#capture-shape-selection).
-Select the runner through the [ModelRunner setting](../../configuration/README.md#modelrunner-selection).
+The entry points use this runner without a setting; see the
+[ModelRunner selection](../../configuration/README.md#modelrunner-selection).
 
 ## Validation
 
