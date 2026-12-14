@@ -179,3 +179,42 @@ def test_candidate_workspace_reuses_bounded_storage_across_beam_shapes() -> None
         assert actual.logprobs.data_ptr() == pointers["probs"]
         assert actual.valid_mask.data_ptr() == pointers["valid"]
         assert {name: getattr(workspace, name).data_ptr() for name in backing_names} == pointers
+
+
+@pytest.mark.npu_test  # type: ignore[misc]
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("steps", "active", "expected_rows"),
+    [(1, 8, 8), (1, 2, 2), (2, 8, 24), (3, 8, 24), (3, 2, 8)],
+)
+def test_candidate_workspace_follows_engine_decode_capacity(
+    steps: int, active: int, expected_rows: int
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    pytest.importorskip("torch_npu")
+    if not torch.npu.is_available():
+        pytest.skip("NPU required")
+    from vllm_gr.config import GRConfig
+    from vllm_gr.config.models import DeploymentOptions
+    from vllm_gr.platforms.npu.beam_runner import beam_capacity
+    from vllm_gr.platforms.npu.model_runner import AscendModelRunner
+
+    gr = GRConfig(
+        beam_max_width=4,
+        beam_max_decode_steps=steps,
+        deployment=DeploymentOptions(beam_batch_sizes=(1, 2, 4, 8)),
+    )
+    scheduler = SimpleNamespace(
+        max_num_seqs=8, max_num_active_seqs=active, max_num_batched_tokens=24
+    )
+    batch, rows = beam_capacity(gr, scheduler)
+    runner = AscendModelRunner(Mock(), torch.device("npu"))
+    runner.initialize_postprocessing_workspace(gr, 32, batch=batch, rows=rows)
+    candidates, beam = runner.candidate_workspace, runner.beam_workspace
+    assert candidates is not None and beam is not None
+    assert candidates.max_rows == expected_rows
+    assert beam.max_batch_size == active
+    assert beam.max_beam_width == 4
+    assert runner.postprocessing_memory_bytes() == beam.memory_bytes + candidates.memory_bytes

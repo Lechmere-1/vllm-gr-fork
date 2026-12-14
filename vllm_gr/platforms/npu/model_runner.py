@@ -236,8 +236,11 @@ class AscendModelRunner:
             batch, width, candidates, gr.beam_max_decode_steps, self.device
         )
         if candidate_vocab_size is not None:
+            # A single-step engine selects from one Prefill row per request.
+            # Only a later Decode would feed the expanded beams back as inputs.
+            candidate_rows = min(batch, rows) if gr.beam_max_decode_steps == 1 else rows
             self.candidate_workspace = CandidateWorkspace(
-                rows, candidate_vocab_size, candidates, self.device
+                candidate_rows, candidate_vocab_size, candidates, self.device
             )
 
     def postprocessing_memory_bytes(self) -> int:
