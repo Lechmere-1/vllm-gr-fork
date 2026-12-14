@@ -15,6 +15,7 @@ from benchmarks.open_one_rec.open_one_rec_loader import (
     BaseLoader,
     DataLoaderWrapper,
 )
+from benchmarks.open_one_rec.tasks.recommendation.utils import extract_ids_from_answer
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
@@ -54,6 +55,55 @@ def video_parquet(tmp_path: Path) -> tuple[Path, pd.DataFrame, DataLoaderWrapper
         rows,
         DataLoaderWrapper(tokenizer=Mock(apply_chat_template=render), data_dir=str(tmp_path)),
     )
+
+
+@pytest.mark.parametrize("encoding", ["native", "json", "string"])  # type: ignore[misc]
+def test_parquet_preserves_user_text(
+    video_parquet: tuple[Path, pd.DataFrame, DataLoaderWrapper], encoding: str
+) -> None:
+    source, _, loader = video_parquet
+    rows = []
+    for i in range(2):
+        parts = [{"type": "text", "text": "history "}, {"type": "text", "text": str(i)}]
+        messages = [{"role": "user", "content": f"history {i}" if encoding == "string" else parts}]
+        rows.append(
+            {
+                "messages": json.dumps(messages) if encoding == "json" else messages,
+                "metadata": json.dumps({"answer": str(i)}),
+            }
+        )
+    pd.DataFrame(rows).to_parquet(source, index=False)
+
+    samples = loader.load_data("video")
+    for i in range(2):
+        sample = samples[str(i)]
+        assert sample["prompt"] == f"user:history {i}\nassistant:"
+        assert sample["chat_messages"] == [{"role": "user", "content": f"history {i}"}]
+
+
+def test_parquet_preserves_long_sid_answers(
+    video_parquet: tuple[Path, pd.DataFrame, DataLoaderWrapper],
+) -> None:
+    source, rows, loader = video_parquet
+    # A NumPy array of this length is abbreviated when converted directly to a string.
+    sids = [f"<s_a_0><s_b_1><s_c_{i}>" for i in range(1001)]
+    metadata = {"answer": [f"<|sid_begin|>{sid}<|sid_end|>" for sid in sids]}
+    rows.head(1).assign(metadata=[metadata]).to_parquet(source, index=False)
+
+    sample = loader.load_data("video")["0"]
+    assert extract_ids_from_answer(sample["ground_truth"]) == set(sids)
+
+
+@pytest.mark.parametrize("field", ["answer_pid", "answer_iid"])  # type: ignore[misc]
+def test_parquet_item_ids_are_json_serializable(
+    video_parquet: tuple[Path, pd.DataFrame, DataLoaderWrapper], field: str
+) -> None:
+    source, rows, loader = video_parquet
+    metadata = {"answer": "video", field: [17, 23]}
+    rows.head(1).assign(metadata=[metadata]).to_parquet(source, index=False)
+
+    sample = loader.load_data("video")["0"]
+    assert json.loads(json.dumps(sample["metadata"]))[field] == [17, 23]
 
 
 @pytest.mark.parametrize("cache_at_root", [False, True])  # type: ignore[misc]

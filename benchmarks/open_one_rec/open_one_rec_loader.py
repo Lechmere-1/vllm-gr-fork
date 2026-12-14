@@ -21,6 +21,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Dict, Optional, Type
 
+import numpy as np
 import pandas as pd
 
 from .tasks.label_pred import LabelPredEvaluator
@@ -361,7 +362,7 @@ class BaseLoader(ABC):
         converted = []
         for msg in messages:
             content = msg.get("content")
-            if isinstance(content, list):
+            if isinstance(content, (list, np.ndarray)):
                 # Extract text from content list
                 text_parts = []
                 for item in content:
@@ -543,7 +544,12 @@ class BaseLoader(ABC):
                     logger.info(f"Sample {sample_id}: failed to parse metadata, skipping")
                     continue
             elif isinstance(metadata_raw, dict):
-                metadata_dict = metadata_raw
+                # Native Parquet lists can arrive as arrays. Convert before str(answer)
+                # abbreviates long SID lists and before item IDs reach JSON reports.
+                metadata_dict = {
+                    key: value.tolist() if isinstance(value, np.ndarray) else value
+                    for key, value in metadata_raw.items()
+                }
             else:
                 logger.info(f"Sample {sample_id}: invalid metadata format, skipping")
                 continue
