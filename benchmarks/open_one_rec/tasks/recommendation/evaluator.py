@@ -13,11 +13,36 @@ import json
 import logging
 from typing import Any, Dict, List, Tuple
 
+import numpy as np
+
 from benchmarks.open_one_rec.base_evaluator import BaseEval
 from benchmarks.open_one_rec.tasks.recommendation import utils as utils_sid
 from benchmarks.open_one_rec.tasks.recommendation import utils_by_pid as utils_pid
 
 logger = logging.getLogger(__name__)
+
+
+def _product_ground_truth(sample: Dict[str, Any]) -> Any:
+    metadata = sample.get("metadata", {})
+    ids = metadata.get("answer_pid")
+    if ids is None:
+        ids = metadata.get("answer_iid", [])
+    if isinstance(ids, np.ndarray):
+        # Parquet list fields can contain NumPy scalars that JSON cannot encode.
+        return ids.tolist()
+    if not isinstance(ids, str):
+        return ids
+    if sample.get("generations"):
+        return json.loads(ids)
+
+    # Unscored rows are report-only. Preserve malformed labels, including "NaN".
+    try:
+        decoded = json.loads(ids)
+    except ValueError:
+        return ids
+    if isinstance(decoded, list) and all(type(value) is int for value in decoded):
+        return decoded
+    return ids
 
 
 class RecommendationEvaluator(BaseEval):
@@ -184,7 +209,7 @@ class RecommendationEvaluator(BaseEval):
                             "sample_id": sample_id,
                             "ground_truth": sample.get("ground_truth", "")
                             if evaluation_mode == "sid"
-                            else sample.get("metadata", {}).get("answer_pid", []),
+                            else _product_ground_truth(sample),
                         }
                     )
                 continue
@@ -195,12 +220,7 @@ class RecommendationEvaluator(BaseEval):
                 ground_truth_ids = utils.extract_ids_from_answer(ground_truth)
                 first_ground_truth_id = utils.extract_first_id_from_answer(ground_truth)
             else:  # pid mode
-                # Try answer_pid first, fallback to answer_iid if not available
-                ground_truth_pids = sample.get("metadata", {}).get("answer_pid")
-                if ground_truth_pids is None:
-                    ground_truth_pids = sample.get("metadata", {}).get("answer_iid", [])
-                if isinstance(ground_truth_pids, str):
-                    ground_truth_pids = json.loads(ground_truth_pids)
+                ground_truth_pids = _product_ground_truth(sample)
                 ground_truth_ids = utils.extract_ids_from_answer(ground_truth_pids)
                 first_ground_truth_id = utils.extract_first_id_from_answer(ground_truth_pids)
 
@@ -274,25 +294,23 @@ class RecommendationEvaluator(BaseEval):
                 if evaluation_mode == "sid":
                     debug_item = utils.get_debug_info(
                         sample_id=sample_id,
-                        generations=generations,
+                        generations=selected_generations,
                         ground_truth=sample.get("ground_truth", ""),
                         pass_results=sample_pass_results,
                         position1_pass_results=sample_position1_pass_results,
                         raw_prompt=raw_prompt,
                     )
                 else:  # pid mode
-                    answer_pid = metadata.get("answer_pid", metadata.get("answer_iid", []))
-                    if isinstance(answer_pid, str):
-                        answer_pid = json.loads(answer_pid)
                     debug_item = utils.get_debug_info(
                         sample_id=sample_id,
-                        generations=generations,
-                        ground_truth=answer_pid,
+                        generations=selected_generations,
+                        ground_truth=ground_truth_pids,
                         pass_results=sample_pass_results,
                         position1_pass_results=sample_position1_pass_results,
                         code_to_pid=code_to_pid,
                         strategy=sid_to_pid_strategy,
                         raw_prompt=raw_prompt,
+                        predicted_ids=predicted_ids,
                     )
 
                 # Check if any pass@k is True

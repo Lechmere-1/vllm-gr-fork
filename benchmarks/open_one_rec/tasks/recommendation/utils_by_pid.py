@@ -321,6 +321,8 @@ def get_debug_info(
     code_to_pid: Dict[int, List[Dict[str, int]]],
     strategy: str = "most_popular_originally",
     raw_prompt: str = "",
+    *,
+    predicted_ids: Optional[List[int]] = None,
 ) -> Dict[str, Any]:
     """
     Prepare debug information for a sample (PID-based)
@@ -328,12 +330,13 @@ def get_debug_info(
     Args:
         sample_id: Sample ID
         generations: List of generated SIDs
-        ground_truth: Ground truth answer string
+        ground_truth: Ground truth PIDs or IIDs
         pass_results: Pass@k results for this sample
         position1_pass_results: Position1_Pass@k results for this sample
         code_to_pid: Mapping dictionary {encoded_sid: [{"pid": pid, "count": ..., "count_after_downsample": ...}, ...]}
         strategy: Strategy for selecting PID ("most_popular_originally", "most_popular_after_downsampling", or "random")
         raw_prompt: Raw prompt (optional)
+        predicted_ids: Already-resolved PIDs in evaluation order, including misses.
 
     Returns:
         Debug information dictionary
@@ -341,8 +344,12 @@ def get_debug_info(
     ground_truth_ids = extract_ids_from_answer(ground_truth)
     first_ground_truth_id = extract_first_id_from_answer(ground_truth)
 
-    # Extract top-k generated PIDs
-    top_k_ids = [extract_id_from_generation(gen, code_to_pid, strategy) for gen in generations[:10]]
+    # Resolving a SID again can consume a random draw and change later samples.
+    top_k_ids = (
+        predicted_ids[:10]
+        if predicted_ids is not None
+        else [extract_id_from_generation(gen, code_to_pid, strategy) for gen in generations[:10]]
+    )
 
     debug_item = {
         "sample_id": sample_id,
