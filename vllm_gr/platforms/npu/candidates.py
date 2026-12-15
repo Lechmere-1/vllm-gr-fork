@@ -526,15 +526,28 @@ class AscendConstraintBackend:
             self.info.table_metadata.max_prefix1_degree,
             self.info.table_metadata.max_prefix2_degree,
         )
-        counts = _constraint_candidate_counts(
-            metadata.prefix_token_ids,
-            tables,
-            metadata.current_step,
-            self.info.table_metadata.vocab_size,
-        )
-        mask = (
-            torch.arange(metadata.top_k, device=logits.device)[None, :] < counts[:, None]
-        ).contiguous()
+        if logits.device.type == "npu":
+            from .ops.catalog_mask import canonical_valid_mask
+
+            # Compact projections remap the operator inputs, but validity is
+            # defined by the original prefixes and the selected root's CSR.
+            mask = canonical_valid_mask(
+                metadata.prefix_token_ids,
+                tables,
+                self.info.table_metadata,
+                metadata.current_step,
+                metadata.top_k,
+            )
+        else:
+            counts = _constraint_candidate_counts(
+                metadata.prefix_token_ids,
+                tables,
+                metadata.current_step,
+                self.info.table_metadata.vocab_size,
+            )
+            mask = (
+                torch.arange(metadata.top_k, device=logits.device)[None, :] < counts[:, None]
+            ).contiguous()
         output = build_constraint_output(
             token_ids, logprobs, mask, logits=logits, top_k=metadata.top_k
         )
