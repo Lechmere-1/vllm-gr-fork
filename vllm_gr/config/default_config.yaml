@@ -110,7 +110,8 @@ gr:
   sid_stage_vocab: false                   # Stage-specific SID vocabulary without tables; worker decision and at most 3 steps.
   decode_graph_batch_size: 1               # NPU Decode graph shape only. Cannot admit additional Beam batch sizes.
   decode_graph_widths: null                # Extra Decode widths to warm up; null: engine width only; at most 8 widths in total.
-  npu_bsnd_capture_specs: ""               # Empty: TND only. Example "256,2;512,4": total tokens and request count per shape.
+  npu_bsnd_capture_specs: ""               # Empty disables BSND. Example "256,2;512,4": total tokens and batch per shape.
                                            # B must be 1, 2, or 4; T must be a token bucket divisible by B.
+  npu_cached_prefill_specs: []             # Optional BF16 prefix hits that overflow TND padding. Example: ["4x896+105"].
   npu_xllm_beam_decision: true             # Use xLLM selection and grouped KV reorder for supported Ascend V2 Beam shapes.
   npu_stage_lm_head: true                  # Allow stage-specific SID LM heads on NPU.

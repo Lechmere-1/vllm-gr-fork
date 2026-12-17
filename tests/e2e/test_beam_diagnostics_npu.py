@@ -122,13 +122,20 @@ def test_exact_prefill_rejects_mismatched_metadata(
 
 
 @pytest.mark.parametrize(
-    ("mode", "batch_size"),
-    [("NONE", 2), ("PIECEWISE", 2), ("FULL", 2), ("FULL", 1)],
+    ("mode", "batch_size", "layout"),
+    [
+        ("NONE", 2, "TND"),
+        ("PIECEWISE", 2, "TND"),
+        ("FULL", 2, "TND"),
+        ("FULL", 1, "TND"),
+        ("FULL", 2, "BNSD"),
+    ],
 )
 @pytest.mark.parametrize("fails", [False, True])
 def test_forward_probe_observes_real_arguments_and_restores(
     mode: str,
     batch_size: int,
+    layout: str,
     fails: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -145,21 +152,22 @@ def test_forward_probe_observes_real_arguments_and_restores(
         request_ids=ids,
     )
     monkeypatch.setattr(BeamBatchExecutionView, "from_stage_metadata", lambda _: view)
+    bucket = 2 * batch_size if layout == "BNSD" else 8
     graph = SimpleNamespace(
-        replays={"TND": 0, "piecewise_decode": 0}, last_prefill_replay=("TND", 8)
+        replays={layout: 0, "piecewise_decode": 0}, last_prefill_replay=(layout, bucket)
     )
 
     def forward(*args: Any) -> str:
         if fails:
             raise RuntimeError("forward failed")
         if mode != "NONE":
-            graph.replays["TND" if mode == "FULL" else "piecewise_decode"] += 1
+            graph.replays[layout if mode == "FULL" else "piecewise_decode"] += 1
         return "observed"
 
-    lengths = (2,) * batch_size
+    lengths = (130 if layout == "BNSD" else 2,) * batch_size
     offsets = tuple(range(0, 2 * batch_size + 1, 2))
     tokens = tuple(range(10, 10 + 2 * batch_size))
-    positions = (0, 1) * batch_size
+    positions = ((128, 129) if layout == "BNSD" else (0, 1)) * batch_size
     attention = SimpleNamespace(query_start_loc=offsets, seq_lens=lengths)
     if batch_size == 1:
         # The probe must report a trailing position independently of input_ids.
@@ -204,8 +212,8 @@ def test_forward_probe_observes_real_arguments_and_restores(
         assert event["prefill_layout"] == expected_layout
         assert event["attention"] == {"query_start_loc": list(offsets), "seq_lens": list(lengths)}
         assert event["runtime_mode"] == mode
-        assert event["padded_tokens"] == (8 if mode == "FULL" else len(tokens))
-        assert event["gr_prefill_replay_delta"] == ({"8": 1} if mode == "FULL" else {})
+        assert event["padded_tokens"] == (bucket if mode == "FULL" else len(tokens))
+        assert event["gr_prefill_replay_delta"] == ({str(bucket): 1} if mode == "FULL" else {})
     json.dumps(events, allow_nan=False)
 
 

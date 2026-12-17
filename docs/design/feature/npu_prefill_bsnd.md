@@ -36,10 +36,10 @@ the effective batch limit and `T / B` to fit the per-request KV bound.
    logits indices.
 
 Per-call input tensors can change between requests. Before replay, the graph
-manager copies the live values into the buffers bound at capture. BSND replay
-copies the token IDs, positions and slot mappings; a TND replay also copies
-the block table, because TND fused attention reads the paged cache while BSND
-FIA reads the projected Q/K/V for this Prefill.
+manager copies the live values into the buffers bound at capture. All layouts copy
+token IDs, positions and slot mappings. TND and cached BNSD also copy the
+block table to read the paged cache. BSND reads the projected Q/K/V for
+this Prefill.
 
 | Dispatch condition | Action |
 | --- | --- |
@@ -50,6 +50,7 @@ FIA reads the projected Q/K/V for this Prefill.
 | A User-history KV Prefill reaches replay | Bypass BSND even on a cold miss and replay only a TND capture whose token bucket exactly matches the scheduled token count. |
 | A User-history KV Prefill finds no matching TND capture | Raise `UserKVGraphReplayRejected` before the eager fallback. |
 | An ordinary Prefill misses every bucket and its token count exceeds the largest effective TND bucket | Run the compiled model with ACL Graph replay disabled. |
+| A BF16 prefix hit matches a configured cached shape and only the TND padding exceeds the KV bound | Replay the exact per-request BNSD graph. |
 | Any other Prefill miss | Use eager Prefill. |
 | A capture fails | Propagate the error and fail startup. |
 
@@ -58,7 +59,7 @@ later replays raise a `RuntimeError` until the worker restarts.
 
 The Beam attention backend rejects KV sharing, sliding windows, softcap,
 sinks, ALiBi and KV caches other than FP16 and BF16 when its layers are built.
-Each captured graph caches its fused-attention workspace and log-sum-exp
+BSND and TND graphs cache their fused-attention workspace and log-sum-exp
 buffer, so their addresses are baked into the graph. TND captures reuse
 fixed-address scratch: the graph manager captures the largest bucket first,
 and a later bucket reuses an earlier workspace whenever the dtype and device
@@ -66,7 +67,8 @@ match and the earlier buffer is at least as large. Shape-based reuse applies
 only to the per-layer workspaces inside one capture.
 
 **Capture order with BSND enabled.** The graph manager captures BSND shapes
-first, then TND buckets from largest to smallest.
+first, then TND buckets from largest to smallest, followed by any eligible
+cached BNSD shapes.
 
 ## Configuration
 
@@ -81,6 +83,51 @@ or an absent key disables BSND; YAML `null` is rejected. Shapes are parsed and
 validated when the Ascend V2 graph manager initializes, so invalid shapes fail
 initialization only when `gr.prefill_graph_enabled` is true.
 
+## Exact graphs for cached suffixes
+
+For frequent Prefix Cache hits that fall back to eager execution, native
+Ascend can capture the same per-request paged BNSD attention calls as BF16
+eager Prefill. Unlike BSND for complete prompts, this path reads the cached
+prefix from the live page table. It uses the actual query lengths without
+padding or merging attention calls across requests.
+
+```yaml
+enable-prefix-caching: true
+max-model-len: 1024
+gr:
+  beam_batch_sizes: [1, 4, 8]
+  prefill_graph_enabled: true
+  npu_cached_prefill_specs:
+    - "4x896+105"
+    - "8x896+113"
+    - "1x896+77,3x896+105"
+```
+
+Each string describes one ordered batch. Each group gives the request
+count, cached prefix length and new query length. For example, the first
+entry schedules 420 tokens across four 1001-token prompts. The 512-token
+TND bucket would extend the last prompt to 1093 tokens. The exact graph
+keeps its KV length at 1001. The third entry uses a shorter first query.
+Changing the row order or a cached length requires a matching entry even
+if the total query length stays the same.
+
+The default empty list disables extra captures. Configure at most eight
+entries of up to eight rows each. Every row must have a positive cached
+length in whole 128-token pages and a positive query length. Only admitted
+batches that fit the real KV and token limits and overflow the smallest
+eligible TND bucket after padding get an extra graph. Duplicate shapes
+share a capture. Cold rows, User-history KV requests and FP16 keep their
+existing dispatch rules.
+
+Each extra graph costs startup time and device memory. The graph manager
+budgets private pages for the full dummy prefixes and suffixes during
+capture. The planner reserves at least one model position for generation
+and checks the uncached total against both scheduler token limits.
+In worker graph statistics, `cached_prefill_shapes` lists the ordered
+`(query_start_loc, kv_lens)` pairs for ready BNSD captures. This distinguishes
+batches with the same total and row count in `prefill_shapes`. Check the
+`BNSD` replay counter before enabling more shapes.
+
 ## Performance
 
 BSND trades per-layer parameter updates for padding. The longest prompt in the
@@ -91,8 +138,8 @@ to the first keeps the total at 512 while requiring a 1024-slot capture.
 ## Validation
 
 The [native graph tests](../../../tests/ascend/test_acl_graph.py) check BSND
-shape selection, fixed regions, compaction, TND fallback and exact managed
-Prefill. The [installed runtime tests](../../../tests/ascend/test_installed_gr_runtime.py)
+shape selection, fixed regions, compaction, TND fallback, cached BNSD
+replay and exact managed Prefill. The [installed runtime tests](../../../tests/ascend/test_installed_gr_runtime.py)
 exercise User-history KV on a real device with OneRec.
 
 ## Source map

@@ -15,6 +15,10 @@ set to `false`. The scheduler rejects ordinary generation before dispatch
 to the worker. Other platforms default to `false` and can opt in to Beam-only
 admission by setting `gr.beam_only: true`.
 
+For BF16 prefix hits on native Ascend, optional
+[exact cached Prefill graphs](../design/feature/npu_prefill_bsnd.md#exact-graphs-for-cached-suffixes)
+cover recurring batches where TND padding would exceed the KV bound.
+
 ## Load and override a configuration
 
 ### Example

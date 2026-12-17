@@ -719,6 +719,31 @@ def test_prefill_replay_summary_uses_per_layout_deltas() -> None:
     }
 
 
+def test_prefill_summary_counts_cached_bnsd_replays() -> None:
+    before = {"replays": {"TND": 5, "BSND": 1, "BNSD": 3, "decode": 12}}
+    after = {"replays": {"TND": 6, "BSND": 1, "BNSD": 4, "decode": 16}}
+    assert driver.summarize_prefill_graph(before, after, measured_calls=2) == {
+        "calls": 2,
+        "TND": 1,
+        "BSND": 0,
+        "BNSD": 1,
+        "non_replays": 0,
+        "replay_rate": 1.0,
+    }
+
+
+@pytest.mark.parametrize(
+    "start,end", [({}, {"BNSD": 1}), ({"BNSD": 1}, {}), ({"BNSD": 2}, {"BNSD": 1})]
+)
+def test_incomplete_or_decreasing_bnsd_counters_are_unavailable(
+    start: dict[str, int], end: dict[str, int]
+) -> None:
+    before = {"replays": {"TND": 0, "BSND": 0, **start}}
+    after = {"replays": {"TND": 1, "BSND": 0, **end}}
+    result = driver.summarize_prefill_graph(before, after, measured_calls=2)
+    assert result == {"unavailable": "invalid BNSD replay counters"}
+
+
 def test_prefill_warmup_replays_do_not_count_as_measured() -> None:
     warm = {"replays": {"TND": 2, "BSND": 0}}
     result = driver.summarize_prefill_graph(warm, warm, measured_calls=2)

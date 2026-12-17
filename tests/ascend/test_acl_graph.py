@@ -367,17 +367,24 @@ def _multi_batch_graph_manager(
     max_rows: int = 16,
     *,
     max_active: int | None = None,
+    max_scheduled: int | None = None,
     prefill: bool = False,
     max_context: int = 512,
+    prefix_caching: bool = True,
+    dtype: torch.dtype = torch.bfloat16,
     **settings: Any,
 ) -> Any:
     from vllm_gr.config.parser import gr_config_from_mapping
 
     config = SimpleNamespace(
         additional_config={},
-        model_config=SimpleNamespace(max_model_len=max_context),
+        model_config=SimpleNamespace(max_model_len=max_context, dtype=dtype),
+        cache_config=SimpleNamespace(enable_prefix_caching=prefix_caching),
         scheduler_config=SimpleNamespace(
-            max_num_seqs=max_seqs, max_num_active_seqs=max_active, max_num_batched_tokens=max_rows
+            max_num_seqs=max_seqs,
+            max_num_active_seqs=max_active,
+            max_num_batched_tokens=max_rows,
+            max_num_scheduled_tokens=max_scheduled,
         ),
     )
     cache = SimpleNamespace(caches={"layer": torch.zeros(2, 1, 128, 1, 8, dtype=torch.float16)})
@@ -405,6 +412,151 @@ def _multi_batch_graph_manager(
     )
     gr.write_to_vllm_config(config)
     return m.AscendGraphManager(runner, gr, {})
+
+
+def test_cached_prefill_selects_only_bf16_prefix_hits_with_padding_overflow(
+    graph_module: Any,
+) -> None:
+    def plan(**kwargs: Any) -> Any:
+        return _multi_batch_graph_manager(
+            graph_module,
+            max_rows=512,
+            prefill=True,
+            npu_bsnd_capture_specs="",
+            prefill_token_buckets=[256, 512],
+            npu_cached_prefill_specs=[
+                "2x384+105",  # 210 -> 256 would push the last KV length past 512.
+                "1x384+105,1x384+105",  # Same shape.
+                "2x128+105",  # Fits TND.
+                "2x384+129",  # Real KV overflow.
+                "3x384+105",  # Batch not admitted.
+                "4x128+200",  # Beyond the last bucket.
+            ],
+            **kwargs,
+        )
+
+    assert plan().cached_specs == (((0, 105, 210), (489, 489)),)
+    assert not plan(prefix_caching=False).cached_specs
+    assert not plan(dtype=torch.float16).cached_specs
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("spec", "max_rows", "max_scheduled", "expected_blocks"),
+    [
+        ("1x896+105,3x896+128", 1024, None, 12),
+        ("4x512+489", 2048, 1024, 20),
+    ],
+)
+def test_cached_prefill_skips_unadmittable_batches(
+    graph_module: Any, spec: str, max_rows: int, max_scheduled: int | None, expected_blocks: int
+) -> None:
+    manager = _multi_batch_graph_manager(
+        graph_module,
+        prefill=True,
+        max_context=1024,
+        max_rows=max_rows,
+        max_scheduled=max_scheduled,
+        prefill_token_buckets=[max_rows],
+        npu_bsnd_capture_specs="",
+        npu_cached_prefill_specs=[spec],
+    )
+    assert manager.cached_specs == ()
+    assert manager.extra_blocks == expected_blocks
+
+
+def test_cached_prefill_allows_exact_kv_and_query_limits(graph_module: Any) -> None:
+    manager = _multi_batch_graph_manager(
+        graph_module,
+        prefill=True,
+        max_context=1024,
+        max_rows=1024,
+        max_scheduled=420,
+        prefill_token_buckets=[512],
+        prefill_kv_bound=1001,
+        npu_bsnd_capture_specs="",
+        npu_cached_prefill_specs=["4x896+105"],
+    )
+    assert manager.cached_specs == (((0, 105, 210, 315, 420), (1001,) * 4),)
+
+
+def test_cached_prefill_status_distinguishes_equal_totals(graph_module: Any) -> None:
+    manager = _multi_batch_graph_manager(
+        graph_module,
+        prefill=True,
+        max_context=1024,
+        max_rows=1024,
+        prefill_token_buckets=[512],
+        npu_bsnd_capture_specs="",
+        npu_cached_prefill_specs=["4x896+105", "1x896+102,3x896+106"],
+    )
+    uniform = ((0, 105, 210, 315, 420), (1001,) * 4)
+    mixed = ((0, 102, 208, 314, 420), (998, 1002, 1002, 1002))
+    assert manager.cached_specs == (uniform, mixed)
+    for signature in manager.cached_specs:
+        manager.prefill[("BNSD", *signature)] = SimpleNamespace(
+            ready=signature == uniform, capacity=420, batch=4
+        )
+    assert manager.status()["cached_prefill_shapes"] == [uniform]
+    manager.prefill[("BNSD", *mixed)].ready = True
+    status = manager.status()
+    assert status["prefill_shapes"] == [("BNSD", 420, 4)] * 2
+    assert status["cached_prefill_shapes"] == [mixed, uniform]
+
+
+def test_cached_prefill_requires_exact_rows_and_refreshes_live_pages(graph_module: Any) -> None:
+    m = graph_module
+    manager = _multi_batch_graph_manager(
+        m,
+        max_rows=128,
+        prefill=True,
+        npu_bsnd_capture_specs="",
+        prefill_token_buckets=[128],
+        max_context=400,
+        npu_cached_prefill_specs=["1x128+2,1x384+3"],
+    )
+    manager.runner.kv_cache = SimpleNamespace(num_blocks=10, block_size=128)
+    mask = torch.ones(1)
+    manager.runner._mask = lambda: mask
+
+    def capture(entry: Any, meta: Any) -> None:
+        assert meta.graph_prefill is None
+        assert meta.query_start_loc == (0, 2, 5)
+        assert meta.seq_lens == (130, 387)
+        assert entry.block_table.tolist() == [[10, 11, 0, 0], [12, 13, 14, 15]]
+        assert entry.slots.tolist() == [1408, 1409, 1920, 1921, 1922]
+        entry.output = torch.zeros(5, 1)
+        entry.graph = Mock()
+
+    manager._capture = capture
+    assert manager.extra_blocks >= 6
+    (shape,) = manager.cached_specs
+    manager._capture_cached_prefill(*shape)
+    entry = manager.prefill[("BNSD", *shape)]
+    assert manager.status()["gr_prefill_captures"] == []
+    table = torch.tensor([[7, 2, 0, 0], [3, 1, 8, 6]], dtype=torch.int32)
+    slots = torch.tensor([256, 257, 768, 769, 770], dtype=torch.int32)
+    ids, pos = torch.arange(5), torch.tensor([128, 129, 384, 385, 386])
+
+    def replay(starts: tuple[int, ...], lengths: tuple[int, ...], **kwargs: Any) -> Any:
+        meta = m.AscendAttentionMetadata(starts, lengths, table, slots, mask)
+        return manager._replay_prefill(ids, pos, meta, **kwargs)
+
+    assert replay(*shape) is entry.output
+    assert torch.equal(entry.block_table, table)
+    assert torch.equal(entry.slots, slots)
+    assert replay((0, 3, 5), (131, 386)) is None
+    assert replay((0, 2, 5), (258, 387)) is None
+    assert replay((0, 2, 5), (2, 3)) is None
+    assert replay(*shape, user_kv_prefill_tokens=387) is None
+    table[1, -1] = 4
+    slots[2:] -= 256
+    ids.add_(12)
+    assert replay(*shape) is entry.output
+    assert torch.equal(entry.ids, ids) and torch.equal(entry.positions, pos)
+    assert torch.equal(entry.slots, slots) and torch.equal(entry.block_table, table)
+    assert entry.graph.replay.call_count == manager.replays["BNSD"] == 2
+    assert manager.last_prefill_replay == ("BNSD", 5)
+    assert manager.misses == 4
 
 
 def test_capture_uses_largest_admitted_batch(graph_module: Any) -> None:

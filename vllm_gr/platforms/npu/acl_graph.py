@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from vllm_gr.config.models import parse_cached_prefill_spec
 from vllm_gr.v1.worker.tensor_binding import graph_tensor_binding
 
 from .attention import (
@@ -267,12 +268,18 @@ class AscendGraphManager:
         # ScatterPaKvCache requires unique, nonnegative slots. Extra pages
         # are private to graph padding and never visible to the scheduler.
         self.extra_blocks = (max(self.buckets) + 127) // 128 + self.max_batch if self.buckets else 0
+        self.cached_specs = self._cached_prefill_shapes(config)
+        for _, lengths in self.cached_specs:
+            # Dummy prefixes must also fit when profiling with zero real pages.
+            self.extra_blocks = max(self.extra_blocks, sum((n + 127) // 128 for n in lengths))
         self.decode = {}
         self.prefill = {}
         self.pool = None
         self.capture_stream = None
         self.update_stream = None
         self.replays = {"decode": 0, "TND": 0, "BSND": 0}
+        if self.cached_specs:
+            self.replays["BNSD"] = 0
         self.last_prefill_replay: tuple[str, int] | None = None
         if self.piecewise_shape is not None:
             self.replays["piecewise_decode"] = 0
@@ -282,6 +289,38 @@ class AscendGraphManager:
         self._task_update_error = None
         self._static_kernel_initialized = False
         self._profile_cache_restore: ExitStack | None = None
+
+    def _cached_prefill_shapes(self, config):
+        specs = self.gr.deployment.npu_cached_prefill_specs
+        if (
+            not specs
+            or not self.buckets
+            or not config.cache_config.enable_prefix_caching
+            or config.model_config.dtype != torch.bfloat16
+        ):
+            return ()
+        scheduler = config.scheduler_config
+        budget = scheduler.max_num_batched_tokens
+        scheduled = getattr(scheduler, "max_num_scheduled_tokens", None)
+        if scheduled is not None:
+            budget = min(budget, scheduled)
+        # Even a one-step Beam needs a generation slot beyond the prompt.
+        # The attention KV bound, in contrast, only limits the Prefill itself.
+        prompt_limit = min(self.max_kvlen, config.model_config.max_model_len - 1)
+        shapes = set()
+        for spec in specs:
+            starts, lengths = parse_cached_prefill_spec(spec)
+            if (
+                len(lengths) not in self.batch_sizes
+                or max(lengths) > prompt_limit
+                or starts[-1] > budget
+            ):
+                continue
+            bucket = next((b for b in self.buckets if b >= starts[-1]), None)
+            # Keep existing TND hits and genuine capacity misses unchanged.
+            if bucket is not None and lengths[-1] + bucket - starts[-1] > self.max_kvlen:
+                shapes.add((starts, lengths))
+        return tuple(sorted(shapes, reverse=True))
 
     def _piecewise_shape(self, config):
         compilation = getattr(config, "compilation_config", None)
@@ -320,6 +359,7 @@ class AscendGraphManager:
             "decode_shapes": self.decode_shapes,
             "piecewise_shape": self.piecewise_shape,
             "bsnd_specs": self.bsnd_specs,
+            "cached_prefill_specs": self.cached_specs,
             "tnd_buckets": self.buckets,
             "max_batch": self.max_batch,
             "max_kvlen": self.max_kvlen,
@@ -419,6 +459,8 @@ class AscendGraphManager:
             self._capture_prefill(
                 "TND", total, min(total, self.max_batch), shared_workspaces=shared_workspaces
             )
+        for starts, lengths in self.cached_specs:
+            self._capture_cached_prefill(starts, lengths)
 
     def _capture_piecewise_decode(self):
         if self.piecewise_shape is None:
@@ -457,11 +499,11 @@ class AscendGraphManager:
         assert self.capture_stream is not None
 
         def forward():
-            # Run the same optimized FX fragments for warmup and FULL capture.
-            # No piecewise descriptor: the outer ACL graph owns replay, while
-            # the compiler can still fuse QKV split, Q/K RMSNorm and RoPE.
+            # Use optimized FX fragments for warmup and FULL capture, except
+            # for BNSD which must preserve the eager fallback's model path.
+            compiled = not (isinstance(entry, PrefillGraph) and entry.layout == "BNSD")
             return self.runner._forward_hidden(
-                entry.ids, entry.positions, metadata, use_compiled=True
+                entry.ids, entry.positions, metadata, use_compiled=compiled
             )
 
         serving = torch.npu.current_stream()
@@ -606,6 +648,44 @@ class AscendGraphManager:
         if layout == "BSND":
             entry.compact = torch.empty_like(entry.output)
 
+    def _capture_cached_prefill(self, starts, lengths):
+        cache = self.runner.kv_cache
+        block = cache.block_size
+        page = cache.num_blocks
+        batch, total = len(lengths), starts[-1]
+        cols = (max(lengths) + block - 1) // block
+        table = torch.zeros((batch, cols), dtype=torch.int32, device=self.device)
+        slots: list[int] = []
+        positions: list[int] = []
+        for i, length in enumerate(lengths):
+            cached = length - (starts[i + 1] - starts[i])
+            pages = (length + block - 1) // block
+            table[i, :pages].copy_(
+                torch.arange(page, page + pages, dtype=torch.int32, device=self.device)
+            )
+            positions.extend(range(cached, length))
+            slots.extend(range(page * block + cached, page * block + length))
+            page += pages
+        mapping = torch.tensor(slots, dtype=torch.int32, device=self.device)
+        entry = PrefillGraph(
+            "BNSD",
+            total,
+            batch,
+            torch.zeros(total, dtype=torch.long, device=self.device),
+            torch.tensor(positions, dtype=torch.long, device=self.device),
+            mapping,
+            mapping,
+            table,
+            self.max_kvlen,
+        )
+        # No graph_prefill override: capture the same per-request paged FIA
+        # calls as BF16 eager, without padding the projection or final row.
+        metadata = AscendMetadataBuilder.build_native(
+            starts, lengths, table, mapping, self.runner._mask()
+        )
+        self.prefill[("BNSD", starts, lengths)] = entry
+        self._capture(entry, metadata)
+
     @torch.inference_mode()
     def replay(
         self, ids, positions, metadata, *, user_kv_prefill_tokens=None, require_full_decode=False
@@ -746,6 +826,25 @@ class AscendGraphManager:
             self.replays["TND"] += 1
             self.last_prefill_replay = ("TND", bucket)
             return entry.output[:total]
+        if user_kv_prefill_tokens is None:
+            entry = self.prefill.get(("BNSD", tuple(starts), tuple(metadata.seq_lens)))
+            if (
+                entry is not None
+                and entry.ready
+                and metadata.causal_mask is self.runner._mask()
+                and metadata.block_table.shape == entry.block_table.shape
+                and ids.shape == entry.ids.shape
+                and positions.shape == entry.positions.shape
+                and metadata.slot_mapping.shape == entry.slots.shape
+            ):
+                entry.ids.copy_(ids)
+                entry.positions.copy_(positions)
+                entry.slots.copy_(metadata.slot_mapping)
+                entry.block_table.copy_(metadata.block_table)
+                entry.graph.replay()
+                self.replays["BNSD"] += 1
+                self.last_prefill_replay = ("BNSD", total)
+                return entry.output
         self.misses += 1
         return None
 
@@ -795,7 +894,11 @@ class AscendGraphManager:
         piecewise_shape = (
             self.piecewise_shape if self.piecewise is not None and self.piecewise.ready else None
         )
-        prefill_shapes = sorted(shape for shape, entry in self.prefill.items() if entry.ready)
+        prefill_shapes = sorted(
+            ("BNSD", entry.capacity, entry.batch) if shape[0] == "BNSD" else shape
+            for shape, entry in self.prefill.items()
+            if entry.ready
+        )
         status = {
             "mode": "acl_graph" if decode_shapes or prefill_shapes or piecewise_shape else "eager",
             "decode_shapes": decode_shapes,
@@ -803,6 +906,11 @@ class AscendGraphManager:
             "fallbacks": self.decode_fallbacks,
             "decode_mode": "xllm",
             "prefill_shapes": prefill_shapes,
+            "cached_prefill_shapes": sorted(
+                (starts, lengths)
+                for (layout, starts, lengths), entry in self.prefill.items()
+                if layout == "BNSD" and entry.ready
+            ),
             "gr_prefill_captures": sorted(tnd_bounds),
             "gr_prefill_kv_bounds": {
                 f"{bucket}:{batch}": bound for (bucket, batch), bound in tnd_bounds.items()

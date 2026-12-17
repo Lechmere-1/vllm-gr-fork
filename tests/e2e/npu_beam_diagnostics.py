@@ -94,7 +94,7 @@ class NPUV2BeamTrace:
             replay = {}
             padded = num_tokens
             prefill_layout = None
-            if changed and changed[0] in ("TND", "BSND"):
+            if changed and changed[0] in ("TND", "BSND", "BNSD"):
                 prefill_layout, padded = graph.last_prefill_replay
                 replay[str(padded)] = after[prefill_layout] - before[prefill_layout]
             runtime_mode = "FULL" if changed else "NONE"

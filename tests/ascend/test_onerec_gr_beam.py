@@ -36,55 +36,88 @@ def test_offline_eight_prompt_prefill_with_xllm_decisions_disabled(
         pytest.skip("No usable Ascend NPU")
     from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
 
+    from tests.e2e.run_offline_benchmark_npu import observe_prefix_cache
     from vllm_gr import GRLLM
     from vllm_gr.platforms.npu.ops import xllm_beam
     from vllm_gr.sampling_params import BeamSearchParams
 
     # Exercise startup warmup and real workspace allocation before the first Prefill.
     monkeypatch.setattr(xllm_beam, "require_ops", lambda name: pytest.fail(name))
-    with GRLLM(
-        model=model,
-        dtype="bfloat16",
-        enforce_eager=False,
-        compilation_config=CompilationConfig(
-            mode=CompilationMode.NONE, cudagraph_mode=CUDAGraphMode.NONE
-        ),
-        max_model_len=512,
-        max_num_seqs=8,
-        max_num_batched_tokens=1024,
-        gpu_memory_utilization=0.5,
-        block_size=128,
-        enable_chunked_prefill=False,
-        gr={
-            "beam_width": [32] * 3,
-            "candidate_width": [32] * 3,
-            "beam_batch_sizes": [8],
-            "beam_graph_enabled": True,
-            "decode_graph_batch_size": 8,
-            "prefill_graph_enabled": True,
-            "prefill_token_buckets": [128],
-            "npu_xllm_beam_decision": False,
-            "worker_decision": True,
-            "constraint_mode": "none",
-            "sid_stage_vocab": True,
-        },
-    ) as llm:
-        params = BeamSearchParams(beam_width=32, max_tokens=3, temperature=0.0, ignore_eos=True)
-        before = llm.collective_rpc("get_gr_beam_graph_runtime_stats")[0]["replays"]
-        outputs = llm.beam_search(
-            [{"prompt_token_ids": [1, 2, 3, i + 10]} for i in range(8)],
-            params,
-            output_mode="compact",
-        )
-        after = llm.collective_rpc("get_gr_beam_graph_runtime_stats")[0]
-        assert [tuple(shape) for shape in after["decode_shapes"]] == [(8, 32)]
-        assert after["replays"]["TND"] - before["TND"] == 1
-        assert after["replays"]["decode"] - before["decode"] == 2
-        assert len(outputs) == 8
-        for i, output in enumerate(outputs):
-            assert output.prompt_token_ids == (1, 2, 3, i + 10)
-            assert len(output.sequences) == 32
-            assert all(len(seq.token_ids) == 3 for seq in output.sequences)
+
+    def run(enabled: bool) -> list[list[tuple[tuple[int, ...], float]]]:
+        with GRLLM(
+            model=model,
+            dtype="bfloat16",
+            enforce_eager=False,
+            compilation_config=CompilationConfig(
+                mode=CompilationMode.NONE, cudagraph_mode=CUDAGraphMode.NONE
+            ),
+            max_model_len=512,
+            max_num_seqs=8,
+            max_num_batched_tokens=2048,
+            enable_prefix_caching=True,
+            gpu_memory_utilization=0.5,
+            block_size=128,
+            enable_chunked_prefill=False,
+            gr={
+                "beam_width": [32] * 3,
+                "candidate_width": [32] * 3,
+                "beam_batch_sizes": [8],
+                "beam_graph_enabled": True,
+                "decode_graph_batch_size": 8,
+                "prefill_graph_enabled": True,
+                "prefill_token_buckets": [128, 1024, 2048],
+                "prefill_kv_bound": 256,
+                "npu_cached_prefill_specs": ["8x128+123"] if enabled else [],
+                "npu_xllm_beam_decision": False,
+                "worker_decision": True,
+                "constraint_mode": "none",
+                "sid_stage_vocab": True,
+            },
+        ) as llm:
+            params = BeamSearchParams(beam_width=32, max_tokens=3, temperature=0.0, ignore_eos=True)
+            before = llm.collective_rpc("get_gr_beam_graph_runtime_stats")[0]["replays"]
+            outputs = llm.beam_search(
+                [{"prompt_token_ids": [1, 2, 3, i + 10]} for i in range(8)],
+                params,
+                output_mode="compact",
+            )
+            after = llm.collective_rpc("get_gr_beam_graph_runtime_stats")[0]
+            assert [tuple(shape) for shape in after["decode_shapes"]] == [(8, 32)]
+            assert after["replays"]["TND"] - before["TND"] == 1
+            assert after["replays"]["decode"] - before["decode"] == 2
+            assert len(outputs) == 8
+            for i, output in enumerate(outputs):
+                assert output.prompt_token_ids == (1, 2, 3, i + 10)
+                assert len(output.sequences) == 32
+                assert all(len(seq.token_ids) == 3 for seq in output.sequences)
+
+            # A hit leaves 984 query tokens. TND padding would extend the last
+            # KV length to 291, past the 256-token bound.
+            prompts = [{"prompt_token_ids": [i + 10] * 251} for i in range(8)]
+            with observe_prefix_cache(llm) as prime:
+                llm.beam_search(prompts, params, output_mode="compact")
+            assert prime is not None and [hit for hit, _ in prime.values()] == [0] * 8
+            cold = llm.collective_rpc("get_gr_beam_graph_runtime_stats")[0]
+            assert cold["replays"].get("BNSD", 0) == 0
+            with observe_prefix_cache(llm) as observed:
+                outputs = llm.beam_search(prompts, params, output_mode="compact")
+            assert observed is not None and [hit for hit, _ in observed.values()] == [128] * 8
+            hot = llm.collective_rpc("get_gr_beam_graph_runtime_stats")[0]
+            assert hot["replays"].get("BNSD", 0) == int(enabled)
+            assert hot["misses"] - cold["misses"] == int(not enabled)
+            for layout in ("TND", "BSND"):
+                assert hot["replays"][layout] == cold["replays"][layout]
+            assert hot["replays"]["decode"] - cold["replays"]["decode"] == 2
+            assert len(outputs) == 8
+            assert all(len(output.sequences) == 32 for output in outputs)
+            return [
+                [(seq.token_ids, seq.cumulative_logprob) for seq in output.sequences]
+                for output in outputs
+            ]
+
+    eager = run(enabled=False)
+    assert run(enabled=True) == eager
 
 
 @pytest.mark.l3  # type: ignore[misc]
