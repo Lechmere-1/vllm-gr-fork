@@ -27,12 +27,12 @@ def graph_module() -> Any:
 
 def test_tnd_and_bsnd_planning(graph_module: Any) -> None:
     m = graph_module
-    assert m.padded_tnd_lengths((0, 2, 5), (130, 127), 8) == ([2, 8], [130, 130])
+    assert m.padded_tnd_lengths((0, 2, 5), (130, 127), 8, 130) == ([2, 8], [130, 130])
     assert m.parse_bsnd_specs("8,2;16,4;8,2", (8, 16)) == ((8, 2), (16, 4))
     with pytest.raises(ValueError):
         m.parse_bsnd_specs("8,3", (8,))
     with pytest.raises(ValueError):
-        m.padded_tnd_lengths((0, 3), (3,), 2)
+        m.padded_tnd_lengths((0, 3), (3,), 2, 128)
 
 
 def test_decode_updates_stable_binding_and_miss(graph_module: Any) -> None:
@@ -405,6 +405,80 @@ def _multi_batch_graph_manager(
     )
     gr.write_to_vllm_config(config)
     return m.AscendGraphManager(runner, gr, {})
+
+
+def test_full_tnd_batch_isolates_overflow_padding(
+    graph_module: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    m = graph_module
+    manager = _multi_batch_graph_manager(
+        m,
+        max_rows=260,
+        max_context=256,
+        prefill=True,
+        beam_batch_sizes=[2],
+        prefill_token_buckets=[260],
+        npu_bsnd_capture_specs="",
+    )
+    monkeypatch.setattr(torch, "npu", Mock(), raising=False)
+    manager.runner.kv_cache = SimpleNamespace(num_blocks=10, block_size=128)
+    manager._capture_decode = Mock()
+    manager._capture = Mock()
+    manager._capture_graphs()
+    entry = manager.prefill[("TND", 260, 0)]
+    assert manager.max_batch == 2 and entry.batch == 3
+    assert entry.slots.max().item() < (10 + manager.extra_blocks) * 128
+    entry.output = torch.zeros(260, 1, dtype=torch.long)
+    entry.graph = SimpleNamespace(replay=lambda: entry.output.copy_(entry.ids[:, None]))
+    entry.update = Mock()
+    manager.buckets = (260,)
+    # Both prompts have a cached page. The remaining 131 padding tokens
+    # need two scratch pages, even though the last real page has a free slot.
+    table = torch.tensor([[5, 2], [6, 4]], dtype=torch.int32)
+    slots = torch.tensor([256, 257, *range(512, 639)], dtype=torch.int32)
+    metadata = m.AscendAttentionMetadata((0, 2, 129), (130, 255), table, slots)
+    ids = torch.arange(129)
+    out = manager._replay_prefill(ids, ids, metadata)
+    assert torch.equal(out[:, 0], ids)
+    _, ends, lengths, pages = entry.update.call_args.args
+    assert ends == [2, 129, 260] and lengths == [130, 255, 131]
+    assert pages.tolist() == [[5, 2], [6, 4], [10, 11]]
+    assert torch.equal(entry.slots[:129], slots)
+    assert entry.slots[129:].tolist() == list(range(1280, 1411))
+    assert not entry.ids[129:].any() and not entry.positions[129:].any()
+
+    # The same capture must drop the scratch row when the last request fits.
+    fresh_slots = torch.tensor(
+        [*range(640, 768), 256, 257, *range(768, 896), 512], dtype=torch.int32
+    )
+    fresh = m.AscendAttentionMetadata((0, 130, 259), (130, 129), table, fresh_slots)
+    manager._replay_prefill(torch.arange(259), torch.arange(259), fresh)
+    _, ends, lengths, pages = entry.update.call_args.args
+    assert ends == [130, 260] and lengths == [130, 130]
+    assert torch.equal(pages, table)
+    assert manager.replays["TND"] == 2
+
+
+def test_tnd_padding_does_not_relax_capture_limits(graph_module: Any) -> None:
+    m = graph_module
+    manager = _multi_batch_graph_manager(
+        m, prefill=True, prefill_token_buckets=[8], npu_bsnd_capture_specs=""
+    )
+    entry = _prefill_entry(m, "TND")
+    manager.prefill = {("TND", 8, 0): entry}
+    ids = torch.arange(3)
+    metadata = m.AscendAttentionMetadata(
+        (0, 3), (3,), torch.tensor([[1]], dtype=torch.int32), ids.int() + 128
+    )
+    manager.max_kvlen = 4  # The five padding tokens alone exceed the bound.
+    assert manager._replay_prefill(ids, ids, metadata) is None
+    metadata.seq_lens = (6,)
+    manager.max_kvlen = 5  # The real request exceeds the bound.
+    assert manager._replay_prefill(ids, ids, metadata) is None
+    manager.max_kvlen = 6
+    entry.batch = 1  # No captured workspace for the extra row.
+    assert manager._replay_prefill(ids, ids, metadata) is None
+    assert manager.misses == 3 and manager.replays["TND"] == 0
 
 
 def test_capture_uses_largest_admitted_batch(graph_module: Any) -> None:

@@ -36,13 +36,17 @@ def _cleanup_on_graph_error(cleanup, *args):
         raise
 
 
-def padded_tnd_lengths(query_starts, seq_lens, bucket):
-    """Extend the final request behind its real query and KV tokens."""
+def padded_tnd_lengths(query_starts, seq_lens, bucket, max_kvlen):
+    """Append padding to the last request, or isolate it if that would exceed the KV bound."""
     pad = bucket - query_starts[-1]
     if pad < 0:
         raise ValueError("Prefill exceeds its graph bucket")
     q_ends = list(query_starts[1:])
     kv_lens = list(seq_lens)
+    if pad and kv_lens[-1] + pad > max_kvlen:
+        q_ends.append(bucket)
+        kv_lens.append(pad)
+        return q_ends, kv_lens
     q_ends[-1] += pad
     kv_lens[-1] += pad
     return q_ends, kv_lens
@@ -264,6 +268,8 @@ class AscendGraphManager:
         self.cols = (max_context + 127) // 128
         # ScatterPaKvCache requires unique, nonnegative slots. Extra pages
         # are private to graph padding and never visible to the scheduler.
+        # Rounding up at most max_batch + 1 TND rows costs at most
+        # max_batch pages beyond the rounded-up total.
         self.extra_blocks = (max(self.buckets) + 127) // 128 + self.max_batch if self.buckets else 0
         self.decode = {}
         self.prefill = {}
@@ -402,9 +408,9 @@ class AscendGraphManager:
         # bucket first so smaller graphs can reuse its fixed-address FIA scratch.
         shared_workspaces: list[torch.Tensor] = []
         for total in reversed(self.buckets):
-            self._capture_prefill(
-                "TND", total, min(total, self.max_batch), shared_workspaces=shared_workspaces
-            )
+            # Reserve one physical FIA row for padding even at full logical batch.
+            rows = min(total, self.max_batch + 1)
+            self._capture_prefill("TND", total, rows, shared_workspaces=shared_workspaces)
 
     def _capture_piecewise_decode(self):
         if self.piecewise_shape is None:
@@ -550,7 +556,7 @@ class AscendGraphManager:
         scratch_slots = torch.arange(
             scratch_base, scratch_base + total, dtype=torch.int32, device=self.device
         )
-        table = torch.zeros((self.max_batch, self.cols), dtype=torch.int32, device=self.device)
+        table = torch.zeros((batch, self.cols), dtype=torch.int32, device=self.device)
         entry = PrefillGraph(
             layout,
             total,
@@ -582,7 +588,7 @@ class AscendGraphManager:
         metadata = AscendMetadataBuilder.build_native(
             tuple(starts),
             tuple(lengths),
-            table[:batch],
+            table,
             entry.slots,
             self.runner._mask(),
             graph_prefill=entry,
@@ -687,9 +693,17 @@ class AscendGraphManager:
             entry = self.prefill.get(("TND", bucket, 0))
             if entry is None or not entry.ready or batch > self.max_batch:
                 continue
-            q_ends, kv_lens = padded_tnd_lengths(starts, metadata.seq_lens, bucket)
-            if max(kv_lens) > self.max_kvlen or metadata.block_table.shape[1] > self.cols:
+            q_ends, kv_lens = padded_tnd_lengths(starts, metadata.seq_lens, bucket, self.max_kvlen)
+            if (
+                max(kv_lens) > self.max_kvlen
+                or len(kv_lens) > entry.batch
+                or metadata.block_table.shape[1] > self.cols
+            ):
                 continue
+            # A separate padding row starts at offset zero in graph-owned pages.
+            # Its KV never extends a real request or enters the Decode table.
+            separate_pad = len(kv_lens) > batch
+            tail_len = 0 if separate_pad else metadata.seq_lens[-1]
             cache = self.runner.kv_cache
             block_size = cache.block_size
             if total < bucket:
@@ -697,7 +711,7 @@ class AscendGraphManager:
                 entry.positions[total:].zero_()
                 # Route padding before the page boundary to unused scratch slots.
                 # Start the remaining writes at the first appended scratch page.
-                page_boundary = min(bucket, total + (-metadata.seq_lens[-1] % block_size))
+                page_boundary = min(bucket, total + (-tail_len % block_size))
                 new_slots = bucket - page_boundary
                 entry.slots[total:page_boundary].copy_(
                     entry.scratch_slots[new_slots : bucket - total]
@@ -706,12 +720,14 @@ class AscendGraphManager:
             entry.ids[:total].copy_(ids)
             entry.positions[:total].copy_(positions)
             entry.slots[:total].copy_(metadata.slot_mapping)
-            table = entry.block_table[:batch]
+            table = entry.block_table[: len(kv_lens)]
             cols = metadata.block_table.shape[1]
-            table[:, :cols].copy_(metadata.block_table)
+            table[:batch, :cols].copy_(metadata.block_table)
             if cols < self.cols:
-                table[:, cols:].zero_()
-            old_pages = (metadata.seq_lens[-1] + block_size - 1) // block_size
+                table[:batch, cols:].zero_()
+            if separate_pad:
+                table[-1].zero_()
+            old_pages = (tail_len + block_size - 1) // block_size
             new_pages = (kv_lens[-1] + block_size - 1) // block_size
             if new_pages > old_pages:
                 table[-1, old_pages:new_pages].copy_(

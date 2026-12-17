@@ -62,7 +62,7 @@ def test_offline_eight_prompt_prefill_with_xllm_decisions_disabled(
             "beam_graph_enabled": True,
             "decode_graph_batch_size": 8,
             "prefill_graph_enabled": True,
-            "prefill_token_buckets": [128],
+            "prefill_token_buckets": [128, 640],
             "npu_xllm_beam_decision": False,
             "worker_decision": True,
             "constraint_mode": "none",
@@ -85,6 +85,19 @@ def test_offline_eight_prompt_prefill_with_xllm_decisions_disabled(
             assert output.prompt_token_ids == (1, 2, 3, i + 10)
             assert len(output.sequences) == 32
             assert all(len(seq.token_ids) == 3 for seq in output.sequences)
+
+        # At full batch, 528 tokens select the 640 bucket. The final 500-token
+        # prompt cannot absorb 112 padding tokens under max_model_len=512.
+        prompts = [[1, 2, 3, i + 20] for i in range(7)] + [[42] * 500]
+        before = after["replays"]
+        outputs = llm.beam_search(
+            [{"prompt_token_ids": p} for p in prompts], params, output_mode="compact"
+        )
+        after = llm.collective_rpc("get_gr_beam_graph_runtime_stats")[0]
+        assert after["replays"]["TND"] - before["TND"] == 1
+        assert after["replays"]["decode"] - before["decode"] == 2
+        assert [o.prompt_token_ids for o in outputs] == list(map(tuple, prompts))
+        assert all(len(o.sequences) == 32 for o in outputs)
 
 
 @pytest.mark.l3  # type: ignore[misc]

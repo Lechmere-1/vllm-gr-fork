@@ -45,13 +45,21 @@ FIA reads the projected Q/K/V for this Prefill.
 | --- | --- |
 | Every prompt is fully scheduled with zero computed tokens, and a captured BSND shape matches the request count and the longest prompt | Replay BSND and compact the real outputs. |
 | A prompt has computed tokens, or no BSND shape fits | Skip BSND and try the TND graph. |
-| A TND bucket fits the scheduled tokens, the padded KV length stays within the capture's KV bound, and the block table fits the capture | Replay the TND graph. |
+| A TND bucket fits the scheduled tokens and block table, and all real KV lengths fit the capture bound | Append padding to the last request if it fits. Otherwise replay with one scratch row if the padding itself fits the bound. |
 | The batch exceeds the captured request limit | Skip BSND and every TND bucket; both layouts share the graph manager's `max_batch` limit. |
 | A User-history KV Prefill reaches replay | Bypass BSND even on a cold miss and replay only a TND capture whose token bucket exactly matches the scheduled token count. |
 | A User-history KV Prefill finds no matching TND capture | Raise `UserKVGraphReplayRejected` before the eager fallback. |
 | An ordinary Prefill misses every bucket and its token count exceeds the largest effective TND bucket | Run the compiled model with ACL Graph replay disabled. |
 | Any other Prefill miss | Use eager Prefill. |
 | A capture fails | Propagate the error and fail startup. |
+
+For ordinary TND replay, padding that would exceed the final request's KV
+bound can occupy one extra attention row backed by graph-owned pages. For
+example, four 1001-token prompts need 92 padding tokens in a 4096-token
+bucket. With a KV bound of 1024, the last real row stays at 1001 and a fifth
+row holds the 92 tokens. This row has no request ID, does not count toward
+the logical batch limit and contributes no output to Beam Search. If the
+padding alone exceeds the bound, the bucket remains ineligible.
 
 If an attention task update fails after it starts, the error propagates and
 later replays raise a `RuntimeError` until the worker restarts.
