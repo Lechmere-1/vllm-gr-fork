@@ -15,6 +15,11 @@ repeated call qualifies as a hit only with observed full-prefix reuse. This
 is the difference from the legacy NPU ``Batch latency`` metric, which stopped
 at output-object return without a device fence.
 
+In graph mode, ``engine_config.measured_prefill_graph`` reports each worker's
+TND and BSND replays during canonical calls only. The replay rate includes
+oversized calls. The cold capture ceiling describes the configured policy
+and does not identify which individual calls ran eagerly.
+
 A post-canonical diagnostic pass then re-measures a subset of the batches with
 ``torch.npu.Event`` stage timing modeled on the GPU CUDA-event code in
 ``run_offline_benchmark.py``. The NPU stage spans are a hardware-unvalidated
@@ -934,6 +939,35 @@ def prefill_buckets(batch_size: int, input_length: int, max_model_len: int) -> l
     )
 
 
+def summarize_prefill_graph(
+    before: dict[str, Any], after: dict[str, Any], *, measured_calls: int
+) -> dict[str, Any]:
+    """Report one worker's canonical Prefill calls without gating on graph coverage."""
+    start = before.get("replays")
+    end = after.get("replays")
+    if not isinstance(start, dict) or not isinstance(end, dict):
+        return {"unavailable": "missing Prefill replay counters"}
+
+    deltas: dict[str, int] = {}
+    for layout in ("TND", "BSND"):
+        first, last = start.get(layout), end.get(layout)
+        if type(first) is not int or type(last) is not int or not 0 <= first <= last:
+            return {"unavailable": f"invalid {layout} replay counters"}
+        deltas[layout] = last - first
+
+    # Chunked Prefill is disabled. Each call has one Prefill, whereas the
+    # worker's cumulative misses counter also includes Decode.
+    replayed = sum(deltas.values())
+    if measured_calls <= 0 or replayed > measured_calls:
+        return {"unavailable": "inconsistent Prefill replay count"}
+    return {
+        "calls": measured_calls,
+        **deltas,
+        "non_replays": measured_calls - replayed,
+        "replay_rate": replayed / measured_calls,
+    }
+
+
 def read_graph_execution(llm: Any, *, required: bool) -> list[dict[str, Any]]:
     try:
         return cast(list[dict[str, Any]], llm.collective_rpc("get_gr_beam_graph_runtime_stats"))
@@ -1088,7 +1122,9 @@ def run_scenario(args: argparse.Namespace) -> dict[str, Any]:
 
         graph_execution: list[dict[str, Any]] = []
         measured_decode_graph = None
+        measured_prefill_graph = None
         if graph_required:
+            measured_calls = 2 * len(groups)  # One cold and one repeated call per batch.
             graph_execution = read_graph_execution(llm, required=True)
             measured_decode_graph = verify_graph_execution(
                 before,
@@ -1096,8 +1132,12 @@ def run_scenario(args: argparse.Namespace) -> dict[str, Any]:
                 args.batch_size,
                 schedule,
                 args.beam_width,
-                measured_calls=2 * len(groups),  # One cold and one repeated call per batch.
+                measured_calls=measured_calls,
             )
+            measured_prefill_graph = [
+                summarize_prefill_graph(start, end, measured_calls=measured_calls)
+                for start, end in zip(before, graph_execution, strict=True)
+            ]
 
         # Stage timing deliberately runs after every canonical sample so its
         # monkeypatches cannot inflate the official daily E2E trend.
@@ -1160,6 +1200,15 @@ def run_scenario(args: argparse.Namespace) -> dict[str, Any]:
     diagnostic_summary = summarize_diagnostic_samples(
         diagnostic_miss_samples, diagnostic_hit_samples, fields
     )
+    cold_tokens = args.batch_size * args.input_length
+    ceiling = min(8192, args.max_model_len)
+    prefill_policy = {
+        "token_buckets": v1_config["prefill_token_buckets"],
+        "cold_tokens": cold_tokens,
+        "capture_token_ceiling": ceiling,
+        "cold_exceeds_capture_ceiling": cold_tokens > ceiling,
+        "oversized_cold_prefill": "eager; Decode graph capture/replay remains required",
+    }
     raw: dict[str, Any] = {
         "schema_version": "vllm-gr.offline.raw.v2",
         "device": "npu",
@@ -1170,12 +1219,7 @@ def run_scenario(args: argparse.Namespace) -> dict[str, Any]:
         "pipeline_version": "beam-search-v1-npu-native-v2",
         "native_model_runner": "ascend-v2",
         "native_model_runner_classes": runner_classes,
-        "prefill_graph_policy": {
-            "token_buckets": v1_config["prefill_token_buckets"],
-            "cold_tokens": args.batch_size * args.input_length,
-            "capture_token_ceiling": min(8192, args.max_model_len),
-            "oversized_cold_prefill": "eager; Decode graph capture/replay remains required",
-        },
+        "prefill_graph_policy": prefill_policy,
         "measurement_mode": (
             "canonical-with-posthoc-diagnostic"
             if diagnostic_count and diagnostic_error is None
@@ -1338,14 +1382,10 @@ def run_scenario(args: argparse.Namespace) -> dict[str, Any]:
             "pipeline_version": "beam-search-v1-npu-native-v2",
             "native_model_runner": "ascend-v2",
             "native_model_runner_classes": runner_classes,
-            "prefill_graph_policy": {
-                "token_buckets": v1_config["prefill_token_buckets"],
-                "cold_tokens": args.batch_size * args.input_length,
-                "capture_token_ceiling": min(8192, args.max_model_len),
-                "oversized_cold_prefill": "eager; Decode graph capture/replay remains required",
-            },
+            "prefill_graph_policy": prefill_policy,
             "graph_execution": graph_execution,
             "measured_decode_graph": measured_decode_graph,
+            "measured_prefill_graph": measured_prefill_graph,
         },
         "npu_beam_graph": npu_beam_graph,
     }
