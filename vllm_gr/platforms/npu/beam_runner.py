@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import numpy as np
 import torch
 from vllm.v1.outputs import ModelRunnerOutput
 
@@ -274,21 +275,39 @@ class AscendBeamExecution:
     def _prepare_session_inputs(self, metadata, view):
         params = metadata.beam_params
         device = self.runner.device
-        self._temperatures = torch.tensor([params.temperature], dtype=torch.float32, device=device)
         if params.max_tokens == 1:
+            self._temperatures = torch.tensor(
+                [params.temperature], dtype=torch.float32, device=device
+            )
             return
-        # The shared stage contract freezes prompt lengths, logical order,
-        # temperature and the per-stage width schedule for this session.
+
+        # Prompt lengths and widths are fixed for this session, in logical request order.
         lengths = view.num_prompt_tokens_by_request
-        self._prefix_lens = torch.tensor(lengths, dtype=torch.int32, device=device)
+        batch = len(lengths)
         widths = params.dynamic_beam_widths or (params.beam_width,) * params.max_tokens
-        positions = [
-            tuple(p + step for p in lengths for _ in range(width))
-            for step, width in enumerate(widths[: params.max_tokens - 1])
-        ]
-        self._decode_positions = torch.tensor(
-            tuple(p for stage in positions for p in stage), dtype=torch.long, device=device
-        ).split(tuple(map(len, positions)))
+        rows = tuple(batch * width for width in widths[:-1])
+        num_positions = sum(rows)
+
+        # One upload: int64 positions, then a float32 temperature and int32 lengths.
+        # Round the tail up to a whole int64 and leave any padding zeroed.
+        tail_words = (1 + batch + 1) // 2
+        host = np.zeros(num_positions + tail_words, dtype=np.int64)
+        tail = host[num_positions:].view(np.int32)
+        tail.view(np.float32)[0] = params.temperature
+        prefix_lens = tail[1 : 1 + batch]
+        prefix_lens[:] = lengths
+
+        offset = 0
+        for step, count in enumerate(rows):
+            positions = host[offset : offset + count].reshape(batch, -1)
+            np.add(prefix_lens[:, None], step, out=positions, dtype=np.int64)
+            offset += count
+
+        packed = torch.from_numpy(host).to(device)
+        device_tail = packed[num_positions:].view(torch.int32)
+        self._temperatures = device_tail[:1].view(torch.float32)
+        self._prefix_lens = device_tail[1 : 1 + batch]
+        self._decode_positions = packed[:num_positions].split(rows)
 
     def _prepare_prefix_table(self, req_ids, rows, table):
         # Native Prefill uses its own scheduled order. Reuse the same device

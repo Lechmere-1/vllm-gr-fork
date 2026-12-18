@@ -75,6 +75,48 @@ def native() -> SimpleNamespace:
     )
 
 
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("lengths", "steps", "widths", "expected"),
+    [
+        ((17,), 1, None, []),
+        ((17,), 2, None, [[17, 17, 17]]),
+        ((9, 4), 3, None, [[9, 9, 9, 4, 4, 4], [10, 10, 10, 5, 5, 5]]),
+        ((7, 19, 2), 3, (1, 2, 3), [[7, 19, 2], [8, 8, 20, 20, 3, 3]]),
+    ],
+)
+def test_session_inputs_share_one_buffer(
+    native: SimpleNamespace,
+    lengths: tuple[int, ...],
+    steps: int,
+    widths: tuple[int, ...] | None,
+    expected: list[list[int]],
+) -> None:
+    execution = native.AscendBeamExecution(
+        SimpleNamespace(device=torch.device("cpu")), SimpleNamespace(beam_sid_stage_vocab=False), {}
+    )
+    params = SimpleNamespace(
+        beam_width=3, max_tokens=steps, temperature=0.7, dynamic_beam_widths=widths
+    )
+    execution._prepare_session_inputs(
+        SimpleNamespace(beam_params=params), SimpleNamespace(num_prompt_tokens_by_request=lengths)
+    )
+
+    temperature = execution._temperatures
+    torch.testing.assert_close(temperature, torch.tensor([0.7], dtype=torch.float32))
+    if steps == 1:
+        assert execution._prefix_lens is None
+        assert not execution._decode_positions
+        return
+
+    prefix_lens = execution._prefix_lens
+    torch.testing.assert_close(prefix_lens, torch.tensor(lengths, dtype=torch.int32))
+    for positions, values in zip(execution._decode_positions, expected, strict=True):
+        torch.testing.assert_close(positions, torch.tensor(values, dtype=torch.int64))
+    for tensor in (prefix_lens, *execution._decode_positions):
+        assert tensor.is_contiguous()
+        assert tensor.untyped_storage().data_ptr() == temperature.untyped_storage().data_ptr()
+
+
 def test_native_gr_worker_platform_uses_upstream_attention_seam(
     native: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
