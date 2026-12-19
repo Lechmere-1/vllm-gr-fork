@@ -112,14 +112,14 @@ class NPUV2BeamTrace:
                     input_ids=list(input_ids),
                     positions=list(positions),
                     input_ids_shape=[num_tokens],
-                    positions_shape=[num_tokens],
+                    positions_shape=[len(positions)],
+                    prefill_layout=prefill_layout,
                 )
                 event.setdefault("attention", {}).update(
                     query_start_loc=list(metadata.query_start_loc),
                     seq_lens=list(metadata.seq_lens),
                 )
             if capture_user_kv:
-                event["prefill_layout"] = prefill_layout
                 event["beam_acl_replays"] = after.get("decode", 0) - before.get("decode", 0)
             return result
 

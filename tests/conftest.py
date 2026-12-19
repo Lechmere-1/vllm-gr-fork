@@ -26,6 +26,7 @@ _NATIVE_NPU_FILES = {
     "platforms/test_ascend_startup_plan.py",
     "benchmarks/beam_search/test_recall_npu.py",
     "ci/test_npu_test_gate.py",
+    "e2e/test_beam_diagnostics_npu.py",
     "e2e/test_beam_search_performance_npu.py",
     "e2e/test_beam_search_recall_npu.py",
     "e2e/test_dynamic_beam_npu.py",
