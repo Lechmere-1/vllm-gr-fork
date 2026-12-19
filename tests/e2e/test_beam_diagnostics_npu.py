@@ -49,6 +49,8 @@ def test_exact_prefill_inputs_and_opt_in_padding(prefill_case_helpers: dict[str,
     }
 
 
+@pytest.mark.cpu_test
+@pytest.mark.l1
 @pytest.mark.parametrize(
     "mutation",
     [
@@ -59,28 +61,36 @@ def test_exact_prefill_inputs_and_opt_in_padding(prefill_case_helpers: dict[str,
         {"runtime_mode": "NONE"},
     ],
 )
+@pytest.mark.parametrize(("batch_size", "total"), [(1, 128), (2, 256)])
 def test_exact_prefill_requires_real_replay(
-    prefill_case_helpers: dict[str, Any], mutation: dict[str, Any] | None
+    prefill_case_helpers: dict[str, Any],
+    mutation: dict[str, Any] | None,
+    batch_size: int,
+    total: int,
 ) -> None:
     prefill = dict(
-        actual_tokens=256,
-        padded_tokens=256,
-        input_ids_shape=[256],
-        positions_shape=[256],
-        attention=dict(query_start_loc=[0, 128, 256], seq_lens=[128, 128]),
+        actual_tokens=total,
+        padded_tokens=total,
+        input_ids_shape=[total],
+        positions_shape=[total],
+        attention=dict(
+            query_start_loc=[0, 128] if batch_size == 1 else [0, 128, 256],
+            seq_lens=[128] * batch_size,
+        ),
         enforce_eager=False,
         runtime_mode="FULL",
-        gr_prefill_replay_delta={"256": 1},
+        gr_prefill_replay_delta={str(total): 1},
     )
     check = prefill_case_helpers["_assert_exact_prefill"]
     if mutation:
         with pytest.raises(AssertionError):
-            check(dict(prefill, **mutation), "invalid control")
+            check(dict(prefill, **mutation), "invalid control", batch_size=batch_size)
     else:
-        check(prefill, "compiled exact bucket")
+        check(prefill, "compiled exact bucket", batch_size=batch_size)
         check(
             dict(prefill, enforce_eager=True, runtime_mode="NONE", gr_prefill_replay_delta={}),
             "eager exact input",
+            batch_size=batch_size,
         )
 
 

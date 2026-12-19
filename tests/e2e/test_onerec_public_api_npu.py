@@ -4,7 +4,7 @@
 """Resource-bounded NPU public-API eager/graph correctness regression.
 
 The graph test uses two different raw 127-token prompts (128 each after SID),
-exact Prefill bucket 256, and strict same-B ordered tokens/scores. It retains
+exact Prefill buckets 128 and 256, and strict same-B ordered tokens/scores. It retains
 native compilation, Beam FULL Decode, repeats and B=2 -> B=1 -> B=2 reuse.
 VLLM_GR_TEST_PADDED_PREFILL=1 selects the original 129+161-token case with
 caller-configured buckets, preserving the known padding precision reproducer.
@@ -76,19 +76,22 @@ def _comparison_prompts(tokenizer: Any, *, exact_prefill: bool) -> list[list[int
     return prompts
 
 
-def _assert_exact_prefill(prefill: dict[str, Any], label: str) -> None:
-    assert prefill["actual_tokens"] == prefill["padded_tokens"] == 256, label
-    assert prefill["input_ids_shape"] == prefill["positions_shape"] == [256], label
-    assert prefill["attention"]["query_start_loc"] == [0, 128, 256], label
-    assert prefill["attention"]["seq_lens"] == [128, 128], label
+def _assert_exact_prefill(prefill: dict[str, Any], label: str, *, batch_size: int) -> None:
+    total = 128 * batch_size
+    assert prefill["actual_tokens"] == prefill["padded_tokens"] == total, label
+    assert prefill["input_ids_shape"] == prefill["positions_shape"] == [total], label
+    assert prefill["attention"]["query_start_loc"] == list(range(0, total + 1, 128)), label
+    assert prefill["attention"]["seq_lens"] == [128] * batch_size, label
     replay = prefill["gr_prefill_replay_delta"]
     if prefill["enforce_eager"]:
         assert prefill["runtime_mode"] == "NONE", label
         assert not replay, label
     else:
         assert prefill["runtime_mode"] == "FULL", label
-        assert replay == {"256": 1}, f"{label}: expected exact Prefill replay, got {replay}"
-    print(f"NPU exact Prefill: {label}; actual=256; bucket=256; replay={replay}", flush=True)
+        assert replay == {str(total): 1}, f"{label}: expected exact Prefill replay, got {replay}"
+    print(
+        f"NPU exact Prefill: {label}; actual={total}; bucket={total}; replay={replay}", flush=True
+    )
 
 
 def _beam_params(steps: int) -> BeamSearchParams:
@@ -277,7 +280,7 @@ def _run_traced_case(
     assert prefill["positions"][:actual] == expected_positions, label
     assert len(set(prefill["input_request_ids"])) == len(prompts), label
     if not _padded_prefill_requested(os.environ):
-        _assert_exact_prefill(prefill, label)
+        _assert_exact_prefill(prefill, label, batch_size=len(prompts))
     return outputs, events
 
 
@@ -628,36 +631,23 @@ def _run_npu_e2e(work_dir: Path, *, graph: bool = False) -> None:
                 llm.collective_rpc("onerec_npu_check_rejected_weight_updates")
                 assert llm.collective_rpc("onerec_npu_graph_context_signature")[0] == signature
             prompts = comparison_prompts[:batch_size]
-            if batch_size == 2:
-                outputs, graph_trace = _run_traced_case(
-                    llm, tokenizer, prompts, legal, f"graph-switch-{index}"
-                )
-                assert all(not event["enforce_eager"] for event in graph_trace)
-                assert all(event["runtime_mode"] == "FULL" for event in graph_trace[1:]), (
-                    "B=2 Decode must retain Beam FULL replay"
-                )
-            else:
-                outputs = _run_case(
-                    llm,
-                    tokenizer,
-                    prompts,
-                    legal,
-                    steps=3,
-                    cache_salts=[f"graph-switch-{index}-row-{row}" for row in range(batch_size)],
-                )
+            outputs, graph_trace = _run_traced_case(
+                llm, tokenizer, prompts, legal, f"graph-switch-{index}"
+            )
+            assert all(not event["enforce_eager"] for event in graph_trace)
+            assert all(event["runtime_mode"] == "FULL" for event in graph_trace[1:]), (
+                f"B={batch_size} Decode must retain Beam FULL replay"
+            )
             current = llm.collective_rpc("get_gr_beam_graph_runtime_stats")[0]
             print(
                 f"NPU graph dispatch: iteration={index}; B={batch_size}; stats={current}",
                 flush=True,
             )
-            if batch_size == 2:
-                _diagnose_batch(
-                    tokenizer,
-                    prompts,
-                    batched_outputs,
-                    outputs,
-                    f"eager/graph B=2 N=3 W={_BEAM_WIDTH} iteration={index}",
-                )
+            # Compare each switch with its own eager batch shape. The opt-in
+            # padded B=1 reproducer has no exact-bucket reference.
+            reference = [isolated] if batch_size == 1 else batched_outputs
+            label = f"eager/graph B={batch_size} N=3 W={_BEAM_WIDTH} iteration={index}"
+            _diagnose_batch(tokenizer, prompts, reference, outputs, label)
             assert current["full_dispatches"] - stats["full_dispatches"] == 2
             assert current["fallbacks"] == stats["fallbacks"]
             if batch_size == 2:
@@ -686,8 +676,9 @@ def _run_npu_e2e(work_dir: Path, *, graph: bool = False) -> None:
                     current = repeated_stats
                     _assert_batch_equal(batched_outputs, eager_repeat, "eager repeat")
                     _assert_batch_equal(outputs, graph_repeat, "graph repeat")
-                _assert_batch_equal(batched_outputs, outputs, f"eager/graph iteration={index}")
                 _assert_batch_equal(native_outputs, outputs, f"native/graph iteration={index}")
+            if batch_size == 2 or exact_prefill:
+                _assert_batch_equal(reference, outputs, label)
             assert llm.collective_rpc("onerec_npu_graph_context_signature")[0] == signature
             print(
                 f"NPU graph switch: B={batch_size}, stats={current}, captured addresses stable",
