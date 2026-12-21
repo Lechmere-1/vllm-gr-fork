@@ -5,6 +5,7 @@
 
 import copy
 import hashlib
+import os
 import subprocess
 import sys
 from contextlib import nullcontext
@@ -16,12 +17,19 @@ from unittest.mock import Mock
 
 import pytest
 
+from benchmarks.beam_search.measure_latency import OFFLINE_TIMING_PROTOCOL
+from tests.benchmarks.beam_search.test_beam_v1_performance_ab import write_artifact
 from tests.e2e import run_beam_performance_npu as driver
 from tests.e2e import test_beam_search_performance_npu as gate
 from tests.e2e.beam_performance_gate import (
     load_baseline,
     make_calibrated_baseline,
     same_workload_settings,
+)
+from tests.e2e.compare_beam_performance_npu import (
+    compare_runs,
+    measured_case,
+    validate_runtime,
 )
 from tests.helpers import baseline
 from tests.helpers.paths import REPO_ROOT
@@ -159,7 +167,7 @@ def test_legacy_native_v2_identity_only_for_saved_profiles(
     assert gate._reviewed_profile(path, "Ascend910B3") == profile
     assert gate._reviewed_profile(path, "Ascend910B4") is None
     with pytest.raises(ValueError, match="native Ascend platform"):
-        gate._validate_runtime(runs[0]["runtime"])
+        validate_runtime(runs[0]["runtime"])
     with pytest.raises(ValueError, match="native Ascend platform"):
         gate._write_candidate(tmp_path / "candidate.json", runs)
 
@@ -184,7 +192,10 @@ def test_unprofiled_device_publishes_calibration(
 
 
 def test_empty_baseline_publishes_calibration(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recording: dict[str, Any]
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    recording: dict[str, Any],
 ) -> None:
     write_json(tmp_path / gate.BASELINE, {"schema_version": 2, "hardware_baselines": {}})
     output = tmp_path / "calibration-only"
@@ -194,6 +205,7 @@ def test_empty_baseline_publishes_calibration(
     assert recording["calls"] == [1, 2, 4] * 4
     result = read_json(next(output.glob("result_*.json")))
     assert result["mode"] == "calibration"
+    assert "Calibration only" in capsys.readouterr().out
     assert (output / gate.BASELINE).is_file()
 
 
@@ -575,16 +587,39 @@ def test_worker_launch_preserves_explicit_plugins(
     assert launch.call_args.kwargs["env"]["VLLM_PLUGINS"] == "vllm_gr_ascend,vllm_gr"
 
 
-def test_driver_measures_only_after_warmup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("profile", "batch", "length", "max_model_len", "budget"),
+    [
+        (None, 2, 1024, 8192, 8192),
+        ("full", 2, 1024, 8192, 8192),
+        ("decode", 2, 1024, 8192, 8192),
+        ("full", 4, 3072, 8192, 12288),
+        ("decode", 4, 3072, 8192, 12288),
+        ("full", 4, 64, 256, 512),
+        ("decode", 4, 64, 256, 512),
+    ],
+)
+def test_driver_measures_only_after_warmup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    profile: str | None,
+    batch: int,
+    length: int,
+    max_model_len: int,
+    budget: int,
+) -> None:
     import vllm.platforms as vllm_platforms
 
-    from vllm_gr import platforms
+    from vllm_gr import entrypoints, platforms
+    from vllm_gr.entrypoints.beam_search.boundary_tokens import boundary_token_id
 
     prompt = tmp_path / "prompt.txt"
     prompt.write_text("request", encoding="utf-8")
     setup = cuda_profile()["reference"]["settings"]
     setup.update(
         prompt=str(prompt),
+        input_tokens_including_sid_begin=length,
+        max_model_len=max_model_len,
         gr={
             "beam_graph_enabled": True,
             "worker_decision": True,
@@ -605,13 +640,18 @@ def test_driver_measures_only_after_warmup(tmp_path: Path, monkeypatch: pytest.M
         },
     )
     monkeypatch.delenv("VLLM_USE_V2_MODEL_RUNNER", raising=False)
-    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
-    tokenizer = SimpleNamespace(encode=lambda text, **_: [42] if text == "\n" else [int(text[-1])])
-    llm = SimpleNamespace(get_tokenizer=lambda: tokenizer)
+    tokenizer = SimpleNamespace(
+        encode=lambda text, **_: [42] if text == "\n" else [int(text[-1])],
+        convert_tokens_to_ids={"<|sid_begin|>": 200, "<|sid_end|>": 201}.__getitem__,
+    )
+    worker = SimpleNamespace(device=SimpleNamespace(index=2))
+    llm = SimpleNamespace(get_tokenizer=lambda: tokenizer, collective_rpc=lambda fn: [fn(worker)])
     npu = SimpleNamespace(is_available=lambda: True, get_device_name=lambda _: "Ascend910B3")
 
     class AscendPlatform:
-        pass
+        @classmethod
+        def get_device_uuid(cls, index: int) -> str:
+            return f"device-{index}"
 
     AscendPlatform.__module__ = PLATFORM.rpartition(".")[0]
     AscendPlatform.__qualname__ = "AscendPlatform"
@@ -632,6 +672,7 @@ def test_driver_measures_only_after_warmup(tmp_path: Path, monkeypatch: pytest.M
     monkeypatch.setattr(platforms, "select_gr_attention_backend", lambda _config: False)
 
     def construct_engine(*_args: Any, **_kwargs: Any) -> Any:
+        assert os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] == "0"
         assert platforms.install_gr_platform_on_worker(SimpleNamespace(attention_config=None))
         assert type(vllm_platforms.current_platform) is AscendGRPlatform
         return nullcontext(llm)
@@ -651,26 +692,70 @@ def test_driver_measures_only_after_warmup(tmp_path: Path, monkeypatch: pytest.M
             get_cann_version=lambda name: "9.3.0" if name == "CANN" else None
         ),
         "huggingface_hub": SimpleNamespace(snapshot_download=snapshot),
-        "vllm_gr.entrypoints": SimpleNamespace(gr=gr),
         "vllm_gr.sampling_params": SimpleNamespace(BeamSearchParams=SimpleNamespace),
     }.items():
         monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setattr(entrypoints, "gr", gr, raising=False)
     monkeypatch.setattr(driver, "version", installed)
     check = Mock(return_value=[WORKER])
     monkeypatch.setattr(driver, "verify_npu_workers", check)
     timer = Mock(side_effect=range(1, 31))
     monkeypatch.setattr(driver, "_measure_offline_batch", timer)
     monkeypatch.setattr(driver, "read_graph_execution", lambda *_a, **_kw: [timer.call_count])
-    driver.measure_batch(setup, 2, tmp_path)
+    if profile:
+        table = setup["gr"]["constraint_table"]
+        table["digests"]["artifact"] = write_artifact(tmp_path, table["digests"]["tokenizer"])
+        setup["model"] = str(tmp_path)
+        (tmp_path / "config.json").write_text("{}", encoding="utf-8")
+        (tmp_path / "model.safetensors").write_bytes(b"weights")
+        resets: list[int] = []
+        npu.reset_peak_memory_stats = lambda: resets.append(timer.call_count)
+        npu.max_memory_allocated = lambda: 50
+        npu.max_memory_reserved = lambda: 100
+    key = "VLLM_ENABLE_V1_MULTIPROCESSING"
+    original = os.environ.get(key)
+    with monkeypatch.context() as env:
+        # Record even an absent variable before testing the driver's setdefault.
+        env.setenv(key, "0")
+        env.delenv(key)
+        driver.measure_batch(setup, batch, tmp_path, profile=profile)
+    assert os.environ.get(key) == original
     check.assert_called_once_with(llm)
-    snapshot.assert_called_once_with(repo_id=setup["model"], revision=setup["revision"])
+    if profile:
+        snapshot.assert_not_called()
+        assert resets == [10]
+        saved = read_json(tmp_path / "measurement.json")
+        assert saved["peak_allocated_bytes"] == 50 and saved["peak_reserved_bytes"] == 100
+        assert "path" not in saved["workload"]["gr"]["constraint_table"]
+        assert saved["profile"] == profile
+        assert (
+            saved["workload"]["sid_begin_id"]
+            == boundary_token_id(tokenizer, "<|sid_begin|>", "begin_token")
+            == 200
+        )
+        assert (
+            saved["workload"]["sid_end_id"]
+            == boundary_token_id(tokenizer, "<|sid_end|>", "end_token")
+            == 201
+        )
+        assert saved["workload"]["max_num_batched_tokens"] == budget
+        assert saved["runtime"]["worker_identities"] == [{**WORKER, "device_uuid": "device-2"}]
+        assert saved["workload"]["constraint_digest"] == driver._constraint_digest(table)
+    else:
+        snapshot.assert_called_once_with(repo_id=setup["model"], revision=setup["revision"])
+        assert "profile" not in read_json(tmp_path / "measurement.json")
     kwargs = engine.call_args.kwargs
     assert kwargs["gr"]["constraint_table"]["backend"] == "platform"
     assert setup["gr"]["constraint_table"]["backend"] == "npu"
-    assert kwargs["gr"]["beam_batch_sizes"] == [2]
-    assert kwargs["gr"]["decode_graph_batch_size"] == 2
+    assert kwargs["max_num_batched_tokens"] == budget
+    assert kwargs["gr"]["beam_batch_sizes"] == [batch]
+    assert kwargs["gr"]["decode_graph_batch_size"] == batch
     assert kwargs["gr"]["decode_graph_widths"] == [128]
-    assert kwargs["gr"]["prefill_graph_enabled"] is False
+    assert kwargs["gr"]["prefill_graph_enabled"] is (profile == "full")
+    if profile == "full":
+        assert kwargs["gr"]["prefill_token_buckets"] == [batch * length]
+    else:
+        assert "prefill_token_buckets" not in kwargs["gr"]
     from vllm_gr.config import load_gr_config
     from vllm_gr.platforms.npu.gr.config import resolve_options
 
@@ -680,14 +765,16 @@ def test_driver_measures_only_after_warmup(tmp_path: Path, monkeypatch: pytest.M
     assert resolve_options(vllm_config) == {"stage_lm_head": True}
     assert not kwargs["enable_prefix_caching"] and not kwargs["enable_chunked_prefill"]
     _, prompts, params, _, rows, count, width = timer.call_args.args
-    assert len(prompts) == count == 2 and width == params.beam_width == 128
+    assert len(prompts) == count == batch and width == params.beam_width == 128
     assert params.max_tokens == 5 and params.temperature == 0
-    assert rows == [[42] * 1022 + [i] for i in range(4)]
+    assert rows == [[42] * (length - 2) + [i] for i in range(4)]
     raw = read_json(tmp_path / "measurement.json")
     assert raw["runtime"]["platform"] == PLATFORM
     assert raw["runtime"]["runner"] == RUNNER
     assert raw["runtime"]["runner_classes"] == [RUNNER]
-    assert raw["runtime"]["worker_identities"] == [WORKER]
+    assert raw["runtime"]["worker_identities"] == (
+        [{**WORKER, "device_uuid": "device-2"}] if profile else [WORKER]
+    )
     assert raw["runtime"]["cann"] == "9.3.0"
     assert "vllm_ascend" not in raw["runtime"]
     assert raw["samples_ms"] == list(range(11, 31))
@@ -758,3 +845,327 @@ def test_calibration_rejects_workload_drift(
     monkeypatch.setattr(gate, "artifact_workload_digest", lambda *_: digest)
     with pytest.raises(ValueError, match=expected):
         gate._prepare(tmp_path, tmp_path / "out")
+
+
+def test_driver_rejects_multiprocessing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "1")
+    with pytest.raises(ValueError, match="MULTIPROCESSING=0"):
+        driver.measure_batch({}, 1, tmp_path, profile="full")
+
+
+def _standalone(
+    root: Path,
+    recording: dict[str, Any],
+    mode: str = "full",
+    *,
+    tokenizer: str = "b",
+    tensor: int = 1,
+    model_sha256: str = "f" * 64,
+) -> None:
+    root.mkdir(exist_ok=True)
+    tokenizer_digest = "sha256:" + tokenizer * 64
+    digests = {
+        "artifact": write_artifact(root, tokenizer_digest, tensor),
+        "tokenizer": tokenizer_digest,
+    }
+    digest = driver._constraint_digest(
+        {"path": root / "constraint_table.safetensors", "digests": digests}
+    )
+    full = mode == "full"
+    for count, raw in copy.deepcopy(recording["cases"]).items():
+        raw["runtime"]["torch_npu"] = "2.14.0"
+        raw["runtime"]["worker_identities"][0]["device_uuid"] = "card-a"
+        gr = {
+            "beam_graph_enabled": True,
+            "worker_decision": True,
+            "constraint_mode": "table",
+            "beam_width": [128] * 3,
+            "candidate_width": [128] * 3,
+            "max_decode_steps": 3,
+            "beam_batch_sizes": [count],
+            "decode_graph_batch_size": count,
+            "decode_graph_widths": [128],
+            "prefill_graph_enabled": full,
+            "constraint_table": {"digests": digests},
+        }
+        if full:
+            gr["prefill_token_buckets"] = [count * 1024]
+        raw.update(
+            profile=mode,
+            workload={
+                "driver_sha256": "e" * 64,
+                "constraint_digest": digest,
+                "model_sha256": model_sha256,
+                "timing_protocol": OFFLINE_TIMING_PROTOCOL,
+                "input_tokens": 1024,
+                "sid_begin_id": 200,
+                "sid_end_id": 201,
+                "max_model_len": 8192,
+                "max_num_batched_tokens": 8192,
+                "gpu_memory_utilization": 0.7,
+                "warmup_runs": 10,
+                "measured_runs": 20,
+                "gr": gr,
+            },
+            peak_allocated_bytes=50,
+            peak_reserved_bytes=100,
+        )
+        raw["before"][0].update(decode_mode="xllm", replays={"TND": 10 if full else 0, "BSND": 0})
+        raw["after"][0].update(decode_mode="xllm", replays={"TND": 30 if full else 0, "BSND": 0})
+        write_json(root / f"b{count}" / "measurement.json", raw)
+
+
+@pytest.mark.parametrize("subdir", ["", "shards"])  # type: ignore[misc]
+def test_version_comparison_uses_indexed_weights(
+    tmp_path: Path, recording: dict[str, Any], subdir: str
+) -> None:
+    import numpy as np
+    from safetensors.numpy import save_file
+
+    model = tmp_path / "model"
+    shards = model / subdir
+    shards.mkdir(parents=True)
+    write_json(model / "config.json", {})
+    index = model / "model.safetensors.index.json"
+    a, b = shards / "a.safetensors", shards / "b.safetensors"
+    save_file({"layer.weight": np.array([1], dtype=np.float32)}, str(a))
+    save_file({"layer.weight": np.array([2], dtype=np.float32)}, str(b))
+
+    write_json(index, {"weight_map": {"layer.weight": a.relative_to(model).as_posix()}})
+    first = driver._model_digest(model)
+    write_json(index, {"weight_map": {"layer.weight": b.relative_to(model).as_posix()}})
+    second = driver._model_digest(model)
+    assert first != second
+    # Repacking an unused shard must not change the selected model fingerprint.
+    save_file({"layer.weight": np.array([3], dtype=np.float32)}, str(a))
+    assert driver._model_digest(model) == second
+    left, right = tmp_path / "old", tmp_path / "new"
+    _standalone(left, recording, model_sha256=first)
+    _standalone(right, recording, model_sha256=second)
+    with pytest.raises(ValueError, match="workloads"):
+        compare_runs(left, right)
+
+
+def test_hidden_backup_does_not_mask_pytorch_weights(
+    tmp_path: Path, recording: dict[str, Any]
+) -> None:
+    import torch
+
+    model = tmp_path / "model"
+    model.mkdir()
+    write_json(model / "config.json", {})
+    backup = model / ".backup.safetensors"
+    weights = model / "pytorch_model.bin"
+    backup.write_bytes(b"old")
+    torch.save({"layer.weight": torch.tensor([1.0])}, weights)
+    first = driver._model_digest(model)
+    backup.write_bytes(b"new")
+    (model / "optimizer.bin").write_bytes(b"training only")
+    assert driver._model_digest(model) == first
+    torch.save({"layer.weight": torch.tensor([3.0])}, weights)
+    left, right = tmp_path / "old", tmp_path / "new"
+    _standalone(left, recording, model_sha256=first)
+    _standalone(right, recording, model_sha256=driver._model_digest(model))
+    with pytest.raises(ValueError, match="workloads"):
+        compare_runs(left, right)
+
+
+def test_weight_index_cannot_escape_or_fall_back_to_unselected_files(tmp_path: Path) -> None:
+    write_json(tmp_path / "config.json", {})
+    (tmp_path / "model.safetensors").write_bytes(b"unselected")
+    index = tmp_path / "model.safetensors.index.json"
+    write_json(index, {"weight_map": {"layer.weight": "../other.safetensors"}})
+    with pytest.raises(ValueError, match="relative shard path"):
+        driver._model_digest(tmp_path)
+    write_json(index, {"weight_map": {"layer.weight": "missing.safetensors"}})
+    with pytest.raises(FileNotFoundError):
+        driver._model_digest(tmp_path)
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("platform", "runner"),
+    [(FLAT_PLATFORM, FLAT_RUNNER), (BACKEND_PLATFORM, BACKEND_RUNNER)],
+)
+def test_standalone_native_v2_class_renames(
+    tmp_path: Path, recording: dict[str, Any], platform: str, runner: str
+) -> None:
+    left, right = tmp_path / "old", tmp_path / "new"
+    _standalone(right, recording)
+    for raw in recording["cases"].values():
+        raw["runtime"].update(platform=platform, **_runner_fields(runner))
+    _standalone(left, recording)
+    report = compare_runs(left, right)
+    assert not report["failures"]
+    assert report["reference"]["runtime"]["worker_identities"][0]["runner"] == runner
+    assert report["candidate"]["runtime"]["worker_identities"][0]["runner"] == RUNNER
+    _standalone(right, recording)
+    assert not compare_runs(left, right)["failures"]
+    with pytest.raises(ValueError, match="native Ascend platform"):
+        measured_case(recording["cases"][1], 1)
+    for raw in recording["cases"].values():
+        raw["runtime"].update(_runner_fields(RUNNER))
+    _standalone(right, recording)
+    with pytest.raises(ValueError, match="ModelRunner V2"):
+        compare_runs(left, right)
+
+
+@pytest.mark.parametrize("mode", ["decode", "full"])  # type: ignore[misc]
+def test_short_prompt_still_needs_decode_budget(
+    tmp_path: Path, recording: dict[str, Any], mode: str
+) -> None:
+    left, right = tmp_path / "old", tmp_path / "new"
+    for root in (left, right):
+        _standalone(root, recording, mode)
+        for batch, budget in ((1, 256), (2, 256), (4, 512)):
+            path = root / f"b{batch}" / "measurement.json"
+            raw = read_json(path)
+            settings = raw["workload"]
+            settings.update(input_tokens=64, max_model_len=256, max_num_batched_tokens=budget)
+            if mode == "full":
+                settings["gr"]["prefill_token_buckets"] = [batch * 64]
+            write_json(path, raw)
+    assert not compare_runs(left, right)["failures"]
+    path = right / "b4" / "measurement.json"
+    raw = read_json(path)
+    raw["workload"]["max_num_batched_tokens"] = 256
+    write_json(path, raw)
+    with pytest.raises(ValueError, match="Beam settings"):
+        compare_runs(left, right)
+
+
+def test_reject_nil_worker_uuid_in_both_runs(tmp_path: Path, recording: dict[str, Any]) -> None:
+    left, right = tmp_path / "old", tmp_path / "new"
+    for root in (left, right):
+        _standalone(root, recording)
+        for batch in (1, 2, 4):
+            path = root / f"b{batch}" / "measurement.json"
+            raw = read_json(path)
+            raw["runtime"]["worker_identities"][0]["device_uuid"] = (
+                "00000000-0000-0000-0000-000000000000"
+            )
+            write_json(path, raw)
+    with pytest.raises(ValueError, match="UUID"):
+        compare_runs(left, right)
+
+
+def test_decode_profile_requires_unchunked_batch_budget(
+    tmp_path: Path, recording: dict[str, Any]
+) -> None:
+    left, right = tmp_path / "old", tmp_path / "new"
+    for root in (left, right):
+        _standalone(root, recording, "decode")
+        for batch in (1, 2, 4):
+            path = root / f"b{batch}" / "measurement.json"
+            raw = read_json(path)
+            raw["workload"]["input_tokens"] = 3072
+            raw["workload"]["max_num_batched_tokens"] = 12288 if batch == 4 else 8192
+            write_json(path, raw)
+    assert not compare_runs(left, right)["failures"]
+    path = right / "b4/measurement.json"
+    raw = read_json(path)
+    raw["workload"]["max_num_batched_tokens"] = 8192
+    write_json(path, raw)
+    with pytest.raises(ValueError, match="B=4 unexpected offline Beam settings"):
+        compare_runs(left, right)
+
+
+@pytest.mark.parametrize("mode", ["decode", "full"])  # type: ignore[misc]
+def test_version_comparison(tmp_path: Path, recording: dict[str, Any], mode: str) -> None:
+    left, right = tmp_path / "old", tmp_path / "new"
+    _standalone(left, recording, mode)
+    for raw in recording["cases"].values():
+        raw["runtime"]["vllm"] = "new"
+        raw["samples_ms"] = [103.0] * 20
+    _standalone(right, recording, mode, tokenizer="c")
+    report = compare_runs(left, right)
+    assert report["reference"]["constraint_digests"] != report["candidate"]["constraint_digests"]
+    assert not report["failures"]
+    assert report["change_percent"]["1"]["mean"] == pytest.approx(3)
+    case = report["candidate"]["cases"]["4"]
+    assert case["decode_workers"][0]["full_dispatches"] == 40
+    assert case["prefill_workers"][0]["TND"] == (20 if mode == "full" else 0)
+    assert case["peak_allocated_bytes"] == 50
+    recording["cases"][2]["samples_ms"] = [100.0] * 17 + [110.0] * 3
+    _standalone(right, recording, mode)
+    failures = compare_runs(left, right)["failures"]
+    assert len(failures) == 1 and "B=2 p90" in failures[0]
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("fault", "reason"),
+    [
+        ("uuid", "worker_identities"),
+        ("missing_uuid", "UUID"),
+        ("mixed_uuid", "changed within"),
+        ("sid_begin_id", "workloads"),
+        ("sid_end_id", "workloads"),
+        ("missing_boundary", "sid_begin_id"),
+        ("mixed_digest", "changed within"),
+        ("tensor", "workloads"),
+        ("warmup_only", "Prefill"),
+        ("partial_decode", "Decode replays"),
+        ("missing_counters", "Prefill"),
+        ("device", "device"),
+        ("model", "workloads"),
+        ("prompt", "workloads"),
+        ("driver", "workloads"),
+        ("memory", "allocator"),
+        ("mode", "workloads"),
+        ("bucket", "Beam settings"),
+        ("calls", "Beam settings"),
+        ("fingerprint", "fingerprint"),
+        ("decode_mode", "xLLM Decode"),
+        ("mixed", "changed within"),
+    ],
+)
+def test_reject_incompatible_version_comparison(
+    tmp_path: Path, recording: dict[str, Any], fault: str, reason: str
+) -> None:
+    left, right = tmp_path / "old", tmp_path / "new"
+    _standalone(left, recording)
+    _standalone(
+        right,
+        recording,
+        "decode" if fault == "mode" else "full",
+        tensor=2 if fault == "tensor" else 1,
+    )
+    for batch in (1, 2, 4):
+        path = right / f"b{batch}" / "measurement.json"
+        raw = read_json(path)
+        if fault == "uuid" or (fault == "mixed_uuid" and batch == 4):
+            raw["runtime"]["worker_identities"][0]["device_uuid"] = "card-b"
+        elif fault == "missing_uuid":
+            del raw["runtime"]["worker_identities"][0]["device_uuid"]
+        elif fault in ("sid_begin_id", "sid_end_id"):
+            raw["workload"][fault] = 203
+        elif fault == "missing_boundary":
+            del raw["workload"]["sid_begin_id"]
+        elif fault == "mixed_digest" and batch == 4:
+            raw["workload"]["gr"]["constraint_table"]["digests"]["tokenizer"] = "sha256:" + "1" * 64
+        elif fault == "warmup_only":
+            raw["after"][0]["replays"]["TND"] = 10
+        elif fault == "partial_decode":
+            raw["after"][0]["full_dispatches"] -= 1
+        elif fault == "missing_counters":
+            del raw["before"][0]["replays"]
+        elif fault == "device":
+            raw["runtime"]["device"] = "Ascend910B4"
+        elif fault in ("model", "driver"):
+            raw["workload"][f"{fault}_sha256"] = "3" * 64
+        elif fault == "memory":
+            raw["peak_allocated_bytes"] = 0
+        elif fault == "prompt":
+            raw["prompt"] = "sha256:" + "1" * 64
+        elif fault == "calls":
+            raw["workload"]["warmup_runs"] = 0
+        elif fault == "fingerprint":
+            raw["workload"]["gr"]["constraint_table"]["digests"]["artifact"] = ""
+        elif fault == "decode_mode":
+            raw["after"][0]["decode_mode"] = "eager"
+        elif fault == "bucket":
+            raw["workload"]["gr"]["prefill_token_buckets"] = [64]
+        elif fault == "mixed" and batch == 4:
+            raw["workload"]["gpu_memory_utilization"] = 0.6
+        write_json(path, raw)
+    with pytest.raises((ValueError, RuntimeError), match=reason):
+        compare_runs(left, right)
