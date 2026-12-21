@@ -17,6 +17,7 @@ class NPUV2BeamTrace:
         *,
         capture_prefill_inputs: bool = False,
         capture_user_kv: bool = False,
+        capture_scores: bool = False,
     ) -> None:
         from vllm_gr.v1.beam.dispatch import GR_STAGE_OUTPUT_ATTR
         from vllm_gr.v1.beam.execution_batch import BeamBatchExecutionView
@@ -62,6 +63,25 @@ class NPUV2BeamTrace:
             if capture_user_kv and view.kind == "prefill":
                 (scheduled,) = frame.scheduled_new_reqs
                 event["computed_tokens"] = scheduled.num_computed_tokens
+                event["user_kv_managed"] = metadata.user_kv_managed
+                event["user_kv_cached_tokens"] = metadata.user_kv_cached_tokens
+            if capture_scores and view.stage_index:
+                # Snapshot the preceding decision before Decode reuses its buffers.
+                # Host reads synchronize, so keep them out of normal graph tests.
+                state = self.execution.beams
+                event["previous_beams"] = [
+                    [
+                        list(tokens) + [score]
+                        for tokens, score, keep in zip(ids, scores, valid, strict=True)
+                        if keep
+                    ]
+                    for ids, scores, valid in zip(
+                        state.sequences.tolist(),
+                        state.scores.tolist(),
+                        state.valid_mask.tolist(),
+                        strict=True,
+                    )
+                ]
             self.events.append(event)
             try:
                 return execute(frame)
@@ -107,6 +127,8 @@ class NPUV2BeamTrace:
                 padded_tokens=padded,
                 gr_prefill_replay_delta=replay,
             )
+            if capture_scores and not capture_user_kv and event["kind"] == "prefill":
+                event["prefill_layout"] = prefill_layout
             if capture_inputs and event["kind"] == "prefill":
                 event.update(
                     input_ids=list(input_ids),

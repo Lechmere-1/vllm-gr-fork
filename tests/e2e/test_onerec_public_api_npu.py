@@ -218,13 +218,16 @@ class OneRecNPUGraphTestWorkerExtension:
             with pytest.raises(RuntimeError, match="drained GR session"):
                 getattr(self, "reload_weights")(weights_iterator=iter(()))
 
-    def onerec_npu_trace_start(self, *, trace_user_kv: bool = False) -> None:
+    def onerec_npu_trace_start(
+        self, *, trace_user_kv: bool = False, trace_scores: bool = False
+    ) -> None:
         if getattr(self, "_onerec_trace", None) is not None:
             raise RuntimeError("an NPU forward trace is already active")
         self._onerec_trace = NPUV2BeamTrace(
             getattr(self, "model_runner"),
             capture_prefill_inputs=True,
             capture_user_kv=trace_user_kv,
+            capture_scores=trace_scores,
         )
 
     def onerec_npu_trace_stop(self) -> list[dict[str, Any]]:

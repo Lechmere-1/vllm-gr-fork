@@ -47,6 +47,59 @@ The native runner preserves `ASCEND_RT_VISIBLE_DEVICES`. An explicit
 For Merge or Nightly tests, set `ONEREC_MODEL` to the checkpoint directory
 to avoid downloading the model.
 
+### Diagnose OneRec score changes on Ascend
+
+Use the same local checkpoint, path, device type, tokenizer and XAttention
+operators in both environments. Verify the weight checksums separately.
+Run the same test helpers in each checkout with its matching runtime.
+Choose a new absolute output directory for each version. Run each mode
+in a fresh process from the repository root. Keep Python assertions enabled
+for the recorder (no `-O`, `-OO` or `PYTHONOPTIMIZE`). Run this block as a Bash
+script so a failed recording stops the script with its original exit code.
+
+```bash
+export VLLM_GR_TEST_MODEL=/path/to/OneRec-1.7B
+export VLLM_ENABLE_V1_MULTIPROCESSING=1 VLLM_WORKER_MULTIPROC_METHOD=spawn
+unset VLLM_GR_TEST_PADDED_PREFILL
+out=/tmp/onerec-reference  # Use /tmp/onerec-candidate in the other environment.
+for mode in eager graph user-kv; do
+  python -m tests.e2e.run_onerec_scores_npu "$mode" "$out" || exit $?
+done
+```
+
+Compare the two complete recordings on a CPU.
+
+```bash
+python -m tests.e2e.compare_onerec_scores_npu \
+  /tmp/onerec-reference /tmp/onerec-candidate --output /tmp/onerec-diff.json
+```
+
+The probe uses FP16, Beam 8 and the small synthetic OneRec catalog. It
+synchronizes the device to read the surviving SA and SB prefixes before
+buffer reuse. Use the public output for SC. Do not time inference with
+this probe enabled.
+
+- With cold caches, compare the shared first prompt in B2 and B1 and
+  check both prompts when returning to B2. Each prompt has 128 tokens
+  including the SID begin token.
+- At B1, use the same 256-token input for a cold request and an automatic
+  prefix cache (APC) hit with 128 cached tokens. Compare User KV reuse
+  with the native hit, and a different user's miss with the cold request.
+  Each User KV case in `scores.json` records the observed Prefill fields
+  `computed_tokens`, `user_kv_managed` and `user_kv_cached_tokens`. Re-record
+  older runs without these fields before comparing them.
+- Compare identical cases across versions. Inspect `first_change`,
+  `first_set_change`, shared-prefix score deltas and final ranks. A null
+  maximum means the two candidate sets have no common prefix at that step.
+  The comparator rejects any SB or SC prefix whose parent is absent from
+  the preceding stage of the same prompt.
+
+Same-shape controls require identical ordered SIDs and cumulative scores
+within the public API tolerances (absolute 1e-4, relative 1e-5). Native APC
+cold versus warm requires identical ordered SIDs in this fixture. Its
+score deltas, cross-batch comparisons and version differences are reported
+separately. A successful exit alone does not establish version parity.
+
 ## Cambricon MLU checks
 
 Use the Cambricon runtime from the [compatibility table](../../getting_started/installation.md#runtime-compatibility)

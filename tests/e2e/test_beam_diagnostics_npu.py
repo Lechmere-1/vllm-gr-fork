@@ -209,4 +209,70 @@ def test_forward_probe_observes_real_arguments_and_restores(
     json.dumps(events, allow_nan=False)
 
 
+@pytest.mark.cpu_test
+@pytest.mark.l1
+def test_score_trace_snapshots_valid_beams_before_decode() -> None:
+    import torch
+
+    from vllm_gr.platforms.npu.beam_state import BeamState
+    from vllm_gr.v1.beam.dispatch import GR_STAGE_OUTPUT_ATTR
+
+    def decode(frame: Any) -> None:
+        # Decode may immediately reuse all three buffers from the previous stage.
+        owner.beams.sequences.zero_()
+        owner.beams.scores.zero_()
+        owner.beams.valid_mask.zero_()
+
+    owner = SimpleNamespace(execute=decode)
+    runtime = SimpleNamespace(
+        beam_execution=owner,
+        _forward=None,
+        prepare_inputs=None,
+        vllm_config=SimpleNamespace(model_config=SimpleNamespace(enforce_eager=True)),
+    )
+    request_ids = ("r0", "r1")
+    sa = BeamState(
+        sequences=torch.tensor([[[101], [102]], [[107], [108]]]),
+        scores=torch.tensor([[-0.125, -0.25], [-0.375, -torch.inf]]),
+        parent_history=None,
+        valid_mask=torch.tensor([[True, True], [True, False]]),
+    )
+    sb = BeamState(
+        sequences=torch.tensor([[[102, 201], [101, 202]], [[107, 203], [107, 204]]]),
+        scores=torch.tensor([[-0.5, -torch.inf], [-0.625, -0.75]]),
+        parent_history=None,
+        valid_mask=torch.tensor([[True, False], [True, True]]),
+    )
+    probe = NPUV2BeamTrace(runtime, capture_scores=True)
+    try:
+        for stage, beams in enumerate((sa, sb), start=1):
+            owner.beams = beams
+            metadata = SimpleNamespace(
+                session_id="batch",
+                session_init=None,
+                owner_generation=1,
+                dispatch_id=stage,
+                stage_index=stage,
+                kind="decode",
+                decode_step=stage - 1,
+                produces_output=True,
+                request_ids=request_ids,
+                num_prompt_tokens_by_request=(128, 128),
+                num_prompt_tokens=256,
+                beam_params=SimpleNamespace(beam_width=2, dynamic_beam_widths=None),
+                output_options=SimpleNamespace(num_return_sequences=2),
+            )
+            owner.execute(SimpleNamespace(**{GR_STAGE_OUTPUT_ATTR: {"batch": metadata}}))
+    finally:
+        events = probe.finish()
+
+    first, second = events
+    assert first["request_ids"] == second["request_ids"] == request_ids
+    assert first["previous_beams"] == [[[101, -0.125], [102, -0.25]], [[107, -0.375]]]
+    assert second["previous_beams"] == [
+        [[102, 201, -0.5]],
+        [[107, 203, -0.625], [107, 204, -0.75]],
+    ]
+
+
 pytestmark = pytest.mark.cpu_test
