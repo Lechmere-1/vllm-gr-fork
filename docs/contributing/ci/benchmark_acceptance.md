@@ -270,6 +270,64 @@ VLLM_GR_TARGET_DEVICE=npu VLLM_PLUGINS=vllm_gr,vllm_gr_ascend \
   tests/e2e/test_beam_search_performance_npu.py
 ```
 
+#### Compare two Ascend versions offline
+
+Use independent directories for each version, input length and graph mode.
+Run each pair on the same physical NPU with the same CANN version, environment
+settings, model files and catalog. Use identical copies of
+`tests/e2e/run_beam_performance_npu.py` and
+`benchmarks/beam_search/measure_latency.py` in both checkouts. Record the
+source commits and device assignment alongside the results. A local model
+directory is supported for this comparison.
+
+Run the following in each checkout, setting `MODEL`, `TRIPLES` and a fresh
+`OUT` first. Use `PROFILE=full` for one exact aggregate Prefill bucket per
+batch or `PROFILE=decode` for native Prefill. Both require xLLM FULL Decode.
+
+```bash
+set -e
+export VLLM_GR_TARGET_DEVICE=npu VLLM_ENABLE_V1_MULTIPROCESSING=0
+export VLLM_PLUGINS=vllm_gr_ascend,vllm_gr
+unset VLLM_USE_V2_MODEL_RUNNER
+mkdir "$OUT"
+python -m benchmarks.beam_search.measure_latency prepare \
+  --model "$MODEL" --triples "$TRIPLES" \
+  --prompt tests/resources/single_one_rec_prompt.txt --output-dir "$OUT" \
+  --input-len 1024 --max-model-len 8192 --beam-width 128 \
+  --generated-steps 3 --warmup-runs 10 --measured-runs 20
+for b in 1 2 4; do
+  python -m tests.e2e.run_beam_performance_npu \
+    "$OUT/setup.json" "$b" "$OUT/b$b" --profile "$PROFILE"
+done
+```
+
+For a longer full-graph run, change the two length arguments to
+`--input-len 10240 --max-model-len 10368`. The driver increases the batched
+token budget to fit an unchunked batch. B4 needs space for 40,960 prompt tokens.
+
+Compare the two completed directories with the current checkout.
+
+```bash
+python -m tests.e2e.compare_beam_performance_npu reference candidate --output report.json
+```
+
+Standalone measurements use in-process EngineCore by default and reject
+explicit multiprocessing so allocator peaks include the model. The worker
+device UUID must match across batches and both runs. Recordings validate
+and retain the raw artifact and tokenizer digests within each run. Across
+versions the comparator checks the normalized table contents, ordered
+prompt IDs, model, driver, runtime and graph settings. It ignores changes
+limited to tokenizer metadata. It counts replays between the snapshots taken
+after warmup and after measurement. Full mode requires 20 Prefill replays
+per worker and decode mode requires zero. Both require 40 Decode replays
+and no Decode fallback. Incompatible or incomplete runs stop the comparison.
+An increase above 3% in any mean, p50 or p90 writes the report and returns
+a nonzero exit code. Repeat flagged cases in reverse order to check for
+run-to-run variation. Peak allocated and reserved bytes describe the PyTorch
+NPU allocator during the measurement window, including live weights and KV.
+They do not measure total device memory. Standalone reports cannot replace
+a reviewed Ready baseline.
+
 #### Review the current PR's measurements
 
 The job saves the first measurement and, in comparison mode, its comparison

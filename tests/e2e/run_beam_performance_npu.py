@@ -5,12 +5,13 @@
 
 import argparse
 import hashlib
+import os
 import platform
 from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 
-from benchmarks.beam_search.compare_latency_ab import COUNTS
+from benchmarks.beam_search.compare_latency_ab import COUNTS, artifact_workload_digest
 from benchmarks.beam_search.measure_latency import _measure_offline_batch, write_json
 from tests.e2e.run_offline_benchmark_npu import (
     read_graph_execution,
@@ -48,7 +49,70 @@ def engine_config(setup: dict[str, Any], count: int) -> dict[str, Any]:
     )
 
 
-def measure_batch(setup: dict[str, Any], count: int, output: Path) -> None:
+def _model_digest(root: Path) -> str:
+    """Identify the local weights even when a model has no Hub revision."""
+    weights = sorted(root.glob("*.safetensors")) or sorted(root.glob("*.bin"))
+    if not weights:
+        raise ValueError(f"No model weights found in {root}")
+    digest = hashlib.sha256()
+    for path in [root / "config.json", *weights]:
+        with path.open("rb") as stream:
+            digest.update(hashlib.file_digest(stream, "sha256").digest())
+    return digest.hexdigest()
+
+
+def _worker_uuid(worker: Any) -> str:
+    from vllm_gr.platforms import get_vendor_platform
+
+    device = getattr(worker, "worker", worker).device
+    index = device.index
+    if index is None:
+        import torch_npu
+
+        index = torch_npu.npu.current_device()
+    return str(get_vendor_platform().get_device_uuid(index))
+
+
+def _constraint_digest(table: dict[str, Any]) -> str:
+    path = Path(table["path"])
+    digests = table["digests"]
+    digest: str = artifact_workload_digest(
+        path.parent,
+        {"artifact_digest": digests["artifact"], "tokenizer_digest": digests["tokenizer"]},
+        artifact_path=path,
+    )
+    return digest
+
+
+def _profile_workload(
+    setup: dict[str, Any], config: dict[str, Any], model: Path, max_tokens: int
+) -> dict[str, Any]:
+    # Ignore machine-local paths. Bind the profile to the actual timed code.
+    from benchmarks.beam_search import measure_latency
+
+    driver = hashlib.sha256(Path(__file__).read_bytes())
+    driver.update(Path(measure_latency.__file__).read_bytes())
+    table = config["constraint_table"]
+    return {
+        "driver_sha256": driver.hexdigest(),
+        "constraint_digest": _constraint_digest(table),
+        "timing_protocol": measure_latency.OFFLINE_TIMING_PROTOCOL,
+        "model_sha256": _model_digest(model),
+        "input_tokens": setup["input_tokens_including_sid_begin"],
+        "max_model_len": setup["max_model_len"],
+        "max_num_batched_tokens": max_tokens,
+        "gpu_memory_utilization": setup["gpu_memory_utilization"],
+        "warmup_runs": setup["warmup_runs"],
+        "measured_runs": setup["measured_runs"],
+        "gr": {**config, "constraint_table": {k: v for k, v in table.items() if k != "path"}},
+    }
+
+
+def measure_batch(
+    setup: dict[str, Any], count: int, output: Path, *, profile: str | None = None
+) -> None:
+    # The caller samples its own allocator. Keep EngineCore in this process.
+    os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
     validate_runner_environment()
     import torch
     import torch_npu
@@ -67,10 +131,20 @@ def measure_batch(setup: dict[str, Any], count: int, output: Path) -> None:
         or table.get("backend") != "npu"
     ):
         raise RuntimeError("Expected Ascend hardware and the NPU constraint backend")
-    model = snapshot_download(repo_id=setup["model"], revision=setup["revision"])
+    model = (
+        setup["model"]
+        if profile and Path(setup["model"]).is_dir()
+        else snapshot_download(repo_id=setup["model"], revision=setup["revision"])
+    )
     width = setup["beam_width"]
     steps = setup["generated_steps"]
     config = engine_config(setup, count)
+    max_tokens = setup["max_model_len"]
+    if profile == "full":
+        tokens = count * setup["input_tokens_including_sid_begin"]
+        config.update(prefill_graph_enabled=True, prefill_token_buckets=[tokens])
+        max_tokens = max(max_tokens, tokens)
+    workload = _profile_workload(setup, config, Path(model), max_tokens) if profile else None
     params = BeamSearchParams(
         beam_width=width,
         max_tokens=steps + 2,
@@ -89,7 +163,7 @@ def measure_batch(setup: dict[str, Any], count: int, output: Path) -> None:
         enable_prefix_caching=False,
         enable_chunked_prefill=False,
         max_model_len=setup["max_model_len"],
-        max_num_batched_tokens=setup["max_model_len"],
+        max_num_batched_tokens=max_tokens,
         max_num_seqs=max(COUNTS),
         max_logprobs=width,
         gpu_memory_utilization=setup["gpu_memory_utilization"],
@@ -101,6 +175,11 @@ def measure_batch(setup: dict[str, Any], count: int, output: Path) -> None:
         platform_cls = type(get_vendor_platform())
         platform_identity = f"{platform_cls.__module__}.{platform_cls.__qualname__}"
         workers = verify_npu_workers(llm)
+        if profile:
+            workers = [
+                {**identity, "device_uuid": uuid}
+                for identity, uuid in zip(workers, llm.collective_rpc(_worker_uuid), strict=True)
+            ]
         tokenizer = llm.get_tokenizer()
         rows = prompt_rows(tokenizer, setup)
         prompt_file = output / "prompt_token_ids.json"
@@ -120,6 +199,8 @@ def measure_batch(setup: dict[str, Any], count: int, output: Path) -> None:
 
         for _ in range(setup["warmup_runs"]):
             call()
+        if profile:
+            torch_npu.npu.reset_peak_memory_stats()
         before = read_graph_execution(llm, required=True)
         samples = [call() for _ in range(setup["measured_runs"])]
         after = read_graph_execution(llm, required=True)
@@ -143,6 +224,11 @@ def measure_batch(setup: dict[str, Any], count: int, output: Path) -> None:
             "before": before,
             "after": after,
         }
+        if profile:
+            report["profile"] = profile
+            report["workload"] = workload
+            report["peak_allocated_bytes"] = torch_npu.npu.max_memory_allocated()
+            report["peak_reserved_bytes"] = torch_npu.npu.max_memory_reserved()
         write_json(output / "measurement.json", report)
 
 
@@ -151,5 +237,10 @@ if __name__ == "__main__":
     parser.add_argument("setup", type=Path)
     parser.add_argument("batch_size", type=int, choices=COUNTS)
     parser.add_argument("output", type=Path)
+    parser.add_argument(
+        "--profile",
+        choices=("decode", "full"),
+        help="Record a standalone comparison with native or graph Prefill and FULL Decode.",
+    )
     args = parser.parse_args()
-    measure_batch(read_json(args.setup), args.batch_size, args.output)
+    measure_batch(read_json(args.setup), args.batch_size, args.output, profile=args.profile)

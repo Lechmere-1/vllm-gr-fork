@@ -12,7 +12,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-import regex as re
 
 from benchmarks.beam_search.compare_latency_ab import (
     COUNTS,
@@ -23,14 +22,13 @@ from tests.e2e.beam_performance_gate import (
     CALIBRATED_SCHEMA_VERSION,
     FIXED_WORKLOAD,
     compare_performance_baseline,
-    latency_statistics,
     load_baseline,
     make_baseline,
     make_calibrated_baseline,
     prepare_triples,
     same_workload_settings,
 )
-from tests.e2e.run_offline_benchmark_npu import verify_graph_execution
+from tests.e2e.compare_beam_performance_npu import measured_case, validate_runtime
 from tests.helpers.baseline import get_baseline_path, read_baseline
 from tests.helpers.paths import REPO_ROOT
 from tests.helpers.result import get_result_path, read_json, write_json
@@ -46,8 +44,6 @@ pytestmark = [
 BASELINE = "beam_search_performance_npu.json"
 CANDIDATE_RUNS = 4
 DRIVER = "tests.e2e.run_beam_performance_npu"
-NATIVE_PLATFORM = "vllm_gr.platforms.npu.platform.AscendPlatform"
-NATIVE_RUNNER = "vllm_gr.platforms.npu.model_runner.AscendModelRunner"
 
 
 def _run(module: str, args: list[str], log: Path) -> None:
@@ -120,62 +116,8 @@ def _prepare(tmp_path: Path, output: Path) -> dict[str, Any]:
     }
 
 
-def _validate_runtime(runtime: dict[str, Any]) -> int:
-    """Check the recorded identities and return the number of verified workers."""
-    runners = runtime.get("runner_classes")
-    if (
-        not isinstance(runners, list)
-        or not runners
-        or any(not isinstance(name, str) or not name.strip() for name in runners)
-    ):
-        raise ValueError("Missing or invalid Ascend runner classes")
-    if runtime.get("platform") != NATIVE_PLATFORM:
-        raise ValueError("Expected the native Ascend platform")
-    if any(name != NATIVE_RUNNER for name in runners):
-        raise ValueError("Expected the native Ascend ModelRunner V2")
-    if runtime.get("runner") != runners[0]:
-        raise ValueError("Inconsistent Ascend runner identity")
-    identities = runtime.get("worker_identities")
-    if not isinstance(identities, list) or len(identities) != len(runners):
-        raise ValueError("Expected one Ascend V2 identity per worker")
-    for rank, (runner, identity) in enumerate(zip(runners, identities, strict=True)):
-        if (
-            not isinstance(identity, dict)
-            or identity.get("runner") != runner
-            or identity.get("native_v2") is not True
-            or not isinstance(identity.get("device"), str)
-            or not re.fullmatch(r"npu(?::[0-9]+)?", identity["device"], re.IGNORECASE)
-        ):
-            raise ValueError(f"Invalid Ascend V2 identity for worker {rank}")
-    cann = runtime.get("cann")
-    if not isinstance(cann, str) or not cann.strip():
-        raise ValueError("Missing Ascend CANN version")
-    return len(runners)
-
-
 def _hardware(runtime: dict[str, Any]) -> str:
     return f"{runtime['device']} (CANN {runtime['cann']})"
-
-
-def _validate_captured_shapes(workers: Any, count: int) -> None:
-    expected = {(count, int(FIXED_WORKLOAD["beam_width"]))}
-    if not isinstance(workers, list) or not workers:
-        raise ValueError("Missing Ascend Decode worker reports")
-    for rank, worker in enumerate(workers):
-        shapes = worker.get("captured_shapes") if isinstance(worker, dict) else None
-        if not isinstance(shapes, list) or any(
-            not isinstance(shape, list)
-            or len(shape) != 2
-            or any(type(dim) is not int for dim in shape)
-            for shape in shapes
-        ):
-            raise ValueError(f"Invalid captured Decode shapes for worker {rank}")
-        captured = {tuple(shape) for shape in shapes}
-        if captured != expected:
-            raise ValueError(
-                f"B={count} worker {rank} captured Decode shapes {sorted(captured)}, "
-                f"expected {sorted(expected)}"
-            )
 
 
 def _measure(tmp_path: Path, run: Path, inputs: dict[str, Any]) -> dict[str, Any]:
@@ -191,24 +133,7 @@ def _measure(tmp_path: Path, run: Path, inputs: dict[str, Any]) -> dict[str, Any
         if runtime is not None and raw["runtime"] != runtime:
             raise ValueError("Ascend runtime changed between batch sizes")
         runtime = raw["runtime"]
-        if _validate_runtime(runtime) != len(raw["after"]):
-            raise ValueError("Missing Ascend ModelRunner V2 worker evidence")
-        samples = raw["samples_ms"]
-        statistics = latency_statistics(samples)
-        workers = verify_graph_execution(
-            raw["before"],
-            raw["after"],
-            count,
-            {"generated_steps": FIXED_WORKLOAD["generated_steps"], "dynamic_beam_widths": None},
-            int(FIXED_WORKLOAD["beam_width"]),
-            measured_calls=len(samples),
-        )
-        _validate_captured_shapes(raw["after"], count)
-        cases[str(count)] = {
-            "samples_ms": samples,
-            **statistics,
-            "decode_workers": workers,
-        }
+        cases[str(count)] = measured_case(raw, count)
         print(
             f"B={count} mean={cases[str(count)]['mean']:.3f} ms, "
             f"p50={cases[str(count)]['p50']:.3f} ms, p90={cases[str(count)]['p90']:.3f} ms, "
@@ -226,7 +151,7 @@ def _validate_profile(profile: dict[str, Any]) -> None:
     runtime = profile["reference"]["runtime"]
     expected = FIXED_WORKLOAD["measured_runs"] * (FIXED_WORKLOAD["generated_steps"] - 1)
     for run in profile["calibration"]["measurements"]:
-        worker_count = _validate_runtime(run["runtime"])
+        worker_count = validate_runtime(run["runtime"])
         if run["runtime"] != runtime:
             raise ValueError("Inconsistent Ascend calibration runtime")
         if run["hardware"] != _hardware(run["runtime"]):
@@ -378,6 +303,7 @@ def test_beam_search_performance_npu(tmp_path: Path) -> None:
         raise
     print(f"Performance baseline candidate: {candidate}", flush=True)
     if result["mode"] == "calibration":
+        print("Calibration only. No reviewed latency baseline for this device.", flush=True)
         return
     report = result["comparison"]
     if not report["complete"]:
