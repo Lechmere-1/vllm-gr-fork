@@ -4,12 +4,20 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from array import array
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeAlias
+
+import numpy as np
+from numpy.typing import NDArray
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
+
+
+BULK_UPLOAD_MIN_ELEMENTS = 8192
+HostVector: TypeAlias = tuple[int, ...] | NDArray[np.int64] | NDArray[np.int32]
 
 
 @dataclass(frozen=True)
@@ -22,12 +30,12 @@ class RequestState:
 @dataclass(frozen=True)
 class EagerInputBatch:
     req_ids: tuple[str, ...]
-    token_ids: tuple[int, ...]
-    positions: tuple[int, ...]
+    token_ids: HostVector
+    positions: HostVector
     query_start_loc: tuple[int, ...]
     seq_lens: tuple[int, ...]
     block_tables: tuple[tuple[int, ...], ...]
-    slot_mapping: tuple[int, ...]
+    slot_mapping: HostVector
     logits_indices: tuple[int, ...]
 
 
@@ -56,14 +64,22 @@ def prepare_input_batch(
         states.pop(req_id, None)
 
     scheduled = output.num_scheduled_tokens
-    step_tokens: dict[str, tuple[int, ...]] = {}
+    # Only bulk Prefill needs contiguous upload buffers. Keep small frames and
+    # Decode on the tuple path, including its int32 overflow checks at upload.
+    total = output.total_num_scheduled_tokens
+    bulk = (
+        total >= BULK_UPLOAD_MIN_ELEMENTS
+        and not output.scheduled_cached_reqs.req_ids
+        and num_blocks * block_size <= 1 << 31
+    )
+    step_tokens: dict[str, Sequence[int]] = {}
     for request in output.scheduled_new_reqs:
         req_id = request.req_id
         if req_id in states:
             raise ValueError(f"Duplicate request {req_id}")
         if request.prefill_token_ids is None:
             raise ValueError("Ascend V2 requires native prefill_token_ids")
-        prompt = tuple(request.prefill_token_ids)
+        prompt = request.prefill_token_ids
         if (
             request.replay_start != 0
             or request.prompt_token_ids is None
@@ -76,7 +92,11 @@ def prepare_input_batch(
             raise ValueError("Ascend V2 requires a complete uncached prompt suffix")
         blocks = _single_group(request.block_ids)
         states[req_id] = RequestState(len(prompt), start, blocks)
-        step_tokens[req_id] = prompt[start:]
+        # Slicing a native TokenBuffer would materialize a Python list.
+        if bulk and start and isinstance(prompt, array):
+            step_tokens[req_id] = memoryview(prompt)[start:]
+        else:
+            step_tokens[req_id] = prompt[start:] if start else prompt
 
     cached = output.scheduled_cached_reqs
     for i, req_id in enumerate(cached.req_ids):
@@ -96,6 +116,14 @@ def prepare_input_batch(
     if step_tokens.keys() != scheduled.keys():
         raise ValueError("Native schedule and request updates disagree")
 
+    if bulk:
+        if sum(scheduled.values()) != total:
+            raise ValueError("Native scheduled token count disagrees with the input batch")
+        ids_buffer = np.empty(total, dtype=np.int64)
+        pos_buffer = np.empty(total, dtype=np.int64)
+        slot_buffer = np.empty(total, dtype=np.int32)
+        page_offsets = np.arange(block_size, dtype=np.int32)
+
     token_ids: list[int] = []
     positions: list[int] = []
     slots: list[int] = []
@@ -113,30 +141,40 @@ def prepare_input_batch(
         table = state.block_ids[:blocks_needed]
         if any(not 0 <= block < num_blocks for block in table):
             raise ValueError(f"Invalid KV block ID for {req_id}")
-        token_ids.extend(tokens)
-        positions.extend(range(start, end))
-        # Slots are contiguous within a page, even when the next page is unrelated.
-        pos = start
-        while pos < end:
-            page, offset = divmod(pos, block_size)
-            count = min(block_size - offset, end - pos)
-            first_slot = table[page] * block_size + offset
-            slots.extend(range(first_slot, first_slot + count))
-            pos += count
+        if bulk:
+            dest = slice(query_starts[-1], query_starts[-1] + len(tokens))
+            ids_buffer[dest] = tokens
+            pos_buffer[dest] = np.arange(start, end, dtype=np.int64)
+            # Expand physical pages in logical order, trimming both partial pages.
+            page, offset = divmod(start, block_size)
+            bases = np.asarray(table[page:], dtype=np.int32) * block_size
+            page_slots = (bases[:, None] + page_offsets).ravel()
+            slot_buffer[dest] = page_slots[offset : offset + len(tokens)]
+        else:
+            token_ids.extend(tokens)
+            positions.extend(range(start, end))
+            # Slots are contiguous within a page, even when the next page is unrelated.
+            pos = start
+            while pos < end:
+                page, offset = divmod(pos, block_size)
+                count = min(block_size - offset, end - pos)
+                first_slot = table[page] * block_size + offset
+                slots.extend(range(first_slot, first_slot + count))
+                pos += count
         seq_lens.append(end)
         tables.append(table)
-        query_starts.append(len(token_ids))
+        query_starts.append(query_starts[-1] + len(tokens))
         states[req_id] = RequestState(state.prompt_len, end, state.block_ids)
 
-    if len(token_ids) != output.total_num_scheduled_tokens:
+    if query_starts[-1] != total:
         raise ValueError("Native scheduled token count disagrees with the input batch")
     return states, EagerInputBatch(
         req_ids=tuple(scheduled),
-        token_ids=tuple(token_ids),
-        positions=tuple(positions),
+        token_ids=ids_buffer if bulk else tuple(token_ids),
+        positions=pos_buffer if bulk else tuple(positions),
         query_start_loc=tuple(query_starts),
         seq_lens=tuple(seq_lens),
         block_tables=tuple(tables),
-        slot_mapping=tuple(slots),
+        slot_mapping=slot_buffer if bulk else tuple(slots),
         logits_indices=tuple(end - 1 for end in query_starts[1:]),
     )

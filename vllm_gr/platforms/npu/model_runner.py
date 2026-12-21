@@ -13,7 +13,12 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import torch
 
-from .input_batch import RequestState, prepare_input_batch
+from .input_batch import (
+    BULK_UPLOAD_MIN_ELEMENTS,
+    HostVector,
+    RequestState,
+    prepare_input_batch,
+)
 from .kv_cache import PagedKVCache
 
 if TYPE_CHECKING:
@@ -32,7 +37,6 @@ if TYPE_CHECKING:
     from .ops.candidate_topk import CandidateWorkspace
 
 
-_BULK_UPLOAD_MIN_ELEMENTS = 8192
 _NUMPY_INT_DTYPES = {torch.int32: np.int32, torch.int64: np.int64}
 
 
@@ -481,11 +485,13 @@ class AscendModelRunner:
                 inputs_embeds=None,
             )
 
-    def _upload_ints(self, values: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
+    def _upload_ints(self, values: HostVector, dtype: torch.dtype) -> torch.Tensor:
         np_dtype = _NUMPY_INT_DTYPES.get(dtype)
         if np_dtype is None:
             raise TypeError(f"Expected int32 or int64 for Ascend inputs, got {dtype}")
-        if len(values) < _BULK_UPLOAD_MIN_ELEMENTS:
+        if isinstance(values, np.ndarray):
+            return torch.from_numpy(values).to(device=self.device, dtype=dtype)
+        if len(values) < BULK_UPLOAD_MIN_ELEMENTS:
             return torch.tensor(values, dtype=dtype, device=self.device)
         # Stage large vectors in contiguous host memory before copying to NPU.
         host = np.fromiter(values, dtype=np_dtype, count=len(values))
@@ -493,8 +499,8 @@ class AscendModelRunner:
 
     def _forward(
         self,
-        token_ids: tuple[int, ...] | torch.Tensor,
-        positions: tuple[int, ...] | torch.Tensor,
+        token_ids: HostVector | torch.Tensor,
+        positions: HostVector | torch.Tensor,
         logits_indices: tuple[int, ...],
         metadata: AscendAttentionMetadata | BeamDecodeMetadata,
         *,

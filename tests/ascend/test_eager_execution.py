@@ -6,12 +6,14 @@ from __future__ import annotations
 
 import importlib
 import sys
+from array import array
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from types import ModuleType, SimpleNamespace
 from typing import Any
 
+import numpy as np
 import pytest
 import torch
 from torch.nn import functional as F
@@ -89,6 +91,83 @@ def test_v2_input_prefill_hit_and_decode_ids() -> None:
     assert batch.positions == (257,)
     assert batch.slot_mapping == (641,)
     assert states == {"hit": RequestState(257, 258, (3, 1, 5, 6))}
+
+
+@pytest.mark.parametrize("total", [8191, 8192, 8193])  # type: ignore[misc]
+def test_long_prefill_vectors_match_logical_tokens_and_physical_slots(total: int) -> None:
+    # The native TokenBuffer exposes an int32 buffer. Exercise plain lists too.
+    start = 137
+    fresh = list(range(1001))
+    prompt = list(range(start + total - len(fresh)))
+    pages = list(range(127, 0, -2))
+    hit = new_request("hit", prompt, start, pages)
+    hit.prefill_token_ids = array("i", prompt)
+    head = list(range(0, 16, 2))
+    frame_in = frame(
+        new=[hit, new_request("fresh", fresh, 0, head)],
+        counts={"fresh": len(fresh), "hit": len(prompt) - start},
+    )
+    states, batch = prepare_input_batch({}, frame_in, {}, block_size=128, num_blocks=128)
+    expected_ids = fresh + prompt[start:]
+    expected_pos = list(range(len(fresh))) + list(range(start, len(prompt)))
+    expected_slots = [
+        blocks[pos // 128] * 128 + pos % 128
+        for blocks, positions in ((head, range(len(fresh))), (pages, range(start, len(prompt))))
+        for pos in positions
+    ]
+    fresh[0] = hit.prefill_token_ids[start] = -1
+    assert batch.req_ids == ("fresh", "hit")
+    assert batch.query_start_loc == (0, len(fresh), total)
+    assert batch.logits_indices == (len(fresh) - 1, total - 1)
+    assert batch.seq_lens == (len(fresh), len(prompt))
+    assert batch.block_tables == (tuple(head), tuple(pages[: (len(prompt) + 127) // 128]))
+    assert states["hit"] == RequestState(len(prompt), len(prompt), tuple(pages))
+    for actual, expected, dtype in (
+        (batch.token_ids, expected_ids, np.int64),
+        (batch.positions, expected_pos, np.int64),
+        (batch.slot_mapping, expected_slots, np.int32),
+    ):
+        if total < 8192:
+            assert isinstance(actual, tuple)
+        else:
+            assert isinstance(actual, np.ndarray)
+            assert actual.dtype == dtype and actual.flags.c_contiguous
+        np.testing.assert_array_equal(actual, expected)
+
+
+def test_mixed_frame_keeps_decode_tokens_on_tuple_path() -> None:
+    cached = SimpleNamespace(req_ids=["decode"], num_computed_tokens=[3], new_block_ids=[None])
+    prompt = list(range(8192))
+    scheduled = frame(
+        new=[new_request("new", prompt, 0, list(range(64)))],
+        cached=cached,
+        counts={"decode": 1, "new": len(prompt)},
+    )
+    states, batch = prepare_input_batch(
+        {"decode": RequestState(3, 3, (64,))},
+        scheduled,
+        {"decode": 42},
+        block_size=128,
+        num_blocks=65,
+    )
+    assert states["decode"] == RequestState(3, 4, (64,))
+    assert isinstance(batch.token_ids, tuple)
+    assert batch.token_ids == (42, *prompt)
+    assert batch.positions == (3, *prompt)
+    assert batch.slot_mapping == (8195, *prompt)
+    assert batch.logits_indices == (0, 8192)
+
+
+def test_long_prefill_rejects_inconsistent_total_and_invalid_page() -> None:
+    request = new_request("a", list(range(8192)), 0, list(range(64)))
+    scheduled = frame(new=[request], counts={"a": 8192})
+    scheduled.total_num_scheduled_tokens += 1
+    with pytest.raises(ValueError, match="scheduled token count"):
+        prepare_input_batch({}, scheduled, {}, block_size=128, num_blocks=64)
+    scheduled.total_num_scheduled_tokens -= 1
+    request.block_ids[0][-1] = 64
+    with pytest.raises(ValueError, match="Invalid KV block ID"):
+        prepare_input_batch({}, scheduled, {}, block_size=128, num_blocks=64)
 
 
 def test_partial_prefix_hit_writes_only_uncached_suffix() -> None:
@@ -487,6 +566,16 @@ def test_upload_ints_at_bulk_threshold(
         values = tuple(range(-1, size - 1))
         actual = runner._upload_ints(values, dtype)
         torch.testing.assert_close(actual, torch.tensor(values, dtype=dtype))
+
+
+def test_bulk_prefill_upload_reuses_host_arrays(native_attention: SimpleNamespace) -> None:
+    runner = native_attention.runner.AscendModelRunner(SimpleNamespace(), torch.device("cpu"))
+    for dtype in (np.int64, np.int32):
+        values = np.arange(10240, dtype=dtype)
+        expected = torch.from_numpy(values)
+        actual = runner._upload_ints(values, expected.dtype)
+        assert actual.data_ptr() == expected.data_ptr()
+        torch.testing.assert_close(actual, expected)
 
 
 def test_native_kv_zero_and_copy_on_write(native_attention: SimpleNamespace) -> None:
