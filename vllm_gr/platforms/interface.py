@@ -16,6 +16,7 @@ if TYPE_CHECKING:
 
     from vllm_gr.v1.beam.admission import BeamLimits
     from vllm_gr.v1.beam.batch_contracts import BeamBatchRequest
+    from vllm_gr.v1.beam.capabilities import BeamCapabilities
     from vllm_gr.v1.core.user_kv_cache import UserKVGraphPolicy
 
 
@@ -54,6 +55,10 @@ class GRPlatform(Platform):
     #: The fused short-suffix Decode kernel needs NVIDIA Gluon; others use the generic cascade.
     supports_short_suffix_attention = False
     supports_online_trie_reload = False
+
+    def get_beam_capabilities(self, config: VllmConfig) -> BeamCapabilities | None:
+        """Return a backend policy only for explicitly supported Beam configurations."""
+        return None
 
     def get_gr_worker_cls(self) -> str:
         raise NotImplementedError(f"{self.backend_id} has no GR Worker")

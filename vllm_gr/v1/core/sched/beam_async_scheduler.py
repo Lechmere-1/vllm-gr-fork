@@ -14,7 +14,7 @@ from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.interface import PauseState
 
 from vllm_gr.config.execution import validate_gr_execution_config
-from vllm_gr.user_kv import USER_KV_EXTRA_ARG
+from vllm_gr.user_kv import USER_KV_EXTRA_ARG, UserKVRef, history_token_digest
 from vllm_gr.v1.beam.batch_contracts import (
     ADMISSION_REJECTED_CODE,
     PREFILL_BUDGET_EXCEEDED_CODE,
@@ -24,6 +24,7 @@ from vllm_gr.v1.beam.batch_contracts import (
     GRAdmissionError,
     admission_rejected,
 )
+from vllm_gr.v1.beam.capabilities import beam_capabilities
 from vllm_gr.v1.beam.dispatch import (
     GR_BATCH_RESULT_ATTR,
     GR_RETIRE_OUTPUT_ATTR,
@@ -187,12 +188,36 @@ def _prefill_token_budget(scheduler: Any) -> int:
     return input_budget if scheduled_budget is None else min(input_budget, scheduled_budget)
 
 
+def _hybrid_prefill_cache_pins(scheduler, owner):
+    """Reserve capacity for a single cold prompt across all native cache groups."""
+    manager = scheduler.kv_cache_manager
+    req = scheduler.requests[owner.request_ids[0]]
+    if req.num_prompt_tokens > _prefill_token_budget(scheduler):
+        raise _PrefillBudgetExceeded("Hybrid Beam prompt exceeds budget")
+    need = manager.num_kv_cache_groups * cdiv(
+        req.num_prompt_tokens + owner.max_decode_steps, scheduler.cache_config.block_size
+    )
+    if need > manager.block_pool.num_gpu_blocks - 1:
+        raise GRAdmissionError("Hybrid cache capacity exceeded")
+    if scheduler.running or need > manager.block_pool.get_num_free_blocks():
+        return None
+    return ()
+
+
 def _first_prefill_cache_pins(
     scheduler: Any, owner: GRSessionState, cache: UserKVCache | None
 ) -> tuple[KVCacheBlock, ...] | None:
     """Reject a batch that cannot fit, or return None while resources are busy."""
     manager = scheduler.kv_cache_manager
     if manager.num_kv_cache_groups != 1:
+        if (
+            manager.num_kv_cache_groups > 1
+            and beam_capabilities(getattr(scheduler, "vllm_config", None)).supports_hybrid_cache
+            and len(owner.request_ids) == 1
+            and owner.user_kv is None
+            and not manager.enable_caching
+        ):
+            return _hybrid_prefill_cache_pins(scheduler, owner)
         raise GRAdmissionError("Beam scheduling requires exactly one native KV cache group")
     pool = manager.block_pool
     block_size = scheduler.block_size
@@ -459,7 +484,12 @@ def reset_gr_prefix_cache(
         return False
     cache = get_user_kv_cache(scheduler)
     if cache is None:
-        return reset_native()
+        rpc = getattr(scheduler, "_gr_hybrid_kv_rpc", None)
+        if rpc is None:
+            return reset_native()
+        if has_active_gr_sessions(scheduler) or not reset_native():
+            return False
+        return _hybrid_ack(rpc("reset_gr_hybrid_user_kv"))
     sessions = getattr(scheduler, "_gr_v1_sessions", {}).values()
     if any(session.user_kv is not None and session.issued_stages for session in sessions):
         return False
@@ -476,7 +506,25 @@ def _drain_resources(scheduler: Any, session: GRSessionState) -> None:
         _release_owner(scheduler, session)
 
 
+def _hybrid_ack(replies: Any) -> bool:
+    return isinstance(replies, (list, tuple)) and len(replies) == 1 and replies[0] is True
+
+
+def _resolve_hybrid_history(scheduler: Any, session: GRSessionState, publish: bool) -> bool:
+    replies = scheduler._gr_hybrid_kv_rpc(
+        "finish_gr_hybrid_user_kv", args=(session.session_id, session.owner_generation, publish)
+    )
+    return _hybrid_ack(replies)
+
+
 def _release_owner(scheduler: Any, session: GRSessionState) -> None:
+    if (
+        session.hybrid_user_kv is not None
+        and session.hybrid_user_kv.operation == "populate"
+        and session.issued_stages
+        and not session._hybrid_published
+    ):
+        _resolve_hybrid_history(scheduler, session, False)
     if session.user_kv is not None:
         cache = get_user_kv_cache(scheduler)
         assert cache is not None
@@ -568,6 +616,8 @@ def _prepare_gr_session(scheduler: Any, request: BeamBatchRequest) -> GRSessionS
     if not scheduler.scheduler_config.async_scheduling:
         raise RuntimeError("beam_search requires vLLM async_scheduling")
     user_kv = None
+    hybrid_user_kv = None
+    hybrid_cache_salt = None
     try:
         config = getattr(scheduler, "vllm_config", None)
         validate_gr_request(
@@ -581,13 +631,39 @@ def _prepare_gr_session(scheduler: Any, request: BeamBatchRequest) -> GRSessionS
             if extra is None or USER_KV_EXTRA_ARG not in extra:
                 continue
             cache = get_user_kv_cache(scheduler)
-            if cache is None or len(request.items) != 1:
+            if len(request.items) != 1:
                 raise GRAdmissionError("user_kv requires opt-in Ascend Beam with B=1")
             params = request.beam_params
             widths = (params.dynamic_beam_widths or ()) + (params.per_parent_beam_widths or ())
             if any(width != params.beam_width for width in widths):
                 raise GRAdmissionError("user_kv requires fixed Beam width")
-            user_kv = cache.admit(item.request, extra[USER_KV_EXTRA_ARG], params.beam_width)
+            if cache is not None:
+                user_kv = cache.admit(item.request, extra[USER_KV_EXTRA_ARG], params.beam_width)
+                continue
+            # This branch leaves native token accounting and KV allocation intact.
+            # Only the Worker knows which immutable hybrid checkpoint is resident.
+            capabilities = beam_capabilities(config)
+            if not capabilities.supports_hybrid_user_kv or not callable(
+                getattr(scheduler, "_gr_hybrid_kv_rpc", None)
+            ):
+                raise GRAdmissionError("user_kv requires opt-in Ascend Beam with B=1")
+            hybrid_user_kv = UserKVRef.from_wire(extra[USER_KV_EXTRA_ARG])
+            tokens = item.request.prompt_token_ids
+            history_length = hybrid_user_kv.history_length
+            if tokens is None or history_length >= len(tokens):
+                raise GRAdmissionError("hybrid user_kv requires a nonempty prompt suffix")
+            alignment = capabilities.hybrid_history_alignment
+            if hybrid_user_kv.operation == "populate" and history_length < alignment:
+                raise GRAdmissionError(
+                    f"hybrid user_kv populate requires at least {alignment} history tokens"
+                )
+            if history_token_digest(tokens[:history_length]) != hybrid_user_kv.history_digest:
+                raise GRAdmissionError(
+                    "user_kv history_digest does not match the real token prompt"
+                )
+            hybrid_cache_salt = item.request.cache_salt
+            if hybrid_cache_salt is not None and not isinstance(hybrid_cache_salt, str):
+                raise GRAdmissionError("invalid hybrid user KV cache salt")
     except ValueError as error:
         raise GRAdmissionError(str(error)) from error
     session_id = request.batch_id
@@ -658,6 +734,8 @@ def _prepare_gr_session(scheduler: Any, request: BeamBatchRequest) -> GRSessionS
         # max_tokens - 1 invocations are Decode stages.
         max_decode_steps=max(0, request.beam_params.max_tokens - 1),
         user_kv=user_kv,
+        hybrid_user_kv=hybrid_user_kv,
+        hybrid_cache_salt=hybrid_cache_salt,
     )
 
 
@@ -838,6 +916,8 @@ def attach_gr_stage_metadata(
         num_prompt_tokens_by_request=prompt_tokens,
         user_kv_cached_tokens=user_kv.computed_tokens if user_kv is not None else None,
         user_kv_managed=user_kv is not None,
+        hybrid_user_kv=session.hybrid_user_kv,
+        hybrid_cache_salt=session.hybrid_cache_salt,
     )
     session._dispatch_records[dispatch_id] = metadata
     session._next_dispatch_id += 1
@@ -1090,6 +1170,16 @@ def publish_user_kv_history(
     scheduler: Any, session: GRSessionState, result: BeamBatchResult
 ) -> BeamBatchResult:
     """Publish staged history after a successful session has drained."""
+    hybrid = session.hybrid_user_kv
+    if hybrid is not None:
+        if hybrid.operation != "populate" or result.failure is not None:
+            return result
+        if session._hybrid_published or _resolve_hybrid_history(scheduler, session, True):
+            session._hybrid_published = True
+            return result
+        return _make_failure_result(
+            session, "user_kv_publish", "Could not publish hybrid history in Worker HBM"
+        )
     user_kv = session.user_kv
     if user_kv is None or user_kv.ref.operation != "populate" or result.failure is not None:
         return result

@@ -80,6 +80,21 @@ class AscendGRWorker(NPUWorker):
             return get_beam_graph_runtime_stats(self)
         return beam.graph_statistics()
 
+    def finish_gr_hybrid_user_kv(self, session_id: str, generation: int, publish: bool) -> bool:
+        """Resolve the staged HBM generation after the scheduler checks the terminal result."""
+        beam = self.model_runner._gr_ascend_beam
+        cache = beam.hybrid_user_cache
+        if cache is None:
+            return False
+        return cache.resolve((session_id, generation), publish=publish)
+
+    def reset_gr_hybrid_user_kv(self) -> bool:
+        beam = self.model_runner._gr_ascend_beam
+        if beam.hybrid_user_cache is None or beam.beam_execution is None:
+            return False
+        beam.beam_execution.assert_drained()
+        return beam.hybrid_user_cache.reset()
+
     @contextmanager
     def _include_gr_memory_in_native_budget(self):
         runner = self.model_runner
@@ -160,12 +175,23 @@ class AscendGRWorker(NPUWorker):
         return available
 
     def compile_or_warm_up_model(self):
+        beam = getattr(self.model_runner, "_gr_ascend_beam", None)
+        execution = getattr(beam, "beam_execution", None)
+        if beam is not None and execution is not None and beam.capabilities.supports_hybrid_cache:
+            from vllm_ascend.worker.worker import CompilationTimes, set_random_seed
+
+            # The vendor dummy run has no stage inputs or Beam parent history.
+            beam.warmup_beam_advance()
+            beam.warmup_hybrid_graphs()
+            set_random_seed(self.model_config.seed)
+            return CompilationTimes(
+                language_model=self.vllm_config.compilation_config.compilation_time, encoder=0.0
+            )
         # Vendor's saved startup plan includes measured graph capture memory.
         # Keep the other GR reservations in that budget without charging the
         # captured Decode banks again.
         with self._include_gr_memory_in_native_budget():
             compilation = super().compile_or_warm_up_model()
-        beam = getattr(self.model_runner, "_gr_ascend_beam", None)
         if beam is not None:
             beam.warmup_beam_advance()
         return compilation
