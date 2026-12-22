@@ -7,6 +7,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from vllm_gr.config.models import GRConfig
+from vllm_gr.v1.beam.capabilities import beam_capabilities
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -40,6 +41,8 @@ def validate_gr_execution_runtime(config: Any) -> None:
     if getattr(config.scheduler_config, "long_prefill_token_threshold", 0):
         raise ValueError("beam_search does not support partial Prefill scheduling")
     parallel = getattr(config, "parallel_config", None)
+    capabilities = beam_capabilities(config)
+    sizes = dict(capabilities.parallel_sizes)
     for name in (
         "tensor_parallel_size",
         "pipeline_parallel_size",
@@ -47,7 +50,10 @@ def validate_gr_execution_runtime(config: Any) -> None:
         "decode_context_parallel_size",
         "prefill_context_parallel_size",
     ):
-        if getattr(parallel, name, 1) != 1:
+        expected = sizes.get(name, 1)
+        if getattr(parallel, name, 1) != expected:
+            if expected != 1:
+                raise ValueError(f"Beam adapter requires {name}={expected}")
             raise ValueError("Asynchronous scheduling requires TP/PP/DP/DCP/PCP=1")
     if getattr(parallel, "use_ubatching", False):
         raise ValueError("Asynchronous scheduling does not support microbatching")
@@ -55,9 +61,9 @@ def validate_gr_execution_runtime(config: Any) -> None:
         if getattr(config, name, None) is not None:
             raise ValueError(f"Asynchronous scheduling does not support {name}")
     model = getattr(config, "model_config", None)
-    if any(
-        getattr(model, name, False)
-        for name in ("is_encoder_decoder", "is_hybrid", "is_multimodal_model")
+    if getattr(model, "is_encoder_decoder", False) or (
+        not capabilities.supports_hybrid_text
+        and (getattr(model, "is_hybrid", False) or getattr(model, "is_multimodal_model", False))
     ):
         raise ValueError("Asynchronous scheduling requires a uniform text decoder model")
     dtype = getattr(model, "dtype", None)

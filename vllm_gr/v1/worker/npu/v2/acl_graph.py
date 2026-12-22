@@ -10,10 +10,11 @@ from typing import Any
 
 import torch
 from vllm.forward_context import BatchDescriptor
-from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 
+from vllm_gr.logger import init_logger
 from vllm_gr.platforms.ascend import ASCEND_KV_BLOCK_SIZE
+from vllm_gr.platforms.ascend.beam.base import BeamStagePlan
 from vllm_gr.v1.attention.backends.ascend.decode import engine_mode
 from vllm_gr.v1.attention.backends.ascend_v2 import (
     AscendAttentionMetadata,
@@ -190,6 +191,19 @@ class DecodeGraph:
     output: torch.Tensor | None = None
 
 
+@dataclass
+class StageGraph:
+    """One forward with fixed device addresses shared with the next stage."""
+
+    ids: torch.Tensor
+    positions: torch.Tensor
+    parents: torch.Tensor | None
+    bindings: Any = None
+    history: Any = None
+    graph: Any = None
+    output: torch.Tensor | None = None
+
+
 @dataclass(frozen=True)
 class BeamPiecewiseDescriptor(BatchDescriptor):
     """Separate GR input addresses from the vendor request graph keys."""
@@ -206,9 +220,9 @@ class PiecewiseDecode:
 
 
 class AscendGraphManager:
-    """Startup capture, runtime replay-only, with exact Beam geometry."""
+    """Capture paged Beam graphs at startup or dependent stages on first use."""
 
-    def __init__(self, runner, gr, options):
+    def __init__(self, runner, gr, options, *, staged=False):
         self.runner = runner
         self.device = runner.device
         self.gr = gr
@@ -222,7 +236,17 @@ class AscendGraphManager:
         self.steps = max(0, gr.beam_max_decode_steps - 1)
         widths = set(options.get("decode_graph_widths") or ())
         self.decode_mode = engine_mode(config)
-        if gr.beam_graph_active:
+        self.stages: dict[int, StageGraph] = {}
+        self.stage_key: tuple[int, tuple[int, ...], int, str] | None = None
+        self.last_stage = -1
+        self.stage_replays: dict[int, int] = {}
+        # A dependent Decode graph reads addresses produced by its predecessors.
+        # Never reserve a paged suffix bank or dummy capture for these stages.
+        if staged:
+            if gr.beam_graph_active and not gr.deployment.prefill_graph_enabled:
+                raise ValueError("Dependent Decode graphs require Prefill graph replay")
+            widths.clear()
+        elif gr.beam_graph_active:
             widths.add(gr.beam_max_width)
         self.decode_shapes = tuple(
             (gr.beam_graph_batch_size, width)
@@ -233,9 +257,9 @@ class AscendGraphManager:
             and gr.beam_graph_batch_size <= batch_limit
             and gr.beam_graph_batch_size * width <= max_tokens
         )
-        self.piecewise_shape = self._piecewise_shape(config, batch_limit)
+        self.piecewise_shape = None if staged else self._piecewise_shape(config, batch_limit)
         self.piecewise: PiecewiseDecode | None = None
-        if gr.deployment.prefill_graph_enabled:
+        if not staged and gr.deployment.prefill_graph_enabled:
             from vllm_gr.v1.worker.prefill_graph_common import get_default_buckets
 
             limit = min(max_tokens, self.max_batch * self.max_kvlen)
@@ -336,7 +360,7 @@ class AscendGraphManager:
             self.pool is not None
             or self.capture_stream is not None
             or self.update_stream is not None
-            or bool(self.decode or self.prefill)
+            or bool(self.decode or self.prefill or self.stages)
             or self.piecewise is not None
             or self._profile_cache_restore is not None
         )
@@ -513,20 +537,37 @@ class AscendGraphManager:
                 )
 
     def _capture(self, entry, metadata):
+        def forward():
+            if isinstance(metadata, BeamStagePlan):
+                return metadata.state.forward_hidden(
+                    self.runner.get_model(), entry.ids, entry.positions
+                )
+            return self.runner._forward_hidden(entry.ids, entry.positions, metadata)
+
         capture_stream = self.capture_stream
         assert capture_stream is not None
         serving = torch.npu.current_stream()
         capture_stream.wait_stream(serving)
         with torch.npu.stream(capture_stream):
-            for _ in range(2):
-                self.runner._forward_hidden(entry.ids, entry.positions, metadata)
-            capture_stream.synchronize()
+            if isinstance(metadata, BeamStagePlan):
+                state = metadata.state
+                entry.bindings = state.bind(entry.positions, entry.parents)
+                history = state.snapshot()
+                try:
+                    forward()
+                    capture_stream.synchronize()
+                finally:
+                    state.restore(history)
+            else:
+                for _ in range(2):
+                    forward()
+                capture_stream.synchronize()
             entry.graph = torch.npu.NPUGraph()
             if isinstance(entry, PrefillGraph):
                 entry.capturing = True
             try:
                 with torch.npu.graph(entry.graph, pool=self.pool, stream=capture_stream):
-                    entry.output = self.runner._forward_hidden(entry.ids, entry.positions, metadata)
+                    entry.output = forward()
             finally:
                 if isinstance(entry, PrefillGraph):
                     entry.capturing = False
@@ -602,6 +643,7 @@ class AscendGraphManager:
         self.prefill[(layout, total, batch if layout == "BSND" else 0)] = entry
         self._capture(entry, metadata)
         if layout == "BSND":
+            assert entry.output is not None
             entry.compact = torch.empty_like(entry.output)
 
     @torch.inference_mode()
@@ -612,6 +654,8 @@ class AscendGraphManager:
             raise RuntimeError(
                 "ACL Graph task update failed; restart the worker"
             ) from self._task_update_error
+        if isinstance(metadata, BeamStagePlan):
+            return self._replay_stage(ids, positions, metadata)
         if isinstance(metadata, BeamDecodeMetadata):
             if require_full_decode:
                 if self.decode_mode != "xllm" or metadata.prefix_lens.numel() != 1:
@@ -640,6 +684,67 @@ class AscendGraphManager:
         return self._replay_prefill(
             ids, positions, metadata, user_kv_prefill_tokens=user_kv_prefill_tokens
         )
+
+    @staticmethod
+    def _replay_exact(entry, ids, positions):
+        """Replay a full-shape forward after its history or page bindings are ready."""
+        entry.ids.copy_(ids)
+        entry.positions.copy_(positions)
+        entry.graph.replay()
+
+    def _replay_stage(self, ids, positions, plan: BeamStagePlan):
+        view = plan.view
+        step = view.stage_index
+        if not (self.gr.beam_graph_active if step else self.gr.deployment.prefill_graph_enabled):
+            return None
+        key = (
+            view.batch_size,
+            tuple(view.num_prompt_tokens_by_request),
+            view.beam_width,
+            plan.decode_mode,
+        )
+        if step and (key != self.stage_key or self.last_stage != step - 1):
+            raise RuntimeError("Decode graph requires its matching preceding Beam stage")
+        if key != self.stage_key:
+            if self.stages:
+                self.close()
+            self.stage_key = key
+
+        first = step not in self.stages
+        if first:
+            with _cleanup_on_graph_error(self.close):
+                if self.capture_stream is None:
+                    self.capture_stream = torch.npu.Stream(device=self.device)
+                # Keep independent pools. Later stages still read earlier outputs.
+                parents = plan.parents.clone() if plan.parents is not None else None
+                entry = StageGraph(ids.clone(), positions.clone(), parents)
+                self.stages[step] = entry
+                self._capture(entry, plan)
+                entry.history = plan.state.snapshot()
+        entry = self.stages[step]
+        if entry.parents is not None:
+            if plan.parents is None or plan.parents.shape != entry.parents.shape:
+                raise RuntimeError("Beam parent indices do not match the captured stage")
+            entry.parents.copy_(plan.parents)
+        self._replay_exact(entry, ids, positions)
+        plan.state.restore(entry.history)
+        self.last_stage = step
+        self.stage_replays[step] = self.stage_replays.get(step, 0) + 1
+        if step:
+            self.replays["decode"] += 1
+        else:
+            self.replays.setdefault("stage_prefill", 0)
+            self._record_prefill_replay("stage_prefill", positions.shape[-1], view.batch_size)
+        log = logger.info if first else logger.debug
+        log(
+            "GR_STAGE_GRAPH rank=%d event=replay step=%d global_rows=%d local_rows=%d mode=%s",
+            plan.state.rank,
+            step,
+            positions.shape[-1],
+            ids.shape[0],
+            plan.decode_mode,
+        )
+        return entry.output
 
     def decode_bank(self, batch, width, steps):
         entry = self.decode.get((batch, width))
@@ -671,15 +776,13 @@ class AscendGraphManager:
             self.misses += 1
             return None
         target = entry.metadata
-        entry.ids.copy_(ids)
-        entry.positions.copy_(positions)
         target.block_table.zero_()
         target.block_table[:, : metadata.block_table.shape[1]].copy_(metadata.block_table)
         target.prefix_lens.copy_(metadata.prefix_lens)
         target.step_tensor.fill_(metadata.decode_step + 1)
         # The active Beam bank is already bound to the captured addresses.
         # XAttention writes the current slot directly; no KV staging is needed.
-        entry.graph.replay()
+        self._replay_exact(entry, ids, positions)
         self.replays["decode"] += 1
         return entry.output
 
@@ -773,10 +876,8 @@ class AscendGraphManager:
     def _replay_bsnd(self, entry, ids, positions, metadata, counts):
         width = entry.capacity // entry.batch
         if all(length == width for length in counts):
-            entry.ids.copy_(ids)
-            entry.positions.copy_(positions)
             entry.slots.copy_(metadata.slot_mapping)
-            entry.graph.replay()
+            self._replay_exact(entry, ids, positions)
             self._record_prefill_replay("BSND", entry.capacity, len(counts))
             return entry.output
         entry.ids.zero_()
@@ -825,7 +926,20 @@ class AscendGraphManager:
             self.piecewise_shape if self.piecewise is not None and self.piecewise.ready else None
         )
         prefill_shapes = sorted(shape for shape, entry in self.prefill.items() if entry.ready)
+        stage_status: dict[str, Any] = {}
+        if self.stages:
+            assert self.stage_key is not None
+            batch, lengths, width, mode = self.stage_key
+            prefill_shapes.append(("stage", sum(lengths), batch))
+            if 1 in self.stages:
+                decode_shapes.append((batch, width))
+            stage_status = {
+                "stage_graphs": sorted(self.stages),
+                "stage_replays": dict(self.stage_replays),
+                "stage_decode_mode": mode,
+            }
         return {
+            **stage_status,
             "mode": "acl_graph" if decode_shapes or piecewise_shape or prefill_shapes else "eager",
             "decode_shapes": decode_shapes,
             "piecewise_decode_shape": piecewise_shape,
@@ -843,7 +957,7 @@ class AscendGraphManager:
 
     def _reset_graphs(self):
         with ExitStack() as reset:
-            for entry in (*self.decode.values(), *self.prefill.values()):
+            for entry in (*self.decode.values(), *self.prefill.values(), *self.stages.values()):
                 if entry.graph is not None:
                     reset.callback(entry.graph.reset)
             if self.piecewise is not None:
@@ -864,6 +978,9 @@ class AscendGraphManager:
             self.piecewise = None
             self.decode.clear()
             self.prefill.clear()
+            self.stages.clear()
+            self.stage_key = None
+            self.last_stage = -1
             self.pool = self.capture_stream = self.update_stream = None
             self.captured = False
             if self._profile_cache_restore is not None:

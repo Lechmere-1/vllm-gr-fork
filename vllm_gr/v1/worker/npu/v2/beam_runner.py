@@ -4,10 +4,13 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import torch
 from vllm.v1.outputs import ModelRunnerOutput
 
 from vllm_gr.constraints.backend import ConstraintMetadata
+from vllm_gr.platforms.ascend.beam.base import BeamStageState, BeamStep
 from vllm_gr.v1.attention.backends.ascend.decode import engine_mode
 from vllm_gr.v1.beam.batch_contracts import (
     BEAM_BATCH_PROTOCOL_VERSION,
@@ -18,9 +21,11 @@ from vllm_gr.v1.beam.dispatch import (
     GR_RETIRE_OUTPUT_ATTR,
     GR_RETIRE_RESULT_ATTR,
     GR_STAGE_OUTPUT_ATTR,
+    GRDispatchSession,
     GRRetireMetadata,
     GRRetireResult,
     GRStageKind,
+    GRStageMetadata,
     validate_dispatch_session,
     validate_dispatch_step,
 )
@@ -51,6 +56,7 @@ def _logical_output(ids=(), *, rejected=False):
 
 class AscendBeamExecution:
     def __init__(self, runner, gr_config, options, constraint_backend=None, tokenizer=None):
+        self.history: BeamStageState | None = None
         self.runner = runner
         self.gr_config = gr_config
         self.constraint_backend = constraint_backend
@@ -76,30 +82,32 @@ class AscendBeamExecution:
             if self.sid_vocab is None:
                 raise ValueError("Stage LM Head needs an available stage vocabulary")
             self.projection = StageProjection.from_model(runner.get_model(), self.sid_vocab)
-        self.session = None
-        self.owner_generation = None
-        self.previous = None
-        self.pending = None
+        self.session: GRDispatchSession | None = None
+        self.owner_generation: int | None = None
+        self.previous: GRStageMetadata | None = None
+        self.pending: tuple[GRStageMetadata, BeamBatchExecutionView, torch.Tensor | None] | None = (
+            None
+        )
         self.beams = None
         self.suffix = None
         self._suffix_scratch = None
-        self._temperatures = None
-        self._prefix_lens = None
+        self._temperatures: torch.Tensor | None = None
+        self._prefix_lens: torch.Tensor | None = None
         self._decode_positions: tuple[torch.Tensor, ...] = ()
         self._decode_step_tensor = None
         self._beam_slots = None
         self._prompt_block_rows = ()
-        self._decode_block_table = None
+        self._decode_block_table: torch.Tensor | None = None
         self.trie_ids: tuple[int, ...] = ()
         self.request_ids: tuple[str, ...] = ()
-        self.last_retirement = None
+        self.last_retirement: GRRetireMetadata | None = None
         self._failed = False
         self._rejected_stage: tuple[int, BeamBatchResult] | None = None
-        self._active_version = None
-        self._active_backend = None
-        self._terminal_pending = None
-        self._terminal_copy_stream = None
-        self._terminal_host_buffer = None
+        self._active_version: str | None = None
+        self._active_backend: Any | None = None
+        self._terminal_pending: AscendAsyncBeamOutput | None = None
+        self._terminal_copy_stream: Any | None = None
+        self._terminal_host_buffer: torch.Tensor | None = None
         self._terminal_source = None
 
     def assert_drained(self):
@@ -190,25 +198,24 @@ class AscendBeamExecution:
                     self._active_backend = self.constraint_backend
                 self.trie_ids = tuple(item.trie_id for item in metadata.session_init.items)
                 self._prepare_session_inputs(metadata, view)
-                cached_tokens = metadata.user_kv_cached_tokens
-                result = self.runner.execute_step(
-                    frame,
-                    decode_token_ids={},
-                    logits_projection=self._projection(metadata.stage_index),
-                    output_request_ids=view.request_ids,
-                    prepare_prefix_table=(
-                        self._prepare_prefix_table if self._prefix_lens is not None else None
-                    ),
-                    user_kv_prefill=(
-                        (cached_tokens, metadata.num_prompt_tokens)
-                        if cached_tokens is not None
-                        else None
-                    ),
-                )
-                logits = result.logits
+                decode_inputs = None
             else:
-                logits = self._decode(frame, metadata, view)
-            self.pending = metadata, view, logits
+                if self.beams is None or self.beams.width != view.input_width:
+                    raise RuntimeError("GR Decode has no matching previous device state")
+                assert metadata.decode_step is not None
+                decode_inputs = (
+                    self.beams.latest_token_ids.reshape(-1).contiguous(),
+                    self._decode_positions[metadata.decode_step],
+                )
+            output = self.runner.execute_step(
+                frame,
+                step=BeamStep(metadata, view, self._active_backend is not None, decode_inputs),
+                logits_projection=self._projection(metadata.stage_index),
+                prepare_prefix_table=self._prepare_prefix_table
+                if self._prefix_lens is not None
+                else None,
+            )
+            self.pending = metadata, view, output.logits
             return
         except UserKVGraphReplayRejected as error:
             self._rejected_stage = (
@@ -292,18 +299,12 @@ class AscendBeamExecution:
             self.runner.kv_cache.caches, batch, width, steps, self.runner.device
         )
 
-    def _decode(self, frame, metadata, view):
+    def prepare_decode_metadata(self, states, stage: BeamStep):
         runner = self.runner
         cache = runner.kv_cache
-        if self.beams is None or self.beams.width != view.input_width:
-            raise RuntimeError("GR Decode has no matching previous device state")
-        # Only logical progress is sent to vLLM. Placeholders never enter
-        # model inputs or the paged prompt cache.
-        states, _ = runner.prepare_inputs(
-            frame, decode_token_ids=dict.fromkeys(view.request_ids, 0)
-        )
-        cache.apply_scheduler_updates(frame)
+        metadata, view = stage.metadata, stage.view
         step = metadata.decode_step
+        assert step is not None
         batch, width = view.batch_size, view.input_width
         if self.suffix is None:
             steps = metadata.beam_params.max_tokens - 1
@@ -339,7 +340,7 @@ class AscendBeamExecution:
             beam_slots = self._beam_slots[:batch]
         from vllm_gr.v1.attention.backends.ascend_v2 import BeamDecodeMetadata
 
-        attn = BeamDecodeMetadata(
+        return BeamDecodeMetadata(
             table,
             self._prefix_lens,
             self.suffix.caches,
@@ -348,18 +349,6 @@ class AscendBeamExecution:
             beam_slots=beam_slots,
             prefix_lens_cpu=tuple(view.num_prompt_tokens_by_request),
         )
-        tokens = self.beams.latest_token_ids.reshape(-1).contiguous()
-        positions = self._decode_positions[step]
-        logits = runner._forward(
-            tokens,
-            positions,
-            tuple(range(batch * width)),
-            attn,
-            logits_projection=self._projection(metadata.stage_index),
-            require_full_decode=metadata.user_kv_managed,
-        )
-        runner.requests = states
-        return logits
 
     def sample(self):
         try:
@@ -384,22 +373,27 @@ class AscendBeamExecution:
                 failure if metadata.dispatch_id == failed_dispatch else None,
                 rejected=True,
             )
+        if logits is None:
+            raise RuntimeError("GR sampling requires logits for an accepted stage")
         temperatures = self._temperatures
+        assert temperatures is not None
         if self._active_backend is not None:
-            prefixes = torch.zeros(
-                (view.num_execution_rows, 3), dtype=torch.int32, device=logits.device
-            )
+            partition = self.history.partition if self.history is not None else None
+            rows = partition.row_slice if partition is not None else slice(None)
+            prefixes = torch.zeros((logits.shape[0], 3), dtype=torch.int32, device=logits.device)
             if self.beams is not None:
                 prefixes[:, : metadata.stage_index].copy_(
-                    self.beams.sequences.reshape(view.num_execution_rows, -1).to(torch.int32)
+                    self.beams.sequences.reshape(view.num_execution_rows, -1)[rows]
                 )
             candidates = self._active_backend.select_for_rows(
                 logits.contiguous(),
                 ConstraintMetadata(
                     prefixes, temperatures, metadata.stage_index, view.candidate_top_k
                 ),
-                view.expand_per_request(self.trie_ids),
+                view.expand_per_request(self.trie_ids)[rows],
             )
+            if partition is not None:
+                candidates = partition.gather_candidates(candidates)
         elif self.sid_vocab is not None:
             candidates = select_sid_stage_candidates(
                 logits,
@@ -427,9 +421,9 @@ class AscendBeamExecution:
 
     def _xllm_result_width(self, metadata, view, candidates) -> int | None:
         if (
-            not self.gr_config.npu_xllm_beam_decision
+            self._beam_slots is None
+            or not self.gr_config.npu_xllm_beam_decision
             or metadata.kind is not GRStageKind.DECODE
-            or self._beam_slots is None
             or engine_mode(self.runner.vllm_config) != "xllm"
             or candidates.token_ids.device.type != "npu"
             or candidates.token_ids.dtype != torch.int32
@@ -500,7 +494,11 @@ class AscendBeamExecution:
             output_width=view.output_width,
             workspace=self.runner.beam_workspace,
         )
-        if metadata.kind is GRStageKind.DECODE and not metadata.is_last_stage:
+        if metadata.is_last_stage:
+            return beams
+        if self.history is not None:
+            self.history.set_parents(beams.latest_token_ids, parents)
+        elif metadata.kind is GRStageKind.DECODE:
             assert self.suffix is not None
             target = self.suffix
             if view.input_width != view.output_width:
@@ -554,6 +552,9 @@ class AscendBeamExecution:
         return self._terminal_host_buffer, event
 
     def _terminal(self, metadata, view, output):
+        if self.history is not None and self.history.rank != 0:
+            self._release()
+            return attach_stage_receipt(output, metadata, resources_released=True)
         packed, steps = self._pack_terminal(metadata)
         # Retain the source even if enqueue/event recording fails. Explicit
         # retirement then fences the failed stage before freeing its storage.
@@ -570,7 +571,9 @@ class AscendBeamExecution:
         if self._terminal_pending is not output:
             raise RuntimeError("GR terminal output no longer owns its session")
         try:
-            self._release_after_fence()
+            self._release_after_fence(
+                publish_history=output.history_ready and not output.discard_history
+            )
         finally:
             self._terminal_pending = None
 
@@ -579,12 +582,13 @@ class AscendBeamExecution:
         # constraint-version resources. A failed fence never reports release.
         terminal = self._terminal_pending
         if terminal is not None:
+            terminal.discard_history = True
             terminal.get_output()
             return
         self.runner.synchronize()
         self._release_after_fence()
 
-    def _release_after_fence(self):
+    def _release_after_fence(self, *, publish_history=False):
         self._terminal_source = None
         for rid in self.request_ids:
             self.runner.requests.pop(rid, None)
@@ -605,6 +609,8 @@ class AscendBeamExecution:
         self._active_backend = None
         if version is not None:
             self.constraint_backend.release(version)
+        if self.history is not None:
+            self.history.finish_user_history(success=publish_history)
 
     def retire(self, frame):
         metadata = getattr(frame, GR_RETIRE_OUTPUT_ATTR)
@@ -625,6 +631,7 @@ class AscendBeamExecution:
                     raise ValueError("Retirement does not own the active session")
                 if terminal.metadata.owner_generation != metadata.owner_generation:
                     raise ValueError("Retirement owner generation changed")
+                terminal.discard_history = True
                 terminal.get_output()
             elif self.session is not None:
                 if self.session.session_id != metadata.session_id:

@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from itertools import chain
 from typing import Any, cast
 
@@ -52,7 +52,9 @@ class AscendGRModelRunner(NPUModelRunner):
         beam.close()
         close_gr_attention(self)
         try:
-            super().load_model(*args, **kwargs)
+            spec = beam.model_spec
+            with spec.model_load_context(self.vllm_config) if spec else nullcontext():
+                super().load_model(*args, **kwargs)
             with set_current_vllm_config(self.vllm_config):
                 beam.initialize()
                 initialize_gr_attention(self)
@@ -65,7 +67,7 @@ class AscendGRModelRunner(NPUModelRunner):
     def initialize_kv_cache(self, kv_cache_config, kv_cache_allocation_context=None) -> None:
         beam = self._gr_ascend_beam
         beam.release_cache()
-        if beam.beam_execution is not None:
+        if beam.requires_beam_kv_allocation:
             install_beam_kv_allocation_policy()
         graph = beam.graph_manager
         if graph is None or not graph.extra_blocks:
@@ -73,7 +75,7 @@ class AscendGRModelRunner(NPUModelRunner):
         else:
             allocation = extend_kv_cache(kv_cache_config, graph.extra_blocks)
         super().initialize_kv_cache(allocation, kv_cache_allocation_context)
-        if beam.beam_execution is not None:
+        if beam.requires_beam_kv_allocation:
             beam.bind_cache(kv_cache_config, self.kv_caches_by_layer, allocation.num_blocks)
 
     def capture_model(self, *, profile_only: bool = False) -> int:
@@ -207,6 +209,8 @@ class AscendGRModelRunner(NPUModelRunner):
         self._gr_ready = False
         if graph is not None:
             graph.close()
+        if execution is not None:
+            execution.history = None
 
     def finish_gr_weight_update(self) -> None:
         execution = self._gr_ascend_beam.beam_execution

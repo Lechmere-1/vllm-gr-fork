@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.v1.executor.abstract import Executor
 
+    from vllm_gr.v1.beam.capabilities import BeamCapabilities
     from vllm_gr.v1.core.user_kv_cache import UserKVGraphPolicy
 
 
@@ -31,6 +32,12 @@ class AscendGRPlatform(GRPlatform, NPUPlatform):
     supports_unconstrained = True
     supports_dynamic_width = True
     supports_sid_stage_vocab = True
+
+    def get_beam_capabilities(self, config: VllmConfig) -> BeamCapabilities | None:
+        from .beam.registry import resolve_beam_model
+
+        spec = resolve_beam_model(config)
+        return spec.capabilities if spec else None
 
     def get_gr_worker_cls(self) -> str:
         return "vllm_gr.v1.worker.npu.worker.AscendGRWorker"

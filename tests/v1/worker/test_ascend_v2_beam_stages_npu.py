@@ -12,9 +12,9 @@ import pytest
 import torch
 from msgspec.structs import replace
 
-from tests.helpers.beam_requests import make_multi_batch_request
+from tests.helpers.beam_requests import make_batch_request, make_multi_batch_request
 from vllm_gr.config import GRConfig
-from vllm_gr.v1.beam.batch_contracts import BeamBatchRequest
+from vllm_gr.v1.beam.batch_contracts import BeamBatchRequest, BeamSequenceColumns
 from vllm_gr.v1.beam.dispatch import (
     GRDeviceStateRef,
     GRRetireMetadata,
@@ -87,6 +87,8 @@ def test_decode_forwards_previous_winners_and_request_local_pages(
         long: SimpleNamespace(block_ids=(7, 8, 11)),
     }
     forward = Mock(side_effect=decode_logits)
+    from vllm_gr.v1.worker.npu.v2.execution import AscendBeamRuntime
+
     runner = SimpleNamespace(
         device=torch.device("cpu"),
         vllm_config=None,
@@ -98,11 +100,17 @@ def test_decode_forwards_previous_winners_and_request_local_pages(
             block_size=4,
             apply_scheduler_updates=Mock(),
         ),
-        execute_step=prefill,
+        model_spec=None,
         prepare_inputs=Mock(return_value=(states, None)),
         _forward=forward,
     )
     beam = AscendBeamExecution(runner, GRConfig(npu_xllm_beam_decision=False), {})
+    runner.beam_execution = beam
+    runner.execute_step = lambda frame, **kw: (
+        prefill(frame, **kw)
+        if kw["step"].decode_inputs is None
+        else AscendBeamRuntime.execute_step(runner, frame, **kw)
+    )
     # The packed terminal result is already on the host in this fixture.
     monkeypatch.setattr(beam, "_copy_terminal", lambda packed: (packed.clone(), Mock()))
     beam.execute(_frame(request, 0))
@@ -172,11 +180,19 @@ def test_failed_xllm_reorder_requires_retirement(monkeypatch: pytest.MonkeyPatch
             caches={"layer": cache}, block_size=128, apply_scheduler_updates=Mock()
         ),
         synchronize=torch.npu.synchronize,
-        execute_step=Mock(return_value=SimpleNamespace(logits=logits.repeat(batch, 1))),
+        model_spec=None,
         prepare_inputs=Mock(side_effect=lambda *args, **kwargs: (states.copy(), None)),
         _forward=Mock(return_value=logits.repeat(batch * width, 1)),
     )
+    from vllm_gr.v1.worker.npu.v2.execution import AscendBeamRuntime
+
     beam = AscendBeamExecution(runner, GRConfig(npu_xllm_beam_decision=True), {})
+    runner.beam_execution = beam
+    runner.execute_step = lambda frame, **kw: (
+        SimpleNamespace(logits=logits.repeat(batch, 1))
+        if kw["step"].decode_inputs is None
+        else AscendBeamRuntime.execute_step(runner, frame, **kw)
+    )
     beam.execute(_frame(request, 0))
     beam.sample()
     beam.execute(_frame(request, 1))
@@ -238,3 +254,255 @@ def test_advance_rejects_inconsistent_or_insufficient_candidates() -> None:
             advance_beams(None, ids, probs, mask, batch_size=2, output_width=2)
     with pytest.raises(ValueError, match="Not enough parent candidates"):
         advance_beams(None, tokens, scores, valid, batch_size=2, output_width=4)
+
+
+@pytest.mark.parametrize(("length", "width"), [(3, 4), (10240, 128)])
+def test_hybrid_and_paged_beam_share_search(
+    monkeypatch: pytest.MonkeyPatch, length: int, width: int
+) -> None:
+    """Feed identical local logits through both stage paths without loading a model."""
+    pytest.importorskip("vllm_ascend")
+    from contextlib import nullcontext
+
+    import vllm.config
+    from vllm_ascend import ascend_forward_context
+
+    from vllm_gr.constraints.backend import ConstraintOutput
+    from vllm_gr.platforms.ascend.beam.base import BeamStagePlan
+    from vllm_gr.v1.worker.npu.v2.beam_runner import AscendBeamExecution
+    from vllm_gr.v1.worker.npu.v2.execution import AscendBeamRuntime
+    from vllm_gr.v1.worker.npu.v2.qwen3_5.state import HybridState
+
+    monkeypatch.setattr(vllm.config, "set_current_vllm_config", lambda *_: nullcontext())
+
+    context = Mock(return_value=nullcontext())
+    monkeypatch.setattr(ascend_forward_context, "set_ascend_forward_context", context)
+    prompt = [1] * (length - 1) + [3]
+    request = make_batch_request(prompt_token_ids=prompt)
+    request = replace(
+        request,
+        beam_params=replace(request.beam_params, beam_width=width),
+        output_options=replace(request.output_options, num_return_sequences=width),
+    )
+    rid = request.items[0].request.request_id
+    config = GRConfig(npu_xllm_beam_decision=False)
+    stages: list[BeamStagePlan] = []
+    parents: list[torch.Tensor] = []
+    state = HybridState(None)
+    state.expected_layers = (0, 0, 0)
+    monkeypatch.delenv(state.xattention_flag, raising=False)
+    monkeypatch.setattr(state, "bind", Mock())
+    monkeypatch.setattr(
+        state, "forward_hidden", lambda model, ids, pos: state._selected_hidden(ids[:, None])
+    )
+    original = state.set_parents
+
+    def save_parents(tokens: torch.Tensor, indices: torch.Tensor) -> None:
+        parents.append(indices.clone())
+        original(tokens, indices)
+
+    monkeypatch.setattr(state, "set_parents", save_parents)
+
+    def select(logits: torch.Tensor, meta: Any, tries: Any) -> ConstraintOutput:
+        assert meta.top_k == width
+        ids = logits.int() * width + torch.arange(width, dtype=torch.int32)
+        # Deliberately retain siblings of the same parent.
+        scores = -torch.arange(ids.numel(), dtype=torch.float32).reshape_as(ids)
+        return ConstraintOutput(ids, scores, torch.ones_like(ids, dtype=torch.bool))
+
+    def run(hybrid: bool) -> Any:
+        model = Mock(side_effect=lambda **kw: kw["input_ids"][:, None])
+        model.compute_logits.side_effect = lambda hidden: hidden.float()
+        native = SimpleNamespace(
+            device=torch.device("cpu"),
+            vllm_config=None,
+            get_model=lambda: model,
+        )
+        runtime = AscendBeamRuntime(native, config)
+        if hybrid:
+            runtime.model_spec = SimpleNamespace(create_state=lambda _: state)
+        else:
+            blocks = tuple(range((length + 127) // 128))
+            states = {rid: SimpleNamespace(block_ids=blocks)}
+            batch = SimpleNamespace(
+                req_ids=(rid,),
+                block_tables=(blocks,),
+                slot_mapping=tuple(range(length)),
+                query_start_loc=(0, length),
+                seq_lens=(length,),
+                logits_indices=(length - 1,),
+                token_ids=tuple(prompt),
+                positions=tuple(range(length)),
+            )
+            monkeypatch.setattr(runtime, "prepare_inputs", lambda *a, **kw: (states, batch))
+            monkeypatch.setattr(runtime, "_mask", Mock(return_value=None))
+            runtime.kv_cache = SimpleNamespace(
+                caches={"layer": torch.zeros(2, 82, 128, 1, 8)},
+                block_size=128,
+                apply_scheduler_updates=Mock(),
+            )
+        backend = SimpleNamespace(
+            info=SimpleNamespace(table_metadata=SimpleNamespace(trie_count=1)),
+            select_for_rows=select,
+        )
+        beam = AscendBeamExecution(runtime, config, {}, backend)
+        runtime.beam_execution = beam
+        context.reset_mock()
+        execute = Mock(wraps=runtime.execute_step)
+        forward = Mock(wraps=runtime._forward)
+        monkeypatch.setattr(runtime, "execute_step", execute)
+        monkeypatch.setattr(runtime, "_forward", forward)
+        monkeypatch.setattr(beam, "_copy_terminal", lambda packed: (packed.clone(), Mock()))
+        for index in range(3):
+            frame = _frame(request, index)
+            if not index:
+                frame.scheduled_new_reqs = [
+                    SimpleNamespace(
+                        req_id=rid,
+                        num_computed_tokens=0,
+                        replay_start=0,
+                        prompt_token_ids=prompt,
+                        prefill_token_ids=prompt,
+                    )
+                ]
+            beam.execute(frame)
+            output = beam.sample()
+        assert execute.call_count == forward.call_count == 3
+        assert [call.kwargs["step"].view.stage_index for call in execute.call_args_list] == [
+            0,
+            1,
+            2,
+        ]
+        if hybrid:
+            assert [c.kwargs["num_tokens"] for c in context.call_args_list] == [
+                length,
+                width,
+                width,
+            ]
+            assert all(c.args[0].dtype == torch.int32 for c in forward.call_args_list)
+            stages.extend(call.args[3] for call in forward.call_args_list)
+            runtime.release_cache()
+            assert beam.history is None
+        else:
+            assert runtime.kv_cache.apply_scheduler_updates.call_count == 3
+        result = output.get_output().gr_worker_results[request.batch_id].terminal_result
+        beam.assert_drained()
+        assert result.failure is None
+        return result.output.items[0].sequences
+
+    expected = run(False)
+    actual = run(True)
+    # Beam128 uses the compact transport. Equality also checks the exact FP32 score bytes.
+    assert actual == expected
+    if isinstance(actual, BeamSequenceColumns):
+        assert actual.count == width and actual.steps == 3
+        assert actual.cumulative_logprobs is not None and actual.parent_beam_indices is not None
+    else:
+        assert len(actual) == width
+    assert [stage.positions.tolist() for stage in stages] == [
+        list(range(length)),
+        [length] * width,
+        [length + 1] * width,
+    ]
+    assert [stage.ids.tolist() for stage in stages] == [
+        prompt,
+        list(range(3 * width, 4 * width)),
+        list(range(3 * width**2, 3 * width**2 + width)),
+    ]
+    assert len(parents) == 2 and not any(t.any() for t in parents)
+
+
+@torch.inference_mode()
+def test_dependent_graphs_bind_parents_reuse_and_invalidate() -> None:
+    """Replay real ACL graphs across two requests with different parent indices."""
+    pytest.importorskip("torch_npu")
+    if not torch.npu.is_available():
+        pytest.skip("Ascend NPU is unavailable")
+
+    from vllm_gr.platforms.ascend.beam.base import BeamStagePlan
+    from vllm_gr.v1.worker.npu.v2.acl_graph import AscendGraphManager
+
+    device = torch.device("npu")
+    config = SimpleNamespace(
+        additional_config={},
+        model_config=SimpleNamespace(max_model_len=512),
+        scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=512),
+    )
+    gr = GRConfig(beam_max_width=4)
+    gr.write_to_vllm_config(config)
+    runner = SimpleNamespace(
+        vllm_config=config,
+        device=device,
+        kv_cache=None,
+        get_model=lambda: None,
+        synchronize=lambda: torch.npu.synchronize(device),
+    )
+    manager = AscendGraphManager(runner, gr, {}, staged=True)
+    assert not manager.capture_startup() and manager.extra_blocks == 0
+
+    class History:
+        rank = 0
+        parents: torch.Tensor | None = None
+        value: torch.Tensor | None = None
+
+        def bind(self, positions: torch.Tensor, parents: torch.Tensor | None) -> None:
+            self.parents = parents
+
+        def forward_hidden(
+            self, model: Any, ids: torch.Tensor, positions: torch.Tensor
+        ) -> torch.Tensor:
+            x = ids + positions
+            if self.parents is not None:
+                assert self.value is not None
+                x = x + self.value.index_select(0, self.parents)
+            self.value = x
+            return x
+
+        def snapshot(self) -> torch.Tensor | None:
+            return self.value
+
+        def restore(self, history: Any) -> None:
+            self.value = history
+
+    state = History()
+
+    def run(step: int, ids: list[int], parents: list[int] | None, length: int = 4) -> list[int]:
+        view: Any = SimpleNamespace(
+            batch_size=1,
+            num_prompt_tokens_by_request=(length,),
+            stage_index=step,
+            beam_width=4,
+        )
+        tokens = torch.tensor(ids, device=device, dtype=torch.int32)
+        indices = torch.tensor(parents, device=device) if parents is not None else None
+        positions = torch.full_like(tokens, step)
+        plan = BeamStagePlan(view, tokens, indices, "test", state, positions)
+        output = manager.replay(tokens, positions, plan)
+        return list(output.tolist())
+
+    try:
+        with pytest.raises(RuntimeError, match="preceding"):
+            run(1, [1] * 4, [0] * 4)
+        for i in range(2):
+            prompt = [10 + i, 20 + i, 30 + i, 40 + i]
+            assert run(0, prompt, None) == prompt
+            if i:
+                with pytest.raises(RuntimeError, match="preceding"):
+                    run(2, [1] * 4, [0] * 4)
+                with pytest.raises(RuntimeError, match="parent indices"):
+                    run(1, [1] * 4, None)
+            one = run(1, [1, 2, 3, 4], [i] * 4)
+            assert one == [prompt[i] + j for j in (2, 3, 4, 5)]
+            parents = [3, 3, 0, i]
+            assert run(2, [i] * 4, parents) == [one[j] + 2 + i for j in parents]
+            if i == 0:
+                captured = dict(manager.stages)
+        assert all(manager.stages[k] is entry for k, entry in captured.items())
+        assert manager.status()["stage_replays"] == {0: 2, 1: 2, 2: 2}
+        assert manager.status()["replays"]["decode"] == 4
+        assert run(0, [7] * 8, None, 8) == [7] * 8
+        assert manager.status()["stage_graphs"] == [0]
+        assert manager.status()["decode_shapes"] == []
+    finally:
+        manager.close()
+    assert manager.status()["mode"] == "eager"

@@ -160,12 +160,23 @@ class AscendGRWorker(NPUWorker):
         return available
 
     def compile_or_warm_up_model(self):
+        beam = getattr(self.model_runner, "_gr_ascend_beam", None)
+        execution = getattr(beam, "beam_execution", None)
+        if beam is not None and execution is not None and beam.capabilities.supports_hybrid_cache:
+            from vllm_ascend.worker.worker import CompilationTimes, set_random_seed
+
+            # A vendor dummy run has no stage inputs or parent history. Warm the
+            # search here and let AscendGraphManager warm each real forward.
+            beam.warmup_beam_advance()
+            set_random_seed(self.model_config.seed)
+            return CompilationTimes(
+                language_model=self.vllm_config.compilation_config.compilation_time, encoder=0.0
+            )
         # Vendor's saved startup plan includes measured graph capture memory.
         # Keep the other GR reservations in that budget without charging the
         # captured Decode banks again.
         with self._include_gr_memory_in_native_budget():
             compilation = super().compile_or_warm_up_model()
-        beam = getattr(self.model_runner, "_gr_ascend_beam", None)
         if beam is not None:
             beam.warmup_beam_advance()
         return compilation
