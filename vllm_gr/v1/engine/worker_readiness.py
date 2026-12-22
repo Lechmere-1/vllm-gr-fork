@@ -230,6 +230,10 @@ def verify_engine_backend_readiness(engine: Any) -> None:
         from vllm_gr.v1.beam.admission import engine_request_validator
 
         engine._gr_validate_platform_request = engine_request_validator(config)
+        # Reuse the validated startup report. There is no extra platform
+        # discovery or RPC for engines without a worker-owned checkpoint.
+        if expected == 1 and reports[0]["graph"].get("hybrid_user_kv_enabled") is True:
+            engine.scheduler._gr_hybrid_kv_rpc = engine.model_executor.collective_rpc
     except BaseException:
         try:
             engine.model_executor.shutdown()
