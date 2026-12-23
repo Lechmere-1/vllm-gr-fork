@@ -172,7 +172,7 @@ class PackedSuffixKV:
 
     @classmethod
     def from_cache(cls, caches, batch_size: int, beam_width: int, steps: int, device):
-        # The supported Qwen3 family has uniform KV geometry across layers.
+        # Supported models have uniform KV geometry across layers.
         tensor = next(iter(caches.values()))
         return cls(
             caches,

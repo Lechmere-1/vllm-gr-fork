@@ -83,12 +83,14 @@ class AscendModelRunner:
 
     def _validate_model(self) -> None:
         config = self.vllm_config.model_config
-        if (
-            config.hf_config.model_type not in ("qwen3", "qwen3_moe")
-            or config.quantization is not None
+        model_type = config.hf_config.model_type
+        # MiniOneRec uses the dense causal LM, not Qwen2 reward or scoring heads.
+        qwen2 = model_type == "qwen2" and config.architecture == "Qwen2ForCausalLM"
+        if config.quantization is not None or (
+            not qwen2 and model_type not in ("qwen3", "qwen3_moe")
         ):
             raise NotImplementedError(
-                "Ascend V2 currently supports unquantized Qwen3 Dense and MoE models"
+                "Ascend V2 supports unquantized Qwen2ForCausalLM, Qwen3 Dense and Qwen3 MoE"
             )
         if config.dtype not in (torch.float16, torch.bfloat16):
             raise ValueError("Ascend V2 requires an FP16 or BF16 model")

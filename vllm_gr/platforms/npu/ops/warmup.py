@@ -158,7 +158,7 @@ def _warmup_shape(runner, batch, widths, candidate_widths) -> None:
                 suffix_shape=(
                     model.hf_config.num_key_value_heads,
                     len(widths) - 1,
-                    model.hf_config.head_dim,
+                    model.get_head_size(),
                 ),
             )
         ):

@@ -532,6 +532,7 @@ def test_benchmark_server_command_uses_canonical_attention_backend(
             dtype=torch.float16,
             enforce_eager=False,
             hf_config=SimpleNamespace(num_key_value_heads=8, head_dim=128),
+            get_head_size=lambda: 128,
         ),
         compilation_config=CompilationConfig(cudagraph_mode=CUDAGraphMode.NONE),
     )

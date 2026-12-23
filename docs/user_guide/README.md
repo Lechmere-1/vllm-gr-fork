@@ -8,6 +8,18 @@ Once your environment is ready, choose a guide for your task.
 [OneRec-1.7B](../models/onerec.md) generates ranked recommendation candidates
 on CUDA and Ascend NPU. A catalog can restrict which items it recommends.
 
+[MiniOneRec](https://huggingface.co/kkknight/MiniOneRec) supports offline Beam
+search on a single Ascend NPU with the unquantized Qwen2 causal LM. Use the
+tokenizer, history prompt and catalog from the same category. If the checkpoint
+sets `use_cache` to `null`, set it to `true` in a local copy of `config.json`.
+The evaluation setup uses Beam width 50 and three generated tokens, with
+`begin_token=None`, `end_token=None` and `length_penalty=0.0`.
+
+To restrict predictions to catalog SIDs, build a [constraint table](../configuration/constraint_tables.md)
+and set `constraint_mode: table` with `constraint_table.backend: platform`.
+For full-vocabulary generation, set `constraint_mode: none` and omit the table.
+This mode can return sequences outside the catalog.
+
 ## Inference and serving
 
 | I want to | Guide |

@@ -168,7 +168,7 @@ class AscendBeamExecution:
             * rows
             * hf.num_key_value_heads
             * steps
-            * hf.head_dim
+            * model.get_head_size()
             * torch.empty((), dtype=model.dtype).element_size()
         )
 

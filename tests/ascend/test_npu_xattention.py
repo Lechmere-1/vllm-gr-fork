@@ -10,8 +10,18 @@ pytestmark = [pytest.mark.l2, pytest.mark.npu_test]
 
 
 @pytest.mark.parametrize("dtype_name", ["float16", "bfloat16"])  # type: ignore[misc]
-@pytest.mark.parametrize("widths", [(32, 32), (32, 16), (16, 32)])  # type: ignore[misc]
-def test_real_xattention_and_suffix_reorder(dtype_name: str, widths: tuple[int, ...]) -> None:
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("widths", "heads", "kv_heads"),
+    [
+        ((32, 32), 16, 8),
+        ((32, 16), 16, 8),
+        ((16, 32), 16, 8),
+        pytest.param((50, 50), 12, 2, id="minionerec"),
+    ],
+)
+def test_real_xattention_and_suffix_reorder(
+    dtype_name: str, widths: tuple[int, ...], heads: int, kv_heads: int
+) -> None:
     pytest.importorskip("torch_npu")
     import torch
 
@@ -24,7 +34,7 @@ def test_real_xattention_and_suffix_reorder(dtype_name: str, widths: tuple[int, 
     device = torch.device("npu:0")
     dtype = getattr(torch, dtype_name)
     generator = torch.Generator().manual_seed(131)
-    batch, heads, kv_heads, dim = 2, 16, 8, 128
+    batch, dim = 2, 128
     scale = dim**-0.5
     paged = torch.randn((2, 5, 128, kv_heads, dim), generator=generator).to(dtype)
     table = torch.tensor([[2, 0], [4, 1]], dtype=torch.int32)
