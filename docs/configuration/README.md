@@ -419,13 +419,40 @@ and their source length. Suffix content and length may change within the
 group. Short suffixes may use a qualified 64-row graph with padding writes
 directed to private scratch slots. The worker reports the source groups in
 `user_kv_repeat_groups` and actual row counts in `user_kv_repeat_buckets`.
-An incompatible source, a new version or an unqualified suffix uses the
-normal full Prefill path, which still requires a valid full-length capture.
+A new version or an unqualified suffix uses the normal full Prefill path,
+which still requires a valid full-length capture.
 Changing the history without changing the version remains an error.
 Each additional capture can increase startup time and device memory use.
 Check `user_kv_repeat_shapes` and the `repeat` counter within `replays`.
 The latter counts a subset of TND replays. Qualify the target checkpoint,
 hardware and input distribution against full Prefill before enabling it.
+
+On native Ascend NPUs, `gr.user_kv.repeat_delta_budget_mib` optionally
+enables reuse across groups whose history KV differs. Set a nonnegative
+integer in MiB. The default `0` disables corrections and leaves cross-group
+writes on full Prefill. A positive budget requires `gr.user_kv.enabled: true`
+and a nonempty `gr.user_kv.repeat_prefill_shapes` list.
+
+The first write for an incompatible length runs full Prefill and builds a
+lossless correction relative to the original history. Later eligible writes
+apply the correction in a temporary prefix buffer, leaving the original KV
+pages unchanged. If the correction does not fit, the request uses full
+Prefill. The budget covers all resident corrections across users in one
+engine. Allow additional device memory for one engine-wide prefix buffer
+and temporary encoding and decoding workspaces. The Ascend worker compiles
+the correction kernels during model warmup and joins the compiler before
+graph capture. On a first cross-group write it queues a tile size transfer
+after Prefill and allocates the payload after the final Beam selection.
+Only changed tiles are packed. The correction becomes visible after successful
+terminal processing. The worker compares 2,048 raw words at a time,
+skips unchanged tiles and uses four bits for each small difference. Larger
+differences retain the original target word. The budget includes tile
+offsets, padding and replacement words. Matching leading pages can be read
+directly. A successful prefix reset invalidates old corrections and the
+worker releases them on the next cross-group access. Check
+`user_kv_delta` for hits, fills, evictions, bypasses and resident bytes.
+The first cross-group write can be slower than a full Prefill. Measure
+the hit rate and warm-up costs before allocating a correction budget.
 
 ## Constraint table
 

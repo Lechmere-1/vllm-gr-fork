@@ -98,6 +98,8 @@ class AscendBeamExecution:
         tokenizer=None,
     ):
         self.runner = runner
+        self._private_prefix = ()
+        self.pending_fill = None
         self.gr_config = gr_config
         self.constraint_backend = constraint_backend
         self.stage_lm_head = bool(options.get("stage_lm_head"))
@@ -221,6 +223,7 @@ class AscendBeamExecution:
                         else None
                     ),
                     user_kv_repeat=metadata.user_kv_repeat,
+                    user_kv_repeat_source=metadata.user_kv_repeat_source,
                 )
                 logits, use_xllm = result.logits, False
             else:
@@ -280,7 +283,8 @@ class AscendBeamExecution:
         self._prefix_lens = device_tail[1 : 1 + batch]
         self._decode_positions = packed[:num_positions].split(rows)
 
-    def _prepare_prefix_table(self, req_ids, rows, table):
+    def _prepare_prefix_table(self, req_ids, rows, table, private=()):
+        self._private_prefix = private
         # Native Prefill uses its own scheduled order. Reuse the same device
         # table directly when it matches the immutable logical Beam order.
         if req_ids == self.request_ids:
@@ -297,8 +301,10 @@ class AscendBeamExecution:
         if rows != self._prompt_block_rows:
             # Native KV updates may change physical prompt blocks.
             max_blocks = max(map(len, rows))
+            private = getattr(self, "_private_prefix", ())
+            effective = (private + rows[0][len(private) :],) if private else rows
             self._decode_block_table = torch.tensor(
-                [row + (0,) * (max_blocks - len(row)) for row in rows],
+                [row + (0,) * (max_blocks - len(row)) for row in effective],
                 dtype=torch.int32,
                 device=self.runner.device,
             )
@@ -538,6 +544,10 @@ class AscendBeamExecution:
 
     def _terminal(self, metadata, view, output):
         packed, steps = self._pack_terminal(metadata)
+        # Delay the payload allocation until the last stage has consumed all
+        # Decode workspaces. The normal terminal fence covers the packing.
+        if self.pending_fill is not None:
+            self.pending_fill.finish()
         # Retain the source even if enqueue/event recording fails. Explicit
         # retirement then fences the failed stage before freeing its storage.
         self._terminal_source = packed
@@ -553,8 +563,13 @@ class AscendBeamExecution:
         if self._terminal_pending is not output:
             raise RuntimeError("GR terminal output no longer owns its session")
         try:
-            self._release_after_fence()
+            try:
+                if self.pending_fill is not None and output.terminal_success and not self._failed:
+                    self.pending_fill.publish()
+            finally:
+                self._release_after_fence()
         finally:
+            # A concurrent retire must drain this owner until release is done.
             self._terminal_pending = None
 
     def _release(self):
@@ -568,6 +583,8 @@ class AscendBeamExecution:
         self._release_after_fence()
 
     def _release_after_fence(self):
+        self.pending_fill = None
+        self._private_prefix = ()
         self._terminal_source = None
         for rid in self.request_ids:
             self.runner.requests.pop(rid, None)

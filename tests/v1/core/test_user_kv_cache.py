@@ -92,6 +92,7 @@ def test_user_kv_validates_full_history_and_pins_complete_pages(
     cache.plan_prefill(query, 3)
     blocks, computed, boundary = cache.computed_blocks(query)
     assert (blocks.blocks, computed, boundary) == (([history],), 2, 0)
+    assert query.repeat_source is None  # Explicit reuse is not a repeated write.
 
     different_tail = msgspec.structs.replace(request, prompt_token_ids=[1, 2, 4])
     changed = UserKVRef("a", "v1", 3, history_token_digest([1, 2, 4]), "reuse")
@@ -147,6 +148,7 @@ def test_repeat_populate_keeps_original_pages_across_suffix_lengths(
     cold = _stage_history(cache, manager, request, ref, [history])
     original = cold.pending
     assert original is not None and original.prompt_length == 3
+    assert original.serial > 0 and cold.repeat_source is None
     pool.free_blocks((history,))
     assert cache.publish(cold)
     cache.release(cold)
@@ -161,12 +163,14 @@ def test_repeat_populate_keeps_original_pages_across_suffix_lengths(
         supports.assert_called_with(length, length - 2, 3)
         if length == 5 and not qualify_longest:
             assert state.source is None and state.computed_tokens == 0
+            assert state.repeat_source is None
             (duplicate,) = pool.get_new_blocks(1)
             manager.live_blocks = KVCacheBlocks(([duplicate],))
             cache.stage(state, prompt.request_id, (duplicate.block_id,))
             pool.free_blocks((duplicate,))
         else:
             assert state.source is original and state.pending is None
+            assert state.repeat_source == (original.serial, 3, 0)
             blocks, computed, _ = cache.computed_blocks(state)
             assert blocks.blocks == ([history],) and computed == 2
         assert cache.publish(state)
@@ -206,10 +210,21 @@ def test_user_kv_repeat_populate_requires_matching_shape_identity_and_epoch(
     stale = cache.admit(request, populate.to_wire(), 4)
     cache.plan_prefill(stale, 3)
     assert stale.source is not None and not cache.evict_idle(stale.source)
+    old_serial = stale.source.serial
     assert cache.reset(pool.reset_prefix_cache)
     assert not cache.publish(stale)
     cache.release(stale)
-    assert history.ref_cnt == 0
+    assert history.ref_cnt == 0 and stale.repeat_source is None
+
+    # Reusing the UID/version after a reset must not revive worker-side state.
+    # Even an unpublished or aborted stage consumes its serial.
+    for _ in range(2):
+        (new_block,) = pool.get_new_blocks(1)
+        fresh = _stage_history(cache, manager, request, populate, [new_block])
+        assert fresh.pending is not None and fresh.pending.serial > old_serial
+        old_serial = fresh.pending.serial
+        cache.release(fresh)
+        pool.free_blocks((new_block,))
 
 
 def test_user_kv_duplicate_publish_releases_its_pin_and_capacity_evicts_idle_history(

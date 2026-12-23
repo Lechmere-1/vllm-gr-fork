@@ -39,6 +39,7 @@ class _History:
     ref: UserKVRef
     blocks: tuple[KVCacheBlock, ...]
     prompt_length: int
+    serial: int
 
 
 @dataclass(slots=True)
@@ -51,6 +52,13 @@ class UserKVSessionState:
     pending: _History | None = None
     retry_cold_prefill: bool = False
     prompt_length: int = 0
+
+    @property
+    def repeat_source(self) -> tuple[int, int, int] | None:
+        if self.source is None or self.ref.operation != "populate":
+            return None
+        assert self.epoch is not None
+        return self.source.serial, self.source.prompt_length, self.epoch
 
 
 class UserKVCache:
@@ -71,6 +79,8 @@ class UserKVCache:
         self.block_size = block_size
         self.graph_policy = graph_policy
         self.epoch = 0
+        # Page IDs can be recycled. Never rewind this counter, even on reset.
+        self._history_serial = 0
         self._entries: OrderedDict[_UserKey, _History] = OrderedDict()
         self._resident_blocks = 0
 
@@ -149,7 +159,8 @@ class UserKVCache:
         ):
             raise ValueError("user_kv Prefill receipt does not match the live history pages")
         self.manager.block_pool.touch(blocks)
-        state.pending = _History(state.ref, blocks, state.prompt_length)
+        self._history_serial += 1
+        state.pending = _History(state.ref, blocks, state.prompt_length, self._history_serial)
 
     @staticmethod
     def _idle(history: _History) -> bool:

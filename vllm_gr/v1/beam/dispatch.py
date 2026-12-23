@@ -185,6 +185,8 @@ class GRStageMetadata:
     user_kv_managed: bool = False
     # A repeated populate uses a separately qualified Prefill graph.
     user_kv_repeat: bool = False
+    # Engine-local cold history serial, original prompt length, reset epoch.
+    user_kv_repeat_source: tuple[int, int, int] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -230,6 +232,7 @@ SESSION_FIELDS = (
     "user_kv_cached_tokens",
     "user_kv_managed",
     "user_kv_repeat",
+    "user_kv_repeat_source",
 )
 STAGE_FIELDS = (
     "dispatch_id",
@@ -291,6 +294,21 @@ def _validate_user_kv_repeat(m: GRStageMetadata) -> None:
         or m.user_kv_cached_tokens <= 0
     ):
         raise ValueError("GR user KV repeat requires a managed hit with positive cached tokens")
+    source = m.user_kv_repeat_source
+    if m.user_kv_repeat != (source is not None):
+        raise ValueError("inconsistent GR user KV repeat source")
+    if source is not None and (
+        type(source) is not tuple
+        or len(source) != 3
+        or type(source[0]) is not int
+        or source[0] <= 0
+        or type(source[1]) is not int
+        or type(source[2]) is not int
+        or source[2] < 0
+        or m.user_kv_cached_tokens is None
+        or source[1] < m.user_kv_cached_tokens
+    ):
+        raise ValueError("invalid GR user KV repeat source")
 
 
 def validate_dispatch_session(

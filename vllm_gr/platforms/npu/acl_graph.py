@@ -268,6 +268,24 @@ class AscendGraphManager:
         # ScatterPaKvCache requires unique, nonnegative slots. Extra pages
         # are private to graph padding and never visible to the scheduler.
         self.extra_blocks = (max(self.buckets) + 127) // 128 + self.max_batch if self.buckets else 0
+        from .repeat_delta import RepeatDeltas
+
+        budget = gr.user_kv.repeat_delta_budget_mib * 1024**2
+        delta_pages = 0
+        if budget:
+            delta_pages = max(
+                (
+                    (full - query) // 128
+                    for full, query in gr.user_kv.repeat_prefill_shapes
+                    if full in self.buckets
+                    and query in self.buckets
+                    and full <= self.max_kvlen
+                    and (full - query) % 128 == 0
+                ),
+                default=0,
+            )
+        self.repeat_deltas = RepeatDeltas(budget, self.extra_blocks, delta_pages)
+        self.extra_blocks += delta_pages
         self.decode = {}
         self.prefill = {}
         self.repeat_shapes: set[tuple[int, int]] = set()
@@ -331,6 +349,7 @@ class AscendGraphManager:
             "cols": self.cols,
             "extra_blocks": self.extra_blocks,
             "repeat_prefill_shapes": sorted(self.gr.user_kv.repeat_prefill_shapes),
+            "repeat_delta_budget": self.repeat_deltas.budget if self.repeat_deltas.pages else 0,
             "options": self.options,
         }
 
@@ -370,6 +389,7 @@ class AscendGraphManager:
         )
         # Decode-only profiling needs a dummy page, but persistent KV does not.
         scratch = self.extra_blocks * group.page_size_bytes
+        scratch += self.repeat_deltas.reserved_bytes(first.spec.page_size_bytes, len(configs))
         layers = self.runner.vllm_config.compilation_config.static_forward_context
         # Keep temporary bindings alive until close() has synchronized the device.
         restore = self._profile_cache_restore = ExitStack()
@@ -405,6 +425,7 @@ class AscendGraphManager:
             raise RuntimeError("Ascend graph capture requires persistent KV")
         with _cleanup_on_graph_error(self.close):
             self._capture_graphs()
+            self.repeat_deltas.warmup(self.runner.kv_cache)
         self.captured = True
         return bool(self.decode or self.prefill or self.piecewise)
 
@@ -522,7 +543,7 @@ class AscendGraphManager:
         serving = torch.npu.current_stream()
         self.capture_stream.wait_stream(serving)
         with torch.npu.stream(self.capture_stream):
-            self._warm_capture(forward)
+            self.repeat_deltas.warm_with_model(self.runner.kv_cache, self._warm_capture, forward)
             self.capture_stream.synchronize()
             entry.graph = torch.npu.NPUGraph()
             super_kernel = self.options.get("enable_super_kernel", False)
@@ -876,6 +897,8 @@ class AscendGraphManager:
             "prefill_shapes": prefill_shapes,
             "gr_prefill_captures": sorted(tnd_bounds),
             "user_kv_repeat_shapes": sorted(self.repeat_shapes),
+            "user_kv_delta": self.repeat_deltas.status(),
+            "user_kv_delta_enabled": bool(self.repeat_deltas.pages),
             "user_kv_repeat_buckets": sorted(
                 (full, query, rows) for (full, query), rows in self.repeat_buckets.items()
             ),
@@ -929,6 +952,7 @@ class AscendGraphManager:
             self.repeat_shapes.clear()
             self.repeat_groups.clear()
             self.repeat_buckets.clear()
+            self.repeat_deltas.clear()
             self.pool = self.capture_stream = self.update_stream = None
             self.captured = False
             self._static_kernel_initialized = False

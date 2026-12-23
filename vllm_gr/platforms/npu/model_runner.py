@@ -584,6 +584,7 @@ class AscendModelRunner:
         prepare_prefix_table=None,
         user_kv_prefill: tuple[int, int] | None = None,
         user_kv_repeat: bool = False,
+        user_kv_repeat_source: tuple[int, int, int] | None = None,
     ) -> EagerStepOutput:
         """Execute the full native logical frame and return one logits row/request.
 
@@ -624,6 +625,41 @@ class AscendModelRunner:
         if not batch.req_ids:
             self.requests = states
             return EagerStepOutput((), None)
+        original_rows = batch.block_tables
+        private = ()
+        pending_delta = None
+        fill = None
+        if user_kv_repeat and user_kv_repeat_source is not None and user_kv_prefill is not None:
+            cached, full = user_kv_prefill
+            source = user_kv_repeat_source[1]
+            if source != full:
+                graphs = self.graph_manager
+                if graphs is None:
+                    raise UserKVGraphReplayRejected("Missing repeat graph manager")
+                group = graphs.repeat_groups.get((full, full - cached))
+                origin = graphs.repeat_groups.get((source, source - cached))
+                if group is None or origin is None:
+                    raise UserKVGraphReplayRejected("Unqualified repeat history shape")
+                if origin != group:
+                    if len(scheduler_output.scheduled_new_reqs) != 1:
+                        raise UserKVGraphReplayRejected("A correction requires one new request")
+                    deltas = graphs.repeat_deltas
+                    batch, private, pending_delta = deltas.prepare(
+                        cache,
+                        batch,
+                        scheduler_output.scheduled_new_reqs[0],
+                        user_kv_repeat_source,
+                        group,
+                        cached,
+                    )
+                    user_kv_repeat = pending_delta is None
+                    if (
+                        pending_delta is not None
+                        and cache.device.type == "npu"
+                        and self.beam_execution is not None
+                    ):
+                        fill = deltas.stage(cache, pending_delta)
+                        self.beam_execution.pending_fill = fill
         max_blocks = max(map(len, batch.block_tables))
         block_table = torch.tensor(
             [row + (0,) * (max_blocks - len(row)) for row in batch.block_tables],
@@ -633,7 +669,10 @@ class AscendModelRunner:
         if prepare_prefix_table is not None:
             # The native Prefill table is already uploaded and maps the same
             # complete prompt pages that the following Beam Decode consumes.
-            prepare_prefix_table(batch.req_ids, batch.block_tables, block_table)
+            if private:
+                prepare_prefix_table(batch.req_ids, original_rows, block_table, private)
+            else:
+                prepare_prefix_table(batch.req_ids, original_rows, block_table)
         slots = self._upload_ints(batch.slot_mapping, torch.int32)
         metadata = AscendMetadataBuilder.build_native(
             batch.query_start_loc, batch.seq_lens, block_table, slots, self._mask()
@@ -658,6 +697,10 @@ class AscendModelRunner:
             logits_projection=logits_projection,
             user_kv_prefill_tokens=user_kv_prefill_tokens,
         )
+        if fill is not None:
+            fill.start()
+        elif pending_delta is not None:
+            deltas.remember(cache, pending_delta)
         self.requests = states
         return EagerStepOutput(req_ids, logits)
 

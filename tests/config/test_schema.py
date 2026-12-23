@@ -160,6 +160,48 @@ def test_repeat_prefill_shapes_require_enabled_user_kv() -> None:
         validation.validate_user_kv({"repeat_prefill_shapes": [[256, 128]]})
 
 
+def test_repeat_delta_budget_round_trip_and_explicit_disable() -> None:
+    settings = {
+        "enabled": True,
+        "namespace": "test",
+        "max_users": 2,
+        "max_blocks": 16,
+        "repeat_prefill_shapes": [[1088, 64], [1120, 96]],
+    }
+    document = {"gr": {"user_kv": settings}}
+    defaults, _, _ = resolve_startup_config(document)
+    assert defaults.user_kv.repeat_delta_budget_mib == 0
+    config, _, _ = resolve_startup_config(document, {"user_kv": {"repeat_delta_budget_mib": 64}})
+    assert config.user_kv.repeat_delta_budget_mib == 64
+    driver = SimpleNamespace(additional_config={})
+    config.write_to_vllm_config(driver)
+    snapshot = driver.additional_config
+    assert snapshot["vllm_gr"]["gr"]["user_kv"]["repeat_delta_budget_mib"] == 64
+    assert (
+        GRConfig.from_vllm_config(SimpleNamespace(additional_config=snapshot)).user_kv
+        == config.user_kv
+    )
+
+    inherited = {"gr": {"user_kv": {**settings, "repeat_delta_budget_mib": 64}}}
+    disabled, _, _ = resolve_startup_config(inherited, {"user_kv": {"repeat_delta_budget_mib": 0}})
+    assert disabled.user_kv == defaults.user_kv
+    with pytest.raises(ValueError, match="repeat_delta_budget_mib"):
+        resolve_startup_config(inherited, {"user_kv": {"repeat_prefill_shapes": []}})
+
+
+@pytest.mark.parametrize("budget", [None, False, True, -1, 2.0, "64"])  # type: ignore[misc]
+def test_repeat_delta_budget_rejects_invalid_values(budget: object) -> None:
+    with pytest.raises(ValueError, match="repeat_delta_budget_mib must be a nonnegative integer"):
+        validation.validate_user_kv({"repeat_delta_budget_mib": budget})
+
+
+def test_repeat_delta_budget_requires_enabled_user_kv_and_shapes() -> None:
+    settings = {"enabled": True, "namespace": "test", "max_users": 2, "max_blocks": 16}
+    for values in ({}, settings):
+        with pytest.raises(ValueError, match="repeat_delta_budget_mib requires"):
+            validation.validate_user_kv({**values, "repeat_delta_budget_mib": 1})
+
+
 def test_config_import_keeps_device_runtime_unloaded() -> None:
     subprocess.run(
         [

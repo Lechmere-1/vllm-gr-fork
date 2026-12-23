@@ -56,6 +56,8 @@ class UserKVConfig:
     max_blocks: int | None = None
     repeat_prefill_shapes: tuple[tuple[int, int], ...] = ()
     """Optional (full prompt tokens, uncached query tokens) pairs for repeated writes."""
+    repeat_delta_budget_mib: int = 0
+    """Engine-wide MiB limit for resident lossless prefix corrections on native Ascend."""
 
     def __post_init__(self) -> None:
         if type(self.enabled) is not bool:
@@ -84,6 +86,14 @@ class UserKVConfig:
         if len(set(shapes)) != len(shapes):
             raise ValueError(f"{key} must not contain duplicate pairs")
         object.__setattr__(self, "repeat_prefill_shapes", tuple(shapes))
+        budget = self.repeat_delta_budget_mib
+        if type(budget) is not int or budget < 0:
+            raise ValueError("gr.user_kv.repeat_delta_budget_mib must be a nonnegative integer")
+        if budget and (not self.enabled or not shapes):
+            raise ValueError(
+                "gr.user_kv.repeat_delta_budget_mib requires gr.user_kv.enabled "
+                "and a nonempty gr.user_kv.repeat_prefill_shapes"
+            )
 
 
 @dataclass(frozen=True, slots=True)

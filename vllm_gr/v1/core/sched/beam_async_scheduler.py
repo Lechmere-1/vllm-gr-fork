@@ -848,6 +848,16 @@ def attach_gr_stage_metadata(
         )
     kind = GRStageKind.PREFILL if stage_index == 0 else GRStageKind.DECODE
     user_kv = session.user_kv
+    repeat_source = user_kv.repeat_source if user_kv is not None else None
+    if (
+        user_kv is not None
+        and repeat_source is not None
+        and (
+            user_kv.prompt_length != native_requests[0].num_prompt_tokens
+            or not 0 < user_kv.computed_tokens <= repeat_source[1]
+        )
+    ):
+        raise RuntimeError("user_kv repeat source disagrees with the scheduled prompt")
     if user_kv is not None and kind is GRStageKind.PREFILL:
         if scheduler_output.num_scheduled_tokens[request_ids[0]] != (
             native_requests[0].num_prompt_tokens - user_kv.computed_tokens
@@ -913,11 +923,8 @@ def attach_gr_stage_metadata(
         num_prompt_tokens_by_request=prompt_tokens,
         user_kv_cached_tokens=user_kv.computed_tokens if user_kv is not None else None,
         user_kv_managed=user_kv is not None,
-        user_kv_repeat=(
-            user_kv is not None
-            and user_kv.ref.operation == "populate"
-            and user_kv.source is not None
-        ),
+        user_kv_repeat=repeat_source is not None,
+        user_kv_repeat_source=repeat_source,
     )
     session._dispatch_records[dispatch_id] = metadata
     session._next_dispatch_id += 1

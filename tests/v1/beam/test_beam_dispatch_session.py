@@ -94,14 +94,30 @@ def test_decode_stage_validates_against_the_stage_zero_record(cached_tokens: int
 
 
 def test_repeat_populate_is_bound_to_the_prefill_session() -> None:
-    first = replace(metadata(), user_kv_managed=True, user_kv_cached_tokens=4, user_kv_repeat=True)
+    def with_history(stage: int) -> GRStageMetadata:
+        return replace(
+            metadata(stage),
+            user_kv_managed=True,
+            user_kv_cached_tokens=4,
+            user_kv_repeat=True,
+            user_kv_repeat_source=(1, 6, 0),
+        )
+
+    first, decode = with_history(0), with_history(1)
     session = validate_dispatch_session(dispatch(first, count=3))
-    decode = replace(
-        metadata(1), user_kv_managed=True, user_kv_cached_tokens=4, user_kv_repeat=True
-    )
     assert validate_dispatch(dispatch(decode), previous=first, session=session) == (decode,)
     with pytest.raises(ValueError, match="logical Beam batch identity changed"):
-        validate_dispatch_step(dispatch(replace(decode, user_kv_repeat=False)), session)
+        validate_dispatch_step(
+            dispatch(replace(decode, user_kv_repeat=False, user_kv_repeat_source=None)), session
+        )
+    for source in ((2, 6, 0), (1, 7, 0), (1, 6, 1)):
+        changed = replace(decode, user_kv_repeat_source=source)
+        with pytest.raises(ValueError, match="logical Beam batch identity changed"):
+            validate_dispatch(dispatch(changed), previous=first, session=session)
+    with pytest.raises(ValueError, match="repeat source"):
+        validate_dispatch_session(dispatch(replace(first, user_kv_repeat=False), count=3))
+    with pytest.raises(ValueError, match="repeat source"):
+        validate_dispatch_step(dispatch(replace(decode, user_kv_repeat_source=None)), session)
     # Python equality alone would accept 1 == True and 4.0 == 4.
     with pytest.raises(ValueError, match="repeat flag"):
         validate_dispatch_step(dispatch(replace(decode, user_kv_repeat=1)), session)
@@ -119,6 +135,34 @@ def test_repeat_populate_requires_a_managed_cache_hit(cached_tokens: Any) -> Non
     )
     with pytest.raises(ValueError, match="positive cached tokens"):
         validate_dispatch_session(dispatch(first))
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "source",
+    [
+        None,
+        (0, 6, 0),
+        (-1, 6, 0),
+        (1, 3, 0),
+        (True, 6, 0),
+        (1, 6.0, 0),
+        (1, 6, -1),
+        (1, 6, True),
+        (1, 6),
+        [1, 6, 0],
+        "1:6",
+    ],
+)
+def test_repeat_source_rejects_invalid_identity(source: Any) -> None:
+    first = replace(
+        metadata(),
+        user_kv_managed=True,
+        user_kv_cached_tokens=4,
+        user_kv_repeat=True,
+        user_kv_repeat_source=source,
+    )
+    with pytest.raises(ValueError, match="repeat source"):
+        validate_dispatch_session(dispatch(first, count=3))
 
 
 def test_step_rejects_a_record_from_another_logical_batch() -> None:

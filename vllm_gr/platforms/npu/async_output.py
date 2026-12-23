@@ -127,6 +127,7 @@ class AscendAsyncBeamOutput(AsyncModelRunnerOutput):
 
     def __init__(self, owner, output, metadata, request_ids, steps, source, payload, event):
         self.owner = owner
+        self.terminal_success = False
         self.metadata = metadata
         self.request_ids = request_ids
         self.steps = steps
@@ -162,6 +163,7 @@ class AscendAsyncBeamOutput(AsyncModelRunnerOutput):
                     terminal = format_terminal(
                         self._payload, self.metadata, self.request_ids, self.steps
                     )
+                    self.terminal_success = terminal.failure is None
                 finally:
                     # The copy event fences serving-stream work and D2H. Even
                     # a host conversion failure can release the device owner.

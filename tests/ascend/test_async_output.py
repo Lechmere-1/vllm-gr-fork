@@ -201,6 +201,69 @@ def test_host_conversion_failure_still_fences_owner(monkeypatch: pytest.MonkeyPa
     assert pending._source is None
 
 
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "outcome", ["success", "format_error", "no_valid_beams"]
+)
+def test_pending_fill_publishes_only_after_terminal_success(
+    monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    from vllm_gr.platforms.npu import async_output
+
+    execution, sync = _execution("cpu")
+    events: list[str] = []
+    execution.pending_fill = SimpleNamespace(
+        finish=lambda: events.append("finish"),
+        publish=lambda: events.append("publish"),
+    )
+    monkeypatch.setattr(
+        execution,
+        "_copy_terminal",
+        lambda packed: (
+            packed.clone(),
+            SimpleNamespace(synchronize=lambda: events.append("event")),
+        ),
+    )
+    output, *_ = _enqueue(execution)
+    assert events == ["finish"]
+    release = execution._release_after_fence
+
+    def checked_release() -> None:
+        assert execution._terminal_pending is output
+        release()
+
+    monkeypatch.setattr(execution, "_release_after_fence", checked_release)
+    if outcome == "format_error":
+
+        def fail(*args: Any) -> None:
+            raise ValueError("format failed")
+
+        monkeypatch.setattr(async_output, "format_terminal", fail)
+        with pytest.raises(ValueError, match="format failed"):
+            output.get_output()
+        assert events == ["finish", "event"]
+    elif outcome == "no_valid_beams":
+        output._payload[..., -1].zero_()
+        output.get_output()
+        assert not output.terminal_success and events == ["finish", "event"]
+    else:
+        output.get_output()
+        output.get_output()
+        assert events == ["finish", "event", "publish"]
+    assert execution._terminal_pending is None
+    assert execution.pending_fill is None and not sync
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+def test_retirement_fences_and_discards_incomplete_fill() -> None:
+    execution, sync = _execution("cpu")
+    execution.pending_fill = object()
+    execution._release()
+    assert sync == [True] and execution.pending_fill is None
+
+
 @pytest.mark.l2  # type: ignore[misc]
 @pytest.mark.npu_test  # type: ignore[misc]
 def test_real_npu_pinned_copy_event_and_slot_reuse() -> None:

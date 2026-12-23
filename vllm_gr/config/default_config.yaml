@@ -55,6 +55,7 @@ gr:
     max_users: null
     max_blocks: null
     repeat_prefill_shapes: []             # Optional [full prompt tokens, uncached query tokens] pairs.
+    repeat_delta_budget_mib: 0            # Native Ascend resident correction budget across users. 0 disables corrections.
   # Exact prompt counts per Beam request on every backend, including eager mode.
   # Lists replace defaults. To also accept five prompts, set [1, 2, 4, 5].
   # Use strictly increasing integers in 1..8. Include partial final batches
