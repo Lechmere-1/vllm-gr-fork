@@ -9,6 +9,7 @@ import os
 from collections.abc import Mapping
 from ctypes import c_float
 from dataclasses import replace
+from typing import Any
 
 import torch
 
@@ -82,6 +83,7 @@ class AscendGRPlatform(GRPlatform, AscendPlatform):
     requires_custom_beam_attention = True
     supports_unconstrained = True
     supports_dynamic_width = True
+    supports_sid_exclusions = True
     supports_sid_stage_vocab = True
     supports_online_trie_reload = True
 
@@ -156,8 +158,22 @@ class AscendGRPlatform(GRPlatform, AscendPlatform):
 
     def get_beam_limits(self, config):
         heads, size = self.beam_kv_geometry(config)
+        limits = super().get_beam_limits(config)
+        # Only advertise support when the shared Beam API carries the opt-in.
+        if getattr(limits, "supports_sid_exclusions", False):
+            gr = GRConfig.from_vllm_config(config)
+            table = runtime_constraint_table(gr)
+            if (
+                not getattr(gr, "enable_sid_exclusions", False)
+                or table is None
+                or not table.enabled
+                or gr.beam_max_decode_steps < 3
+            ):
+                # The optional field is absent on pre-exclusion BeamLimits.
+                overrides: dict[str, Any] = {"supports_sid_exclusions": False}
+                limits = replace(limits, **overrides)
         return replace(
-            super().get_beam_limits(config),
+            limits,
             runner_generation="v2",
             retain_candidate_widths=True,
             max_decode_rows=config.scheduler_config.max_num_batched_tokens,

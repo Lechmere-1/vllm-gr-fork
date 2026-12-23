@@ -32,6 +32,7 @@ def _enqueue(
     generation: int = 1,
     offset: int = 0,
     include_parents: bool = True,
+    emptied: bool | None = None,
 ) -> tuple[Any, torch.Tensor, torch.Tensor, torch.Tensor]:
     from vllm_gr.platforms.npu.beam_state import BeamState
     from vllm_gr.v1.beam.batch_contracts import BeamOutputOptions
@@ -48,6 +49,8 @@ def _enqueue(
     )
     valid = torch.ones((1, width), dtype=torch.bool)
     valid[0, -1] = False
+    if emptied is not None:
+        valid.zero_()
     device = execution.runner.device
     execution.session = SimpleNamespace(session_id=name)
     execution.owner_generation = generation
@@ -67,7 +70,8 @@ def _enqueue(
         output_options=BeamOutputOptions(width, False, True, include_parents),
     )
     view = SimpleNamespace(request_ids=(name,))
-    output = execution._terminal(metadata, view, GRModelRunnerOutput.logical((name,)))
+    status = None if emptied is None else torch.tensor([emptied], device=device)
+    output = execution._terminal(metadata, view, GRModelRunnerOutput.logical((name,)), status)
     return output, tokens[0, :-1], scores[0, :-1], parents[0, :-1]
 
 
@@ -243,3 +247,53 @@ def test_logical_output_preserves_request_rows() -> None:
     rejected = GRModelRunnerOutput.logical(output.req_ids, rejected=True)
     assert rejected.sampled_token_ids == [[], []]
     assert GRModelRunnerOutput.logical().sampled_token_ids == []
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+def test_empty_excluded_prompt_is_distinct_from_no_valid_beams() -> None:
+    from vllm_gr.platforms.npu.async_output import format_terminal
+    from vllm_gr.v1.beam.batch_contracts import BeamOutputOptions
+
+    metadata = SimpleNamespace(
+        session_id="two-prompts",
+        output_options=BeamOutputOptions(1, False, True, False),
+        beam_params=SimpleNamespace(ignore_stop_tokens=True),
+    )
+    payload = torch.zeros((2, 1, 5), dtype=torch.int32)
+    payload[0, 0, -1] = 1
+    args = (payload, metadata, ("a", "b"), 3)
+    payload[1, 0, -1] = -1
+    failure = format_terminal(*args).failure
+    assert failure.code == "excluded_sids_emptied_prompt"
+    assert failure.item_index == 1 and "prompt 1" in failure.message
+    payload[1, 0, -1] = 0
+    assert format_terminal(*args).failure.code == "no_valid_beams"
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+@pytest.mark.parametrize("emptied", [True, False])  # type: ignore[misc]
+def test_empty_prompt_releases_session_exclusions(
+    monkeypatch: pytest.MonkeyPatch, emptied: bool
+) -> None:
+    from vllm_gr.platforms.npu.sid_exclusions import SidExclusions
+
+    execution, _ = _execution("cpu")
+    monkeypatch.setattr(
+        execution,
+        "_copy_terminal",
+        lambda packed: (packed.clone(), SimpleNamespace(synchronize=lambda: None)),
+    )
+    key = torch.zeros((1, 1), dtype=torch.long)
+    execution._exclusions = SidExclusions(key, key, (1,))
+    pending, *_ = _enqueue(execution, emptied=emptied)
+    receipt = pending.get_output().gr_worker_results["batch"]
+    assert receipt.terminal_result.failure.code == (
+        "excluded_sids_emptied_prompt" if emptied else "no_valid_beams"
+    )
+    assert receipt.resources_released and execution._exclusions is None
+    execution.assert_drained()
+    following, *expected = _enqueue(execution, name="next", generation=2)
+    _assert_output(following.get_output(), "next", expected)
+    execution.assert_drained()

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
+from itertools import groupby
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -33,6 +34,8 @@ from vllm_gr.constraints.backend import (
 from vllm_gr.constraints.layout.csr3 import csr3_table_set
 from vllm_gr.constraints.readiness import readiness_cases, run_device_readiness
 from vllm_gr.constraints.table import CONSTRAINT_TABLE_TENSOR_NAMES, ConstraintTable
+
+from .sid_exclusions import SidExclusions
 
 if TYPE_CHECKING:
     from .ops.candidate_topk import CandidateWorkspace
@@ -394,10 +397,19 @@ class AscendConstraintBackend:
             device_bytes += tensor.numel() * tensor.element_size()
             return tensor
 
-        self._root_tables = tuple(
-            tuple(upload(array) for array in npu_trie_arrays(table, root))
-            for root in range(table.metadata.trie_count)
-        )
+        # An unused Trie with a high degree must never trigger refill work.
+        degrees = []
+        tables = []
+        for root in range(table.metadata.trie_count):
+            arrays = npu_trie_arrays(table, root)
+            degrees.append(
+                table.metadata.max_prefix2_degree
+                if table.metadata.trie_count == 1
+                else int(np.diff(arrays[4]).max(initial=0))
+            )
+            tables.append(tuple(upload(array) for array in arrays))
+        self._root_degrees = tuple(degrees)
+        self._root_tables = tuple(tables)
 
         # The shared loader has no runner-specific plan options. Defer
         # compact-table preparation until the pre-publication runner hook.
@@ -582,6 +594,148 @@ class AscendConstraintBackend:
             torch.cat([part.valid_mask for part in parts], dim=0),
         )
 
+    def profile_exclusions(
+        self, logits: torch.Tensor, metadata: ConstraintMetadata, batch: int
+    ) -> None:
+        """Exercise the largest active root and the widest possible refill."""
+        from vllm_gr import config
+
+        rows = logits.shape[0]
+        limit = getattr(config, "MAX_EXCLUDED_SIDS_PER_PROMPT", 4096)
+        # Reserve the full list budget even when the token budget is not
+        # divisible by the maximum batch. Dummy rows have no real matches.
+        count = batch if rows % batch == 0 else 1
+        data = logits.new_full((2, batch, limit), -1, dtype=torch.int64)
+        exclusions = SidExclusions(data[0, :count], data[1, :count].flatten(), (limit,) * count)
+        root = self._root_degrees.index(max(self._root_degrees))
+        degree = self._root_degrees[root]
+        parents = logits.new_zeros(rows, dtype=torch.float32)
+        widths = [metadata.top_k]
+        if 1 < degree <= metadata.top_k:
+            widths.append(degree - 1)
+        for k in widths:
+            self.select_excluding(
+                logits,
+                replace(metadata, current_step=2, top_k=k),
+                (root,) * rows,
+                exclusions,
+                parents,
+            )
+
+    def select_excluding(
+        self,
+        logits: torch.Tensor,
+        metadata: ConstraintMetadata,
+        roots: tuple[int, ...],
+        exclusions: SidExclusions,
+        parent_scores: torch.Tensor,
+    ) -> tuple[ConstraintOutput, torch.Tensor]:
+        """Preserve xLLM scores and report actual loss of viable paths per prompt."""
+        if metadata.current_step != 2:
+            raise ValueError("excluded_sids requires the final step of a three-token SID")
+        original = self.select_for_rows(logits, metadata, roots)
+        groups = exclusions.lookup(metadata.prefix_token_ids)
+        batch, width = groups.shape
+        removed = original.valid_mask & exclusions.matches(groups, original.token_ids)
+        keep = original.valid_mask & ~removed
+        tokens = torch.where(keep, original.token_ids, 0)
+        scores = torch.where(keep, original.logprobs, -torch.inf)
+        parents = parent_scores.reshape(-1, 1)
+        lost = removed & torch.isfinite(parents + original.logprobs)
+        result = ConstraintOutput(tokens, scores, keep)
+        # Batch adjacent prompts from the same Trie into a single refill.
+        # All physical rows of a prompt use the same host-selected root.
+        begin = 0
+        for root, run in groupby(roots[::width]):
+            end = begin + sum(1 for _ in run)
+            counts = exclusions.prefix_counts[begin:end]
+            start, stop = begin * width, end * width
+            begin = end
+            if self._root_degrees[root] <= metadata.top_k or not any(counts):
+                continue
+            # A live prefix occurs at most once per prompt. Bound work by the
+            # number of listed prefixes and compact matches entirely on device.
+            # Unfilled lanes stay masked. Using nonzero() to shrink them
+            # further would force a host synchronization for the output size.
+            capacity = sum(min(count, width) for count in counts)
+            hit = lost[start:stop].any(dim=1)
+            ranks = hit.long().cumsum(0) - 1
+            rows = torch.arange(start, stop, device=logits.device)
+            slots = rows.new_full((capacity + 1,), logits.shape[0])
+            slots.scatter_(0, torch.where(hit, ranks, capacity), rows)
+            refill = self._refill(logits, metadata, root, exclusions, groups, slots[:-1], original)
+            restore = ranks.clamp_min(0)
+            for dst, src in (
+                (tokens, refill.token_ids),
+                (scores, refill.logprobs),
+                (keep, refill.valid_mask),
+            ):
+                target = dst[start:stop]
+                target.copy_(torch.where(hit[:, None], src[restore], target))
+        before = lost.view(batch, -1).any(dim=1)
+        after = keep & torch.isfinite(parents + scores)
+        return result, before & ~after.view(batch, -1).any(dim=1)
+
+    def _refill(
+        self,
+        logits: torch.Tensor,
+        metadata: ConstraintMetadata,
+        root: int,
+        exclusions: SidExclusions,
+        groups: torch.Tensor,
+        rows: torch.Tensor,
+        original: ConstraintOutput,
+    ) -> ConstraintOutput:
+        """Rank only the selected root's legal children, before the local cutoff."""
+        _, _, _, keys, offsets, children = self._root_tables[root]
+        live = rows < logits.shape[0]
+        selected = rows.clamp_max(logits.shape[0] - 1)
+        a, b = metadata.prefix_token_ids[selected, :2].long().unbind(1)
+        pair = a * self.info.table_metadata.vocab_size + b
+        pos = torch.searchsorted(keys, pair).clamp_max(keys.numel() - 1)
+        degree = self._root_degrees[root]
+        cols = torch.arange(degree, device=logits.device)
+        index = offsets[pos, None] + cols
+        legal = live[:, None] & (index < offsets[pos + 1, None])
+        index.clamp_max_(children.numel() - 1)
+        ids = children[index]
+        banned = exclusions.matches(groups.flatten()[selected], ids)
+        # Compact and full CSR have identical edge order. Use global IDs for
+        # exclusion matching and projection-local IDs only for the logits read.
+        compact = self._active_stage_vocab(logits)
+        local = ids if compact is None else compact.trie_tables[root][5][index]
+        raw = logits[selected[:, None], local.long()].float()
+        values, order = raw.masked_fill(~legal | banned, -torch.inf).topk(metadata.top_k, dim=1)
+
+        # CSR children are sorted. Map original winners to legal child slots
+        # instead of allocating a [rows, vocab] inverse map.
+        old = original.token_ids[selected]
+        positions = torch.searchsorted(ids.masked_fill(~legal, torch.iinfo(ids.dtype).max), old)
+        positions = torch.where(original.valid_mask[selected], positions, degree)
+        ranks = torch.arange(metadata.top_k, device=logits.device, dtype=torch.int32)
+        source = ranks.new_full((rows.numel(), degree + 1), -1)
+        source.scatter_(1, positions, ranks.expand_as(old))
+        rank = source.gather(1, order)
+        old_scores = original.logprobs[selected]
+        reused = old_scores.gather(1, rank.clamp_min(0).long())
+        best = raw.gather(1, positions[:, :1].clamp_max(degree - 1))
+        temp = metadata.temperatures.float().reshape(-1, 1)
+        if temp.numel() != 1:
+            temp = temp[selected]
+        # Divide first for T > 1: subtracting opposite FP32 extrema first
+        # can overflow even when the temperature-scaled difference is finite.
+        large = temp.clamp_min(1.0)
+        small = torch.where(temp > 0, temp.clamp_max(1.0), 1.0)
+        delta = values / large - best / large
+        added = old_scores[:, :1] + torch.where(delta == 0, 0.0, delta / small)
+        scores = torch.where(rank >= 0, reused, added)
+        valid = torch.isfinite(values) & torch.isfinite(scores)
+        return ConstraintOutput(
+            torch.where(valid, ids.gather(1, order), 0),
+            torch.where(valid, scores, -torch.inf),
+            valid,
+        )
+
     def select_for_rows(
         self, logits: torch.Tensor, metadata: ConstraintMetadata, trie_ids: tuple[int, ...]
     ) -> ConstraintOutput:
@@ -651,6 +805,7 @@ class AscendConstraintBackend:
             self._stage_projection.close()
             self._stage_projection = None
         self._root_tables = ()
+        self._root_degrees = ()
         self._build_stage_vocab = None
         self._stage_vocab = None
         self._op = None

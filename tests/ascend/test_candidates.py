@@ -238,6 +238,14 @@ def test_constraint_profile_widens_full_decode_batch(compact: bool) -> None:
     if compact:
         expected.append(((16, 128), torch.float32))
     assert calls == expected
+    calls.clear()
+    runner.beam_workspace = SimpleNamespace(max_batch_size=2)
+    runner.beam_execution.gr_config = SimpleNamespace(
+        enable_sid_exclusions=True, beam_max_width=4, beam_candidate_width=None
+    )
+    _profile_constraint_selection(runner, backend)
+    # Normal selection, final masking and a narrower refill per projection.
+    assert calls == [shape for shape in expected for _ in range(3)]
     backend.close()
 
 
@@ -663,3 +671,194 @@ def test_constrained_topk_native_dispatch(monkeypatch: pytest.MonkeyPatch) -> No
             )
     finally:
         backend.close()
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+@pytest.mark.parametrize("compact", [True, False])  # type: ignore[misc]
+@pytest.mark.parametrize("k", [1, 4])  # type: ignore[misc]
+def test_exclusions_before_topk_keep_original_scores(compact: bool, k: int) -> None:
+    _check_sid_exclusions(compact, k, torch.device("cpu"))
+
+
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.npu_test  # type: ignore[misc]
+@pytest.mark.parametrize("compact", [True, False])  # type: ignore[misc]
+@pytest.mark.parametrize("k", [1, 4])  # type: ignore[misc]
+def test_real_sid_exclusions(compact: bool, k: int) -> None:
+    pytest.importorskip("torch_npu")
+    if not torch.npu.is_available():
+        pytest.skip("No usable Ascend NPU")
+    _check_sid_exclusions(compact, k, torch.device("npu:0"))
+
+
+def _check_sid_exclusions(compact: bool, k: int, device: torch.device) -> None:
+    from vllm_gr.platforms.npu.sid_exclusions import SidExclusions
+
+    backend = AscendConstraintBackend(
+        _table(),
+        device=device,
+        max_top_k=4,
+        max_rows=16,
+        dtype=torch.bfloat16,
+        op=_fused_candidate_set_op if device.type == "cpu" else None,
+    )
+    backend.prepare_stage_vocab(compact)
+    roots = (1, 1, 0, 0, 1, 1)
+    prefixes = torch.tensor(
+        [[11, 7, 0], [237, 399, 0], [11, 7, 0], [53, 137, 0], [11, 7, 0], [237, 399, 0]],
+        dtype=torch.int32,
+    )
+    temps = torch.tensor([0.6, 0.6, 0.0, 0.0, 1.0, 1.0])
+    meta = ConstraintMetadata(prefixes.to(device), temps.to(device), 2, k)
+    logits = torch.zeros(6, 512, dtype=torch.bfloat16, device=device)
+    logits[:, 0] = 5
+    logits[:, 101] = 2
+    vocab = backend.stage_vocab
+    if vocab is not None:
+        ids = vocab.stage_token_ids[2]
+        logits = torch.nn.functional.pad(
+            logits.index_select(1, ids), (0, vocab.vocab_size - ids.numel())
+        )
+    snapshot = logits.clone()
+    first = SimpleNamespace(
+        excluded_sids=np.array([[11, 7, 0], [11, 7, 101], [237, 399, 499]], dtype=np.int32)
+    )
+    second = SimpleNamespace(
+        excluded_sids=np.array([[11, 7, 101], [11, 7, 351], [11, 8, 211]], dtype=np.int32)
+    )
+    empty = SimpleNamespace(excluded_sids=None)
+    assert SidExclusions.from_items([empty], logits.device) is None
+    lists = SidExclusions.from_items([first, second, empty], logits.device)
+    assert lists is not None
+    baseline = backend.select_for_rows(logits, meta, roots)
+    result, emptied = backend.select_excluding(
+        logits, meta, roots, lists, torch.zeros(3, 2, device=device)
+    )
+    assert not emptied.any()
+    assert result.valid_mask.sum(1).tolist() == [1, 0, 1, 1, min(2, k), 1]
+    assert result.token_ids.cpu()[result.valid_mask.cpu()].tolist() == [451, 211, 221, 0] + (
+        [451] if k > 1 else []
+    ) + [499]
+    selected = result.logprobs.cpu()[result.valid_mask.cpu()]
+    assert selected[0].item() == pytest.approx(
+        torch.tensor([5 / 0.6, 0.0]).log_softmax(0)[1].item(), abs=1e-6
+    )
+    assert selected[1].item() == pytest.approx(
+        torch.tensor([2.0, 0.0]).log_softmax(0)[1].item(), abs=1e-6
+    )
+    assert torch.isneginf(result.logprobs[~result.valid_mask]).all()
+    assert torch.equal(
+        result.logprobs[4:][result.valid_mask[4:]], baseline.logprobs[4:][baseline.valid_mask[4:]]
+    )
+    assert torch.equal(logits, snapshot)
+    backend.close()
+
+
+def _exclusions(device: torch.device, *lists: list[tuple[int, int, int]]) -> Any:
+    from vllm_gr.platforms.npu.sid_exclusions import SidExclusions
+
+    items = [
+        SimpleNamespace(excluded_sids=np.array(sids, dtype=np.int32) if sids else None)
+        for sids in lists
+    ]
+    index = SidExclusions.from_items(items, device)
+    assert index is not None
+    return index
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+def test_refill_is_bounded_by_listed_prefixes_and_active_root(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    device = torch.device("cpu")
+    backend = AscendConstraintBackend(
+        _table(), device=device, max_top_k=4, max_rows=128, op=_fused_candidate_set_op
+    )
+    logits = torch.zeros(128, 512)
+    logits[:, 101] = 1
+    parents = torch.zeros(2, 64)
+    prefixes = torch.tensor([[11, 6, 0]] * 128, dtype=torch.int32)
+    meta = ConstraintMetadata(prefixes, torch.ones(1), 2, 1)
+    ex = _exclusions(device, [(11, 7, 101)], [])
+    refill = Mock(wraps=backend._refill)
+    monkeypatch.setattr(backend, "_refill", refill)
+    # Root 2 has degree one. A wider unused Trie cannot force a second Top-K.
+    baseline = backend.select_for_rows(logits, meta, (2,) * 128)
+    result, emptied = backend.select_excluding(logits, meta, (2,) * 128, ex, parents)
+    refill.assert_not_called()
+    assert not emptied.any()
+    assert torch.equal(result.token_ids, baseline.token_ids)
+    assert torch.equal(result.logprobs, baseline.logprobs)
+
+    # One affected row, at a nonzero offset, in the first prompt only.
+    prefixes[42, 1] = prefixes[70, 1] = 7
+    result, emptied = backend.select_excluding(logits, meta, (0,) * 128, ex, parents)
+    refill.assert_called_once()
+    assert refill.call_args.args[-2].tolist() == [42]
+    assert result.token_ids[[42, 70], 0].tolist() == [211, 101]
+    assert not emptied.any()
+
+    refill.reset_mock()
+    ex = _exclusions(device, [(11, 7, 101)], [(11, 7, 101)])
+    result, emptied = backend.select_excluding(logits, meta, (0,) * 128, ex, parents)
+    refill.assert_called_once()
+    assert refill.call_args.args[-2].tolist() == [42, 70]
+    assert result.token_ids[[42, 70], 0].tolist() == [211, 211]
+    assert not emptied.any()
+    backend.close()
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+def test_refill_scales_before_subtracting_opposite_fp32_extremes() -> None:
+    device = torch.device("cpu")
+    backend = AscendConstraintBackend(
+        _table(), device=device, max_top_k=1, max_rows=4, op=_fused_candidate_set_op
+    )
+    prefix = torch.tensor([[11, 7, 0]], dtype=torch.int32)
+    meta = ConstraintMetadata(prefix, torch.tensor([4.0]), 2, 1)
+    logits = torch.zeros(1, 512)
+    logits[0, 101], logits[0, 211] = 3e38, -3e38
+    ex = _exclusions(device, [(11, 7, 101)])
+    result, emptied = backend.select_excluding(logits, meta, (0,), ex, torch.zeros(1, 1))
+    assert not emptied.item()
+    assert result.valid_mask.item() and result.token_ids.item() == 211
+    assert result.logprobs.item() == pytest.approx(-1.5e38, rel=1e-6)
+    backend.close()
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+def test_exhaustion_requires_a_matching_viable_path() -> None:
+    device = torch.device("cpu")
+    backend = AscendConstraintBackend(
+        _table(), device=device, max_top_k=2, max_rows=4, op=_fused_candidate_set_op
+    )
+    prefix = torch.tensor([[53, 137, 0], [53, 137, 0], [53, 137, 0], [0, 0, 0]], dtype=torch.int32)
+    meta = ConstraintMetadata(prefix, torch.ones(1), 2, 2)
+    logits = torch.zeros(4, 512)
+    banned = [(53, 137, 221)]
+    ex = _exclusions(device, banned, banned, [(53, 137, 222)], banned)
+    scores = torch.tensor([[0.0], [-torch.inf], [0.0], [0.0]])
+    result, emptied = backend.select_excluding(logits, meta, (0,) * 4, ex, scores)
+    assert emptied.tolist() == [True, False, False, False]
+    assert result.valid_mask.any(1).tolist() == [False, False, True, False]
+    backend.close()
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+def test_exclusions_keep_large_ids_and_padded_prompt_indices_separate() -> None:
+    large = 1 << 22
+    ex = _exclusions(
+        torch.device("cpu"),
+        [(0, 0, 0), (large, 0, 1), (large, 0, large)],
+        [],
+        [(large, 0, 2)],
+    )
+    prefixes = torch.tensor([[0, 0, 0], [large, 0, 0]] * 3, dtype=torch.int32)
+    ids = torch.tensor([[0, 1, 2, large]] * 6, dtype=torch.int32)
+    groups = ex.lookup(prefixes)
+    assert ex.matches(groups, ids).nonzero().tolist() == [[0, 0], [1, 1], [1, 3], [5, 2]]

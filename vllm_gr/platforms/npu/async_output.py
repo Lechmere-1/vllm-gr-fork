@@ -10,6 +10,7 @@ from threading import Lock
 import numpy as np
 from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 
+from vllm_gr.v1.beam import batch_contracts
 from vllm_gr.v1.beam.batch_contracts import (
     BEAM_BATCH_PROTOCOL_VERSION,
     BeamBatchFailure,
@@ -20,6 +21,9 @@ from vllm_gr.v1.beam.batch_contracts import (
     BeamSequenceColumns,
 )
 from vllm_gr.v1.beam.dispatch import GR_WORKER_RESULT_ATTR, GRWorkerResult
+
+# In-band terminal status alongside 0 (padding) and 1 (valid).
+EMPTIED_BY_EXCLUSIONS = -1
 
 
 def attach_stage_receipt(
@@ -64,6 +68,18 @@ def _format_stopped_rows(tokens, parents, scores, stop_ids, prompt_len, penalty,
     return tuple(outputs)
 
 
+def _empty_failure(i: int) -> BeamBatchFailure:
+    # Use the shared constructor when the public exclusion API is installed.
+    shared = getattr(batch_contracts, "emptied_prompt_failure", None)
+    if shared is not None:
+        return shared(i)
+    return BeamBatchFailure(
+        "excluded_sids_emptied_prompt",
+        f"excluded_sids removed every candidate of prompt {i} at SID step 2",
+        i,
+    )
+
+
 def format_terminal(payload, metadata, request_ids, steps):
     """Materialize owned terminal columns/rows after the D2H event completes."""
     options = metadata.output_options
@@ -75,14 +91,16 @@ def format_terminal(payload, metadata, request_ids, steps):
     packed = payload.numpy()
     items = []
     for i, rid in enumerate(request_ids):
-        rows = packed[i, packed[i, :, -1] != 0]
+        rows = packed[i, packed[i, :, -1] > 0]
         count = len(rows)
         if not count:
             return BeamBatchResult(
                 BEAM_BATCH_PROTOCOL_VERSION,
                 metadata.session_id,
                 None,
-                BeamBatchFailure("no_valid_beams", "No valid Beam candidates", i),
+                _empty_failure(i)
+                if packed[i, 0, -1] == EMPTIED_BY_EXCLUSIONS
+                else BeamBatchFailure("no_valid_beams", "No valid Beam candidates", i),
             )
         tokens = rows[:, :steps]
         parents = rows[:, steps : 2 * steps] if options.include_parent_beam_indices else None

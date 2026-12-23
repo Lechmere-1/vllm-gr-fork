@@ -29,7 +29,11 @@ from vllm_gr.v1.beam.execution_batch import BeamBatchExecutionView
 from vllm_gr.v1.worker.model_runner_contracts import UserKVGraphReplayRejected
 from vllm_gr.v1.worker.outputs import GRModelRunnerOutput
 
-from .async_output import AscendAsyncBeamOutput, attach_stage_receipt
+from .async_output import (
+    EMPTIED_BY_EXCLUSIONS,
+    AscendAsyncBeamOutput,
+    attach_stage_receipt,
+)
 from .attention import BeamDecodeMetadata
 from .beam_state import PackedSuffixKV, advance_beams
 from .candidates import (
@@ -44,6 +48,7 @@ from .ops.xllm_beam import (
     select_xllm_beams,
     supports_xllm_beam,
 )
+from .sid_exclusions import SidExclusions
 
 if TYPE_CHECKING:
     from vllm_gr.constraints.versioned_table import VersionedConstraintTable
@@ -130,6 +135,7 @@ class AscendBeamExecution:
         self._prompt_block_rows = ()
         self._decode_block_table: torch.Tensor | None = None
         self.trie_ids: tuple[int, ...] = ()
+        self._exclusions: SidExclusions | None = None
         self.request_ids: tuple[str, ...] = ()
         self.last_retirement = None
         self._failed = False
@@ -205,6 +211,14 @@ class AscendBeamExecution:
                 if self.constraint_backend is not None:
                     self._active_version, self._active_backend = self.constraint_backend.acquire()
                 self.trie_ids = tuple(item.trie_id for item in metadata.session_init.items)
+                if getattr(self.gr_config, "enable_sid_exclusions", False):
+                    self._exclusions = SidExclusions.from_items(
+                        metadata.session_init.items, self.runner.device
+                    )
+                    if self._exclusions is not None and (
+                        self._active_backend is None or metadata.beam_params.max_tokens != 3
+                    ):
+                        raise ValueError("excluded_sids requires three-token table mode")
                 self._prepare_session_inputs(metadata, view)
                 cached_tokens = metadata.user_kv_cached_tokens
                 result = self.runner.execute_step(
@@ -419,6 +433,7 @@ class AscendBeamExecution:
             )
         temperatures = self._temperatures
         assert logits is not None and temperatures is not None
+        emptied = None
         if self._active_backend is not None:
             prefixes = torch.zeros(
                 (view.num_execution_rows, 3), dtype=torch.int32, device=logits.device
@@ -427,13 +442,19 @@ class AscendBeamExecution:
                 prefixes[:, : metadata.stage_index].copy_(
                     self.beams.sequences.reshape(view.num_execution_rows, -1).to(torch.int32)
                 )
-            candidates = self._active_backend.select_for_rows(
-                logits.contiguous(),
-                ConstraintMetadata(
-                    prefixes, temperatures, metadata.stage_index, view.candidate_top_k
-                ),
-                view.expand_per_request(self.trie_ids),
+            selection = ConstraintMetadata(
+                prefixes, temperatures, metadata.stage_index, view.candidate_top_k
             )
+            roots = view.expand_per_request(self.trie_ids)
+            if metadata.stage_index == 2 and self._exclusions is not None:
+                assert self.beams is not None
+                candidates, emptied = self._active_backend.select_excluding(
+                    logits.contiguous(), selection, roots, self._exclusions, self.beams.scores
+                )
+            else:
+                candidates = self._active_backend.select_for_rows(
+                    logits.contiguous(), selection, roots
+                )
         elif self.sid_vocab is not None:
             candidates = select_sid_stage_candidates(
                 logits,
@@ -478,7 +499,7 @@ class AscendBeamExecution:
         self.previous = metadata
         output = GRModelRunnerOutput.logical(view.request_ids)
         if metadata.is_last_stage:
-            return self._terminal(metadata, view, output)
+            return self._terminal(metadata, view, output, emptied)
         if metadata.kind is GRStageKind.DECODE:
             assert metadata.decode_step is not None
             self._reorder_suffix(view, decision, metadata.decode_step)
@@ -498,7 +519,7 @@ class AscendBeamExecution:
         self.suffix.reorder_to(target, decision.parent_indices, self._suffix_scratch)
         self.suffix = target
 
-    def _pack_terminal(self, metadata):
+    def _pack_terminal(self, metadata, emptied=None):
         options = metadata.output_options
         assert self.beams is not None
         params = metadata.beam_params
@@ -516,7 +537,14 @@ class AscendBeamExecution:
             fields.append(result.parent_history.to(torch.int32))
         if options.include_cumulative_logprob or stop_aware:
             fields.append(result.scores.view(torch.int32).unsqueeze(-1))
-        fields.append(result.valid_mask.to(torch.int32).unsqueeze(-1))
+        # Preserve the one-copy payload: 1 = valid, 0 = padding, -1 = the
+        # prompt lost its last viable path to an exclusion.
+        status = result.valid_mask.to(torch.int32)
+        if emptied is not None:
+            status = torch.where(
+                emptied[:, None] & ~result.valid_mask, EMPTIED_BY_EXCLUSIONS, status
+            )
+        fields.append(status.unsqueeze(-1))
         return torch.cat(fields, dim=-1), result.steps
 
     def _copy_terminal(self, packed):
@@ -535,8 +563,8 @@ class AscendBeamExecution:
             event.record(stream)
         return self._terminal_host_buffer, event
 
-    def _terminal(self, metadata, view, output):
-        packed, steps = self._pack_terminal(metadata)
+    def _terminal(self, metadata, view, output, emptied=None):
+        packed, steps = self._pack_terminal(metadata, emptied)
         # Retain the source even if enqueue/event recording fails. Explicit
         # retirement then fences the failed stage before freeing its storage.
         self._terminal_source = packed
@@ -583,6 +611,7 @@ class AscendBeamExecution:
         self._prompt_block_rows = ()
         self._decode_block_table = None
         self.trie_ids = ()
+        self._exclusions = None
         version, self._active_version = self._active_version, None
         self._active_backend = None
         if version is not None:

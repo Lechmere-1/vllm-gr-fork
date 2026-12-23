@@ -93,6 +93,8 @@ def _profile_constraint_selection(runner, backend) -> None:
     for vocab, dtype in shapes:
         logits = torch.zeros((rows, vocab), dtype=dtype, device=runner.device)
         backend.select_for_rows(logits, metadata, (0,) * rows)
+        if getattr(runner.beam_execution.gr_config, "enable_sid_exclusions", False):
+            backend.profile_exclusions(logits, metadata, runner.beam_workspace.max_batch_size)
         del logits
 
 
