@@ -16,6 +16,7 @@ import torch
 
 from ..attention.kv_cache import PagedKVCache
 from ..graph.user_kv import AscendUserKVPrefill, supports_repeat_source
+from ..models import is_qwen2_causal_lm
 from .input_batch import (
     HostVector,
     RequestState,
@@ -143,12 +144,12 @@ class AscendModelRunner:
 
     def _validate_model(self) -> None:
         config = self.vllm_config.model_config
-        if (
+        if config.quantization is not None or (
             config.hf_config.model_type not in ("qwen3", "qwen3_moe")
-            or config.quantization is not None
+            and not is_qwen2_causal_lm(config)
         ):
             raise NotImplementedError(
-                "Ascend V2 currently supports unquantized Qwen3 Dense and MoE models"
+                "Ascend V2 supports unquantized Qwen2ForCausalLM, Qwen3 Dense and Qwen3 MoE"
             )
         if config.dtype not in (torch.float16, torch.bfloat16):
             raise ValueError("Ascend V2 requires an FP16 or BF16 model")

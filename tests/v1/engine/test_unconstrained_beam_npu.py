@@ -305,7 +305,9 @@ def test_remote_frontend_uses_admitted_kv_geometry_and_runner() -> None:
         additional_config={},
         device_config=SimpleNamespace(device="npu"),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=128),
-        model_config=SimpleNamespace(hf_config=SimpleNamespace(num_key_value_heads=2, head_dim=64)),
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(num_key_value_heads=2), get_head_size=lambda: 64
+        ),
     )
     GRConfig(
         constraint=ConstraintConfig(), beam_max_width=2, beam_max_decode_steps=5
