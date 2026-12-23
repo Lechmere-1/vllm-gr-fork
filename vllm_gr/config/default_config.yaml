@@ -17,7 +17,7 @@ gr:
   # Common: Beam search
   beam_width: [128, 128, 128]              # Retained beams per step, each in 1..1024; capacity is max(list).
                                            # Three entries mean three steps. [128, 64, 32] returns 32 by default.
-  beam_only: false                        # Native Ascend always admits only GR Beam requests.
+  beam_only: false                        # Native Ascend defaults to Beam-only outside offline thinking.
   candidate_width: [128, 128, 128]         # Candidates per parent per step, each in 1..1024; same length as beam_width.
                                            # First step: K[0] = W[0]. Later steps: W[i] <= W[i-1] * K[i].
                                            # CUDA and native Ascend V2 support W=[64,128,128], K=[64,64,64]

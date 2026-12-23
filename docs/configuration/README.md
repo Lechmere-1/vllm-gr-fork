@@ -9,11 +9,12 @@ the upstream vLLM defaults.
 For CUDA workloads, see the [GPU performance tuning guide](gpu_tuning.md)
 to choose settings and device-specific starting points.
 
-Native Ascend serves only GR Beam requests. It requires a configured Beam
-width and enforces `gr.beam_only: true` even if the setting is omitted or
-set to `false`. The scheduler rejects ordinary generation before dispatch
-to the worker. Other platforms default to `false` and can opt in to Beam-only
-admission by setting `gr.beam_only: true`.
+Native Ascend defaults to Beam-only admission and requires a configured Beam
+width in that mode. The [offline thinking example](../../examples/offline_inference/beam_search/README.md#optional-thinking-before-sid-generation)
+sets `additional_config={"ascend_gr": {"offline_thinking": True}}` for its
+engine only. This allows a full-vocabulary generation phase before Beam or
+on its own. An explicit `gr.beam_only: true` still prevents ordinary requests.
+Other platforms default to `false` and can opt in to Beam-only admission.
 
 ## Load and override a configuration
 

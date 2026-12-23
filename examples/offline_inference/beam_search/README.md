@@ -381,11 +381,29 @@ Choose either `--cot` or `--enable-thinking` with a checkpoint that
 supports thinking. The combined mode also requires dedicated `<think>` and `</think>`
 tokenizer tokens and a compatible SID catalog.
 
-#### CUDA setup and commands
+#### Native Ascend
 
-Native Ascend supports direct Beam Search only. Both thinking modes require
-ordinary generation. Run these examples in the CUDA environment with a
-checkpoint that supports thinking.
+Use a single NPU with a supported Qwen3 checkpoint and its own SID catalog.
+For example, after following the Ascend installation guide:
+
+```bash
+python examples/offline_inference/beam_search/offline_beam_search.py \
+  --model "$MODEL" --constraint-backend npu --execution eager \
+  --prompt "$PROMPT" --catalog "$CATALOG" --batch-size 1 --beam-width 8 \
+  --cot --cot-max-tokens 1024 --max-model-len 4096 --temperature 0
+```
+
+For thinking alone, replace `--cot --cot-max-tokens 1024` with
+`--enable-thinking --max-tokens 1024` and omit the catalog. Thinking runs
+eagerly using the full vocabulary. Greedy selection runs on the NPU.
+Nonzero temperature uses host sampling with top-k, top-p and a per-request
+seed. This offline path requires complete prompts and single-token Decode.
+It does not implement speculative decoding, structured output or logprobs.
+With `--execution graph`, the SID phase uses the usual Beam graph policy.
+The two phases share model weights and exchange token IDs. The SID phase
+starts a fresh Prefill. Direct Beam remains the default.
+
+#### CUDA setup and commands
 
 ```bash
 MODEL=/absolute/path/to/OneRec_Qwen3_1.7B

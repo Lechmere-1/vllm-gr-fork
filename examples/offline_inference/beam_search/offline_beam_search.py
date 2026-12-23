@@ -147,8 +147,6 @@ def parse_args(*, quickstart: bool = False) -> argparse.Namespace:
     args = parser.parse_args()
     if args.cot and args.enable_thinking:
         parser.error("--cot and --enable-thinking are separate modes; choose one")
-    if args.constraint_backend == "npu" and (args.enable_thinking or args.cot):
-        parser.error("Native Ascend supports Beam Search only, without --enable-thinking or --cot")
     if args.cot and args.cot_max_tokens <= 0:
         parser.error("--cot-max-tokens must be positive")
     if args.cot and args.catalog is None:
@@ -213,6 +211,8 @@ def onerec_engine_kwargs(args: argparse.Namespace) -> dict[str, Any]:
     kwargs: dict[str, Any] = {}
     if args.constraint_backend == "cuda":
         kwargs["compilation_config"] = {"ir_enable_torch_wrap": False}
+    elif getattr(args, "cot", False) or getattr(args, "enable_thinking", False):
+        kwargs["additional_config"] = {"ascend_gr": {"offline_thinking": True}}
     if args.profile_dir is not None:
         profile_dir = args.profile_dir.resolve()
         profile_dir.mkdir(parents=True, exist_ok=True)

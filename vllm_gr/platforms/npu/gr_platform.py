@@ -32,11 +32,12 @@ def resolve_options(config, *, model=None):
     if isinstance(options, Mapping) and "stage_lm_head" in options:
         raise ValueError("ascend_gr.stage_lm_head has moved to gr.npu_stage_lm_head")
     if not isinstance(options, Mapping) or options.keys() - {
+        "offline_thinking",
         "enable_static_kernel",
         "enable_super_kernel",
     }:
         raise ValueError("Unknown Ascend GR backend option")
-    for key in ("enable_static_kernel", "enable_super_kernel"):
+    for key in ("enable_static_kernel", "enable_super_kernel", "offline_thinking"):
         if type(options.get(key, False)) is not bool:
             raise ValueError(f"Ascend {key} must be a boolean")
     # Schedules already validate W[0] == K[0]. Their maxima can differ.
@@ -84,6 +85,10 @@ class AscendGRPlatform(GRPlatform, AscendPlatform):
     supports_dynamic_width = True
     supports_sid_stage_vocab = True
     supports_online_trie_reload = True
+
+    def beam_only_for_engine(self, additional_config):
+        options = additional_config.get(OPTIONS_KEY, {})
+        return not (isinstance(options, Mapping) and options.get("offline_thinking") is True)
 
     def get_gr_worker_cls(self) -> str:
         return "vllm_gr.platforms.npu.worker.AscendWorker"

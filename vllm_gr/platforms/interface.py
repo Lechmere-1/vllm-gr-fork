@@ -63,6 +63,9 @@ class GRPlatform(Platform):
     supports_short_suffix_attention = False
     supports_online_trie_reload = False
 
+    def beam_only_for_engine(self, additional_config):
+        return self.requires_beam_only
+
     collect_attention_by_kind = staticmethod(collect_attention_by_kind)
 
     @staticmethod

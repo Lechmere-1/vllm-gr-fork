@@ -34,6 +34,19 @@ def _cli_args(tmp_path: Path) -> list[str]:
 
 @pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.cpu_test  # type: ignore[misc]
+@pytest.mark.parametrize("flag", ["--cot", "--enable-thinking"])  # type: ignore[misc]
+def test_npu_thinking_is_per_engine(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, flag: str
+) -> None:
+    monkeypatch.setattr(sys, "argv", _cli_args(tmp_path) + [flag])
+    options = example.onerec_engine_kwargs(example.parse_args())
+    assert options["additional_config"] == {"ascend_gr": {"offline_thinking": True}}
+    monkeypatch.setattr(sys, "argv", _cli_args(tmp_path))
+    assert "additional_config" not in example.onerec_engine_kwargs(example.parse_args())
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
 def test_npu_missing_catalog_explains_preparation_before_running(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -87,8 +100,8 @@ def test_missing_input_matching_catalog_reports_the_input(
         (["--result-width", "0"], "last-stage-width"),
         (["--constraint-backend", "cuda", "--dynamic-beam-widths", "8,4,2"], "NPU backend"),
         (["--constraint-backend", "cuda", "--result-width", "2"], "NPU backend"),
-        (["--enable-thinking"], "Beam Search only"),
-        (["--cot"], "Beam Search only"),
+        (["--enable-thinking", "--cot"], "separate modes"),
+        (["--cot", "--cot-max-tokens", "0"], "must be positive"),
     ],
 )
 def test_beam_cli_rejects_invalid_options(
@@ -108,7 +121,7 @@ def test_beam_cli_rejects_invalid_options(
 @pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.parametrize("steps", [1, 2])  # type: ignore[misc]
 @pytest.mark.parametrize(  # type: ignore[misc]
-    "backend,mode", [("npu", []), ("cuda", []), ("cuda", ["--cot"])]
+    "backend,mode", [("npu", []), ("npu", ["--cot"]), ("cuda", []), ("cuda", ["--cot"])]
 )
 def test_constrained_example_rejects_incomplete_sid_at_cli(
     monkeypatch: pytest.MonkeyPatch,

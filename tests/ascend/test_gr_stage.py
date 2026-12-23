@@ -208,6 +208,9 @@ def test_platform_limits_and_eager_stage_receipts(
         "vllm_gr.platforms.npu.attention.AscendAttentionBackend"
     )
     assert platform.requires_beam_only
+    assert platform.beam_only_for_engine({})
+    assert not platform.beam_only_for_engine({"ascend_gr": {"offline_thinking": True}})
+    assert platform.beam_only_for_engine({"ascend_gr": {"offline_thinking": False}})
 
     calls = []
     ops: Any = ModuleType("custom_ops_lib")
@@ -725,12 +728,13 @@ def test_ascend_options_are_native_namespaced(native: SimpleNamespace) -> None:
     config = SimpleNamespace(additional_config={})
     GRConfig(beam_max_width=4, beam_max_decode_steps=3).write_to_vllm_config(config)
     assert native.resolve_options(config) == {}
-    valid = {"enable_static_kernel": True, "enable_super_kernel": False}
+    valid = {"enable_static_kernel": True, "enable_super_kernel": False, "offline_thinking": True}
     config.additional_config["ascend_gr"] = valid
     assert native.resolve_options(config) == valid
     for options, message in (
         ({"sid_stage_vocab": True}, "Unknown Ascend"),
         ({"enable_static_kernel": 1}, "must be a boolean"),
+        ({"offline_thinking": 1}, "must be a boolean"),
         ({"stage_lm_head": False}, r"ascend_gr\.stage_lm_head has moved to gr\.npu_stage_lm_head"),
         ({"decode_graph_widths": [2, 4]}, "Unknown Ascend"),
         ({"bsnd_capture_specs": "128,1"}, "Unknown Ascend"),

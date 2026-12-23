@@ -252,8 +252,9 @@ and raises `RuntimeError`. The shared CUSTOM registry slot is never claimed,
 and non-worker processes keep the vendor platform untouched.
 
 On Ascend, a configured Beam width implies GR CUSTOM attention. The Worker
-selects `AscendAttentionBackend`. The scheduler rejects ordinary generation
-requests before they reach the Beam-only runner.
+selects `AscendAttentionBackend`. By default, the scheduler admits only Beam
+requests. The offline thinking example enables full-vocabulary generation
+for its own engine unless `gr.beam_only` is explicitly set to `true`.
 
 ## External platforms
 
