@@ -913,6 +913,11 @@ def attach_gr_stage_metadata(
         num_prompt_tokens_by_request=prompt_tokens,
         user_kv_cached_tokens=user_kv.computed_tokens if user_kv is not None else None,
         user_kv_managed=user_kv is not None,
+        user_kv_repeat=(
+            user_kv is not None
+            and user_kv.ref.operation == "populate"
+            and user_kv.source is not None
+        ),
     )
     session._dispatch_records[dispatch_id] = metadata
     session._next_dispatch_id += 1
@@ -1057,6 +1062,7 @@ def update_gr_from_output(
     if (
         user_kv is not None
         and user_kv.ref.operation == "populate"
+        and user_kv.source is None
         and metadata.kind is GRStageKind.PREFILL
         and produced == 1
         and (terminal_result is None or terminal_result.failure is None)

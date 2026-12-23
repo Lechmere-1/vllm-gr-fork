@@ -54,6 +54,7 @@ gr:
     namespace: null
     max_users: null
     max_blocks: null
+    repeat_prefill_shapes: []             # Optional [full prompt tokens, uncached query tokens] pairs.
   # Exact prompt counts per Beam request on every backend, including eager mode.
   # Lists replace defaults. To also accept five prompts, set [1, 2, 4, 5].
   # Use strictly increasing integers in 1..8. Include partial final batches

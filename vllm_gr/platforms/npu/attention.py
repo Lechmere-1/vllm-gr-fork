@@ -34,6 +34,7 @@ class AscendAttentionMetadata(AttentionMetadata):
     slot_mapping: torch.Tensor | None
     causal_mask: torch.Tensor | None = None
     graph_prefill: PrefillGraph | None = None
+    user_kv_repeat: bool = False
 
 
 @dataclass

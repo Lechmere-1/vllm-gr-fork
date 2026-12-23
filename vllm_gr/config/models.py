@@ -54,6 +54,8 @@ class UserKVConfig:
     namespace: str | None = None
     max_users: int | None = None
     max_blocks: int | None = None
+    repeat_prefill_shapes: tuple[tuple[int, int], ...] = ()
+    """Optional (full prompt tokens, uncached query tokens) pairs for repeated writes."""
 
     def __post_init__(self) -> None:
         if type(self.enabled) is not bool:
@@ -66,6 +68,22 @@ class UserKVConfig:
             value = getattr(self, name)
             if (self.enabled or value is not None) and (type(value) is not int or value < 1):
                 raise ValueError(f"gr.user_kv.{name} must be a positive integer")
+        key = "gr.user_kv.repeat_prefill_shapes"
+        if not isinstance(self.repeat_prefill_shapes, (list, tuple)):
+            raise ValueError(f"{key} must be a list of [full, query] pairs")
+        if self.repeat_prefill_shapes and not self.enabled:
+            raise ValueError(f"{key} requires gr.user_kv.enabled")
+        shapes: list[tuple[int, int]] = []
+        for pair in self.repeat_prefill_shapes:
+            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                raise ValueError(f"{key} expects [full, query] pairs")
+            full, query = pair
+            if type(full) is not int or type(query) is not int or not 0 < query < full:
+                raise ValueError(f"{key} requires integer token counts with 0 < query < full")
+            shapes.append((full, query))
+        if len(set(shapes)) != len(shapes):
+            raise ValueError(f"{key} must not contain duplicate pairs")
+        object.__setattr__(self, "repeat_prefill_shapes", tuple(shapes))
 
 
 @dataclass(frozen=True, slots=True)

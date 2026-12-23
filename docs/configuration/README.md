@@ -396,6 +396,37 @@ namespace, native cache salt, and user. A miss can recompute from the prompt.
 Idle histories may be evicted under cache limits or allocator pressure. A successful
 prefix-cache reset clears the directory. Busy or failed resets retain published pages.
 
+To opt in to additional Prefill captures for repeated `populate` calls, set
+`gr.user_kv.repeat_prefill_shapes` to a list of distinct
+`[full_prompt_tokens, uncached_query_tokens]` pairs. The default `[]` leaves
+repeated writes on the full Prefill path. For example, `[[1152, 128]]`
+targets a 1,152-token prompt with 1,024 reusable history tokens and 128
+remaining query tokens. Count any SID begin token in the prompt length.
+Both counts must be positive integers with the query shorter than the
+prompt. The difference must cover complete KV pages. Enable user KV and
+configure exact TND captures for both lengths with sufficient KV capacity.
+The native Ascend BF16 path compares the suffix hidden states and every
+layer's KV against full Prefill on two synthetic inputs at startup. Only
+qualified shapes are used. Repeating a write requires the same namespace,
+cache salt, UID, history version, history digest and history length.
+Incomplete history pages are recomputed with the suffix.
+
+To reuse a single history across suffix lengths, configure multiple pairs
+with the same number of reusable tokens, e.g. `[[1088, 64], [1152, 128]]`.
+The worker groups shapes only when the complete prefix KV matches at every
+layer for both startup inputs. A repeated write keeps the original pages
+and their source length. Suffix content and length may change within the
+group. Short suffixes may use a qualified 64-row graph with padding writes
+directed to private scratch slots. The worker reports the source groups in
+`user_kv_repeat_groups` and actual row counts in `user_kv_repeat_buckets`.
+An incompatible source, a new version or an unqualified suffix uses the
+normal full Prefill path, which still requires a valid full-length capture.
+Changing the history without changing the version remains an error.
+Each additional capture can increase startup time and device memory use.
+Check `user_kv_repeat_shapes` and the `repeat` counter within `replays`.
+The latter counts a subset of TND replays. Qualify the target checkpoint,
+hardware and input distribution against full Prefill before enabling it.
+
 ## Constraint table
 
 Use `gr.constraint_mode: none` for unconstrained generation. For catalog

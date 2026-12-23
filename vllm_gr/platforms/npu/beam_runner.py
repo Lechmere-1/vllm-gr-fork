@@ -220,6 +220,7 @@ class AscendBeamExecution:
                         if cached_tokens is not None
                         else None
                     ),
+                    user_kv_repeat=metadata.user_kv_repeat,
                 )
                 logits, use_xllm = result.logits, False
             else:

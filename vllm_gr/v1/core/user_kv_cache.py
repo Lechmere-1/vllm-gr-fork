@@ -29,11 +29,16 @@ class UserKVGraphPolicy(Protocol):
 
     def validate_prefill(self, query_tokens: int, kv_tokens: int) -> None: ...
 
+    def supports_repeat_prefill(
+        self, prompt_length: int, query: int, source_length: int
+    ) -> bool: ...
+
 
 @dataclass(frozen=True, slots=True)
 class _History:
     ref: UserKVRef
     blocks: tuple[KVCacheBlock, ...]
+    prompt_length: int
 
 
 @dataclass(slots=True)
@@ -45,6 +50,7 @@ class UserKVSessionState:
     source: _History | None = None
     pending: _History | None = None
     retry_cold_prefill: bool = False
+    prompt_length: int = 0
 
 
 class UserKVCache:
@@ -96,15 +102,26 @@ class UserKVCache:
 
     def plan_prefill(self, state: UserKVSessionState, prompt_length: int) -> None:
         history = self._matching_history(state)
-        source = (
-            history if state.ref.operation == "reuse" and not state.retry_cold_prefill else None
-        )
+        source = None if state.retry_cold_prefill else history
         pages = min(len(source.blocks), (prompt_length - 1) // self.block_size) if source else 0
         computed = pages * self.block_size
-        query = prompt_length - computed
-        self.graph_policy.validate_prefill(query, prompt_length)
+        if state.ref.operation == "populate":
+            # Keep the provenance of the original cold fill. A later hit only
+            # computes a suffix and must never become the source of the pages.
+            self.graph_policy.validate_prefill(prompt_length, prompt_length)
+            if not (
+                source is not None
+                and computed
+                and self.graph_policy.supports_repeat_prefill(
+                    prompt_length, prompt_length - computed, source.prompt_length
+                )
+            ):
+                computed = 0
+        else:
+            self.graph_policy.validate_prefill(prompt_length - computed, prompt_length)
         state.epoch = self.epoch
-        state.source = source if pages else None
+        state.prompt_length = prompt_length
+        state.source = source if computed else None
         state.computed_tokens = computed
 
     def computed_blocks(self, state: UserKVSessionState) -> tuple[KVCacheBlocks, int, int]:
@@ -115,7 +132,7 @@ class UserKVCache:
         return blocks, state.computed_tokens, 0
 
     def record_hit(self, state: UserKVSessionState) -> None:
-        if state.source is not None:
+        if state.source is not None and state.ref.operation == "reuse":
             self._entries.move_to_end(state.key)
 
     def stage(
@@ -132,7 +149,7 @@ class UserKVCache:
         ):
             raise ValueError("user_kv Prefill receipt does not match the live history pages")
         self.manager.block_pool.touch(blocks)
-        state.pending = _History(state.ref, blocks)
+        state.pending = _History(state.ref, blocks, state.prompt_length)
 
     @staticmethod
     def _idle(history: _History) -> bool:
@@ -168,9 +185,18 @@ class UserKVCache:
 
     def publish(self, state: UserKVSessionState) -> bool:
         pending = state.pending
-        if pending is None or state.epoch != self.epoch:
+        if state.epoch != self.epoch:
             return False
         previous = self._entries.get(state.key)
+        if pending is None:
+            if (
+                state.ref.operation != "populate"
+                or previous is None
+                or previous is not state.source
+            ):
+                return False
+            self._entries.move_to_end(state.key)
+            return True
         if previous is not None and previous.ref == pending.ref:
             self._release_pending(state)
             self._entries.move_to_end(state.key)

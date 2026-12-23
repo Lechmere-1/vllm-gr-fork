@@ -25,6 +25,25 @@ def graph_module() -> Any:
     return acl_graph
 
 
+def test_repeat_prefill_rejects_revisited_graph_without_plans(
+    graph_module: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vllm_gr.platforms.npu import repeat_prefill
+
+    manager = graph_module.AscendGraphManager.__new__(graph_module.AscendGraphManager)
+    manager.runner = SimpleNamespace(
+        kv_cache=SimpleNamespace(block_size=128),
+        vllm_config=SimpleNamespace(model_config=SimpleNamespace(dtype=torch.bfloat16)),
+    )
+    manager.buckets = (64, 192)
+    manager.max_kvlen = 256
+    manager.prefill = {("repeat", 64, 192): SimpleNamespace(repeat_planned=False)}
+    qualify = Mock()
+    monkeypatch.setattr(repeat_prefill, "qualify_repeat_graph", qualify)
+    assert manager._capture_repeat(192, 64, [], None) is None
+    qualify.assert_not_called()
+
+
 def test_tnd_and_bsnd_planning(graph_module: Any) -> None:
     m = graph_module
     assert m.padded_tnd_lengths((0, 2, 5), (130, 127), 8) == ([2, 8], [130, 130])
@@ -265,6 +284,39 @@ def test_managed_prefill_requires_exact_tnd_without_padding(graph_module: Any) -
     assert updates[0][:2] == ([8], [136])
     assert updates[0][2].tolist() == [[1, 2, 0, 0]]
     assert manager.replays == {"TND": 1, "BSND": 0}
+
+    # A repeated populate must never fall through to the normal reuse graph.
+    manager.repeat_shapes = set()
+    manager.repeat_buckets = {(136, 8): 8}
+    metadata.user_kv_repeat = True
+    args = (torch.arange(8), torch.arange(128, 136), metadata)
+    repeat = _prefill_entry(m, "TND")
+    repeat.update = lambda *_: None
+    manager.prefill["repeat", 8, 136] = repeat
+    assert manager._replay_prefill(*args, user_kv_prefill_tokens=136) is None
+    manager.repeat_shapes.add((136, 8))
+    assert manager._replay_prefill(*args, user_kv_prefill_tokens=136) is not None
+    assert len(updates) == 1
+    assert manager.replays == {"TND": 2, "BSND": 0, "repeat": 1}
+
+    # A shorter qualified repeat reuses the same graph. Only real rows go
+    # to live KV and the model returns no hidden rows for padding.
+    manager.repeat_shapes.add((133, 5))
+    manager.repeat_buckets[133, 5] = 8
+    metadata = m.AscendAttentionMetadata(
+        (0, 5),
+        (133,),
+        torch.tensor([[1, 2]], dtype=torch.int32),
+        torch.arange(256, 261, dtype=torch.int32),
+        user_kv_repeat=True,
+    )
+    result = manager._replay_prefill(
+        torch.arange(5), torch.arange(128, 133), metadata, user_kv_prefill_tokens=133
+    )
+    assert result[:, 0].tolist() == list(range(5))
+    assert repeat.slots[:5].tolist() == list(range(256, 261))
+    assert torch.equal(repeat.slots[5:], repeat.scratch_slots[:3])
+    assert manager.replays["repeat"] == 2
 
 
 @pytest.mark.parametrize("updating", [False, True])  # type: ignore[misc]

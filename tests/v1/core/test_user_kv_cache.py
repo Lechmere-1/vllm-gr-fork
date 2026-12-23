@@ -99,6 +99,119 @@ def test_user_kv_validates_full_history_and_pins_complete_pages(
         cache.admit(different_tail, changed.to_wire(), 4)
 
 
+@pytest.mark.parametrize("success", [True, False])
+def test_user_kv_repeat_populate_refreshes_lru_only_on_success(
+    directory: tuple[UserKVCache, SimpleNamespace], success: bool
+) -> None:
+    cache, manager = directory
+    cache.max_users = cache.max_blocks = 2
+    policy = cast(Mock, cache.graph_policy)
+    policy.supports_repeat_prefill.return_value = True
+    pool = manager.block_pool
+    a, b = pool.get_new_blocks(2)
+    request = make_batch_request().items[0].request
+    digest = history_token_digest([1, 2])
+    populate = UserKVRef("a", "v1", 2, digest, "populate")
+    other = UserKVRef("b", "v1", 2, digest, "populate")
+    for ref, block in ((populate, a), (other, b)):
+        state = _stage_history(cache, manager, request, ref, [block])
+        pool.free_blocks((block,))
+        assert cache.publish(state)
+        cache.release(state)
+
+    changed_suffix = msgspec.structs.replace(request, prompt_token_ids=[1, 2, 4])
+    duplicate = cache.admit(changed_suffix, populate.to_wire(), 4)
+    cache.plan_prefill(duplicate, 3)
+    policy.supports_repeat_prefill.assert_called_once_with(3, 1, 3)
+    blocks, computed, _ = cache.computed_blocks(duplicate)
+    assert blocks.blocks == ([a],) and computed == 2
+    assert duplicate.pending is None and a.ref_cnt == 1
+    cache.record_hit(duplicate)
+    if success:
+        assert cache.publish(duplicate)
+    cache.release(duplicate)
+    assert (a.ref_cnt, b.ref_cnt) == (1, 1)
+    assert cache.evict_idle()
+    assert (a.ref_cnt, b.ref_cnt) == ((1, 0) if success else (0, 1))
+
+
+@pytest.mark.parametrize("qualify_longest", [True, False])
+def test_repeat_populate_keeps_original_pages_across_suffix_lengths(
+    directory: tuple[UserKVCache, SimpleNamespace], qualify_longest: bool
+) -> None:
+    cache, manager = directory
+    pool = manager.block_pool
+    (history,) = pool.get_new_blocks(1)
+    request = make_batch_request().items[0].request
+    ref = UserKVRef("a", "v1", 2, history_token_digest([1, 2]), "populate")
+    cold = _stage_history(cache, manager, request, ref, [history])
+    original = cold.pending
+    assert original is not None and original.prompt_length == 3
+    pool.free_blocks((history,))
+    assert cache.publish(cold)
+    cache.release(cold)
+    free = pool.get_num_free_blocks()
+
+    supports = cast(Mock, cache.graph_policy).supports_repeat_prefill
+    supports.side_effect = lambda p, q, source: source == 3 and (p != 5 or qualify_longest)
+    for length in (4, 5, 3):
+        prompt = msgspec.structs.replace(request, prompt_token_ids=list(range(1, length + 1)))
+        state = cache.admit(prompt, ref.to_wire(), 4)
+        cache.plan_prefill(state, length)
+        supports.assert_called_with(length, length - 2, 3)
+        if length == 5 and not qualify_longest:
+            assert state.source is None and state.computed_tokens == 0
+            (duplicate,) = pool.get_new_blocks(1)
+            manager.live_blocks = KVCacheBlocks(([duplicate],))
+            cache.stage(state, prompt.request_id, (duplicate.block_id,))
+            pool.free_blocks((duplicate,))
+        else:
+            assert state.source is original and state.pending is None
+            blocks, computed, _ = cache.computed_blocks(state)
+            assert blocks.blocks == ([history],) and computed == 2
+        assert cache.publish(state)
+        assert state.pending is None
+        cache.release(state)
+        assert cache._resident_blocks == 1 and history.ref_cnt == 1
+        assert pool.get_num_free_blocks() == free
+
+
+def test_user_kv_repeat_populate_requires_matching_shape_identity_and_epoch(
+    directory: tuple[UserKVCache, SimpleNamespace],
+) -> None:
+    cache, manager = directory
+    cast(Mock, cache.graph_policy).supports_repeat_prefill.side_effect = (
+        lambda p, q, source: p == source
+    )
+    pool = manager.block_pool
+    (history,) = pool.get_new_blocks(1)
+    request = make_batch_request().items[0].request
+    digest = history_token_digest([1, 2])
+    populate = UserKVRef("a", "v1", 2, digest, "populate")
+    state = _stage_history(cache, manager, request, populate, [history])
+    pool.free_blocks((history,))
+    assert cache.publish(state)
+    cache.release(state)
+
+    longer = msgspec.structs.replace(request, prompt_token_ids=[1, 2, 3, 4])
+    new_version = UserKVRef("a", "v2", 2, digest, "populate")
+    other_salt = msgspec.structs.replace(request, cache_salt="other")
+    for prompt, ref in ((longer, populate), (request, new_version), (other_salt, populate)):
+        miss = cache.admit(prompt, ref.to_wire(), 4)
+        assert prompt.prompt_token_ids is not None
+        cache.plan_prefill(miss, len(prompt.prompt_token_ids))
+        assert cache.computed_blocks(miss) == (manager.empty_kv_cache_blocks, 0, 0)
+        cache.release(miss)
+
+    stale = cache.admit(request, populate.to_wire(), 4)
+    cache.plan_prefill(stale, 3)
+    assert stale.source is not None and not cache.evict_idle(stale.source)
+    assert cache.reset(pool.reset_prefix_cache)
+    assert not cache.publish(stale)
+    cache.release(stale)
+    assert history.ref_cnt == 0
+
+
 def test_user_kv_duplicate_publish_releases_its_pin_and_capacity_evicts_idle_history(
     directory: tuple[UserKVCache, SimpleNamespace],
 ) -> None:
@@ -112,7 +225,14 @@ def test_user_kv_duplicate_publish_releases_its_pin_and_capacity_evicts_idle_his
     pool.free_blocks((history,))
     assert cache.publish(state)
 
+    # Without a compatible suffix graph, a repeated write can still use full Prefill.
+    policy = Mock(spec=UserKVGraphPolicy)
+    policy.supports_repeat_prefill.return_value = False
+    cache.graph_policy = policy
     duplicate_state = _stage_history(cache, manager, request, populate, [duplicate])
+    policy.validate_prefill.assert_called_with(3, 3)
+    policy.supports_repeat_prefill.assert_called_once_with(3, 1, 3)
+    assert duplicate_state.computed_tokens == 0
     pool.free_blocks((duplicate,))
     assert (history.ref_cnt, duplicate.ref_cnt) == (1, 1)
     assert cache.publish(duplicate_state)

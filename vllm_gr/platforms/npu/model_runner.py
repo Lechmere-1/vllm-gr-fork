@@ -294,9 +294,16 @@ class AscendModelRunner:
         self._weights_valid = False
         graphs = self.graph_manager
         signature = None
+        qualified = frozenset(getattr(graphs, "repeat_shapes", ()))
+        groups = dict(getattr(graphs, "repeat_groups", {}))
         if graphs is not None:
             options = getattr(graphs, "options", {})
-            if not (options.get("enable_static_kernel") or options.get("enable_super_kernel")):
+            # Projection plans are qualified against real weights at capture.
+            if not (
+                qualified
+                or options.get("enable_static_kernel")
+                or options.get("enable_super_kernel")
+            ):
                 signature = _weight_storage_signature(self.model)
             if signature is None:
                 graphs.close()
@@ -319,6 +326,12 @@ class AscendModelRunner:
                     assert graphs is not None
                     graphs.close()
                 self.capture_startup_graphs()
+                if qualified and (
+                    self.graph_manager is None
+                    or not qualified.issubset(self.graph_manager.repeat_shapes)
+                    or groups != getattr(self.graph_manager, "repeat_groups", {})
+                ):
+                    raise RuntimeError("Reloaded weights failed repeat Prefill qualification")
         except BaseException:
             if graphs is not None and signature is not None:
                 graphs.close()
@@ -570,6 +583,7 @@ class AscendModelRunner:
         output_request_ids: tuple[str, ...] | None = None,
         prepare_prefix_table=None,
         user_kv_prefill: tuple[int, int] | None = None,
+        user_kv_repeat: bool = False,
     ) -> EagerStepOutput:
         """Execute the full native logical frame and return one logits row/request.
 
@@ -625,6 +639,10 @@ class AscendModelRunner:
             batch.query_start_loc, batch.seq_lens, block_table, slots, self._mask()
         )
         req_ids = batch.req_ids
+        if user_kv_repeat:
+            if user_kv_prefill_tokens is None or not user_kv_prefill or not user_kv_prefill[0]:
+                raise UserKVGraphReplayRejected("Missing repeated user history")
+            metadata.user_kv_repeat = True
         logits_indices = batch.logits_indices
         if output_request_ids is not None and output_request_ids != req_ids:
             # Select last hidden rows directly in logical Beam request order,

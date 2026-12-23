@@ -93,6 +93,34 @@ def test_decode_stage_validates_against_the_stage_zero_record(cached_tokens: int
         validate_dispatch_step(dispatch(replace(decode, user_kv_managed=not managed)), session)
 
 
+def test_repeat_populate_is_bound_to_the_prefill_session() -> None:
+    first = replace(metadata(), user_kv_managed=True, user_kv_cached_tokens=4, user_kv_repeat=True)
+    session = validate_dispatch_session(dispatch(first, count=3))
+    decode = replace(
+        metadata(1), user_kv_managed=True, user_kv_cached_tokens=4, user_kv_repeat=True
+    )
+    assert validate_dispatch(dispatch(decode), previous=first, session=session) == (decode,)
+    with pytest.raises(ValueError, match="logical Beam batch identity changed"):
+        validate_dispatch_step(dispatch(replace(decode, user_kv_repeat=False)), session)
+    # Python equality alone would accept 1 == True and 4.0 == 4.
+    with pytest.raises(ValueError, match="repeat flag"):
+        validate_dispatch_step(dispatch(replace(decode, user_kv_repeat=1)), session)
+    with pytest.raises(ValueError, match="positive cached tokens"):
+        validate_dispatch_step(dispatch(replace(decode, user_kv_cached_tokens=4.0)), session)
+
+
+@pytest.mark.parametrize("cached_tokens", [None, 0, -1, True, 4.0])  # type: ignore[misc]
+def test_repeat_populate_requires_a_managed_cache_hit(cached_tokens: Any) -> None:
+    first = replace(
+        metadata(),
+        user_kv_managed=cached_tokens is not None,
+        user_kv_cached_tokens=cached_tokens,
+        user_kv_repeat=True,
+    )
+    with pytest.raises(ValueError, match="positive cached tokens"):
+        validate_dispatch_session(dispatch(first))
+
+
 def test_step_rejects_a_record_from_another_logical_batch() -> None:
     session = validate_dispatch_session(dispatch(metadata()))
     other = metadata(request_ids=("session-0:1",))

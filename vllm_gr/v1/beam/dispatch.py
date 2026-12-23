@@ -183,6 +183,8 @@ class GRStageMetadata:
     # Number of history tokens adopted by Prefill, including zero on a managed miss.
     user_kv_cached_tokens: int | None = None
     user_kv_managed: bool = False
+    # A repeated populate uses a separately qualified Prefill graph.
+    user_kv_repeat: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -227,6 +229,7 @@ SESSION_FIELDS = (
     "num_prompt_tokens_by_request",
     "user_kv_cached_tokens",
     "user_kv_managed",
+    "user_kv_repeat",
 )
 STAGE_FIELDS = (
     "dispatch_id",
@@ -279,6 +282,17 @@ class GRDispatchSession:
     capacity: GRExecutionCapacity
 
 
+def _validate_user_kv_repeat(m: GRStageMetadata) -> None:
+    if type(m.user_kv_repeat) is not bool:
+        raise ValueError("invalid GR user KV repeat flag")
+    if m.user_kv_repeat and (
+        m.user_kv_managed is not True
+        or type(m.user_kv_cached_tokens) is not int
+        or m.user_kv_cached_tokens <= 0
+    ):
+        raise ValueError("GR user KV repeat requires a managed hit with positive cached tokens")
+
+
 def validate_dispatch_session(
     scheduler_output: Any, *, trie_count: int | None = None
 ) -> GRDispatchSession:
@@ -301,6 +315,7 @@ def validate_dispatch_session(
         m.user_kv_cached_tokens is not None
     ):
         raise ValueError("GR user KV managed flag disagrees with cached token metadata")
+    _validate_user_kv_repeat(m)
     view = BeamBatchExecutionView.from_stage_metadata(m)
     if view.batch_size not in SUPPORTED_BEAM_BATCH_SIZES:
         raise ValueError(
@@ -370,6 +385,9 @@ def validate_dispatch_step(
         raise ValueError("invalid GR metadata identity")
     if type(m.user_kv_managed) is not bool:
         raise ValueError("invalid GR user KV managed flag")
+    _validate_user_kv_repeat(m)
+    if previous is not None:
+        _validate_user_kv_repeat(previous)
     params = m.beam_params
     # ``msgspec`` struct equality compares values, so it cannot tell ``3.0`` from
     # ``3`` or ``1`` from ``True``, while the uncached path rejects both.  Repeat

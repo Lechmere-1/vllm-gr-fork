@@ -66,6 +66,36 @@ def test_native_weight_reload_refreshes_after_success(
     assert runner._weights_valid
 
 
+@pytest.mark.parametrize("qualified", [True, False])  # type: ignore[misc]
+def test_reload_requalifies_duplicate_prefill_before_serving(
+    monkeypatch: pytest.MonkeyPatch, qualified: bool
+) -> None:
+    from vllm.model_executor.model_loader.reload import inplace
+
+    from vllm_gr.platforms.npu.model_runner import AscendModelRunner
+
+    events: list[str] = []
+    runner = _runner(events)
+    shapes = {(1152, 128)}
+    runner.graph_manager = SimpleNamespace(repeat_shapes=shapes, close=shapes.clear)
+
+    def recapture() -> None:
+        events.append("capture")
+        assert not shapes
+        if qualified:
+            shapes.add((1152, 128))
+
+    runner.capture_startup_graphs = recapture
+    monkeypatch.setattr(inplace, "reload_weights", lambda *args: events.append("reload"))
+    if qualified:
+        AscendModelRunner.reload_weights(runner, weights_path="other")
+    else:
+        with pytest.raises(RuntimeError, match="repeat Prefill qualification"):
+            AscendModelRunner.reload_weights(runner, weights_path="other")
+    assert runner._weights_valid is qualified
+    assert events == ["drain", "reload", "refresh", "sync", "capture"]
+
+
 def test_native_reload_failure_leaves_runner_invalid_and_skips_projection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
