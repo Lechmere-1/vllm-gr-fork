@@ -9,7 +9,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
@@ -457,6 +457,70 @@ def _multi_batch_graph_manager(
     )
     gr.write_to_vllm_config(config)
     return m.AscendGraphManager(runner, gr, {})
+
+
+@pytest.mark.parametrize("outcome", ["no-plan", "rejected", "shared"])  # type: ignore[misc]
+def test_repeat_graph_cleanup_after_all_shapes(
+    graph_module: Any, monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    from vllm_gr.platforms.npu import repeat_prefill
+
+    shapes = [[136, 8], [144, 16]] if outcome == "shared" else [[136, 8]]
+    manager = _multi_batch_graph_manager(
+        graph_module,
+        prefill=True,
+        max_rows=256,
+        prefill_token_buckets=[8, 16, 64, 136, 144],
+        npu_bsnd_capture_specs="",
+        user_kv=dict(
+            enabled=True, namespace="test", max_users=1, max_blocks=8, repeat_prefill_shapes=shapes
+        ),
+    )
+    manager.decode_shapes = ()
+    manager.runner.kv_cache = SimpleNamespace(num_blocks=8, block_size=128)
+    manager.runner.vllm_config.model_config.dtype = torch.bfloat16
+    monkeypatch.setattr(torch, "npu", Mock(), raising=False)
+    mode = MagicMock()
+    mode.plans = {} if outcome == "no-plan" else {"layout": (64, 0)}
+    monkeypatch.setattr(repeat_prefill, "RepeatProjections", lambda *_: mode)
+    qualify = Mock(side_effect=lambda _, full, query, entry, anchor: full if query == 16 else None)
+    monkeypatch.setattr(repeat_prefill, "qualify_repeat_graph", qualify)
+    graphs: dict[int, Mock] = {}
+    scratch: dict[int, torch.Tensor] = {}
+    sync = manager.runner.synchronize = Mock()
+
+    def capture(entry: Any, metadata: Any) -> None:
+        entry.graph = Mock()
+        entry.output = entry.ids
+        if ("repeat", entry.capacity, 128 + entry.capacity) in manager.prefill:
+            assert entry.capacity not in graphs
+            graphs[entry.capacity] = entry.graph
+            scratch[entry.capacity] = torch.empty(1)
+            entry.shared_workspaces.append(scratch[entry.capacity])
+            entry.workspaces["fia"] = scratch[entry.capacity]
+
+    manager._capture = capture
+    manager.capture_startup()
+    sync.assert_called_once()
+    assert set(graphs) == {8, 64}
+    graphs[8].reset.assert_called_once()
+    assert ("repeat", 8, 136) not in manager.prefill
+    cold = manager.prefill["TND", 136, 0]
+    cold.graph.reset.assert_not_called()
+    if outcome == "shared":
+        assert manager.repeat_buckets == {(144, 16): 64}
+        assert manager.prefill["repeat", 64, 192].graph is graphs[64]
+        graphs[64].reset.assert_not_called()
+        assert len(cold.shared_workspaces) == 1 and cold.shared_workspaces[0] is scratch[64]
+    else:
+        assert not manager.repeat_shapes and not manager.repeat_buckets
+        assert ("repeat", 64, 192) not in manager.prefill
+        graphs[64].reset.assert_called_once()
+        assert not cold.shared_workspaces
+        assert qualify.call_count == (0 if outcome == "no-plan" else 2)
+    manager.close()
+    for graph in graphs.values():
+        graph.reset.assert_called_once()
 
 
 def test_capture_uses_largest_admitted_batch(graph_module: Any) -> None:

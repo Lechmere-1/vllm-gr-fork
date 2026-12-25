@@ -455,6 +455,30 @@ class AscendGraphManager:
                 anchors.setdefault(prefix, anchor)
                 self.repeat_groups[full, query] = anchor
                 self.repeat_shapes.add((full, query))
+        if self.gr.user_kv.repeat_prefill_shapes:
+            self._release_unused_repeat_graphs(shared_workspaces)
+
+    def _release_unused_repeat_graphs(self, shared_workspaces):
+        # Several short queries can try the same padded graph. Decide which
+        # entries to retire only after every shape has had a chance to use it.
+        live = {
+            ("repeat", rows, full - query + rows)
+            for (full, query), rows in self.repeat_buckets.items()
+        }
+        unused = [key for key in self.prefill if key[0] == "repeat" and key not in live]
+        if not unused:
+            return
+        # Qualification may still be reading the graph's outputs or scratch.
+        self.runner.synchronize()
+        for key in unused:
+            entry = self.prefill[key]
+            if entry.graph is not None:
+                entry.graph.reset()
+            del self.prefill[key]
+
+        # The capture pool can also retain scratch used only by failed probes.
+        bound = {id(ws) for entry in self.prefill.values() for ws in entry.workspaces.values()}
+        shared_workspaces[:] = [ws for ws in shared_workspaces if id(ws) in bound]
 
     def _capture_repeat(self, full, query, shared_workspaces, anchor):
         from .repeat_prefill import RepeatProjections, qualify_repeat_graph

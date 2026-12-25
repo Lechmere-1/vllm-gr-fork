@@ -19,6 +19,13 @@ def _padded(x, rows, offset):
 class RepeatProjections(TorchDispatchMode):
     """Match the cold BF16 reduction order without padding every projection.
 
+    A capture probes the first weight per matmul layout. Reusing its row
+    placement avoids probing every layer with the same tiling inputs. Different
+    weights can still round differently. Before admitting a shape,
+    qualify_repeat_graph checks the final output and every layer's KV against
+    full Prefill. A mismatch can cost a reuse opportunity even if another
+    placement would have worked for that layer.
+
     This thread-local mode is scoped to warming and capturing one extra graph.
     No dispatch mode, probe or host synchronization runs on serving replays.
     """
@@ -39,11 +46,14 @@ class RepeatProjections(TorchDispatchMode):
         if torch.equal(op(sample, weight), ref):
             return q, 0
         # Split M, never the reduction dimension. Some kernels also vary the
-        # accumulation order across rows within one tile. These are candidate
-        # layouts only; require exact agreement for the actual weights.
+        # accumulation order across rows within one tile.
         if 128 < q <= 512:
             if torch.equal(self._project(op, sample, weight, 128, 0), ref):
                 return 128, 0
+        # Probe smaller M first. The nonzero offsets right-align 160, 192
+        # and 256 rows in 448, 480 and 832 rows respectively. These were the
+        # smallest matching padded layouts in a BF16 6144 -> 2048 sweep with
+        # a 1024-token prefix. Recheck each candidate on the current device.
         for rows, offset in ((256, 0), (448, 288), (480, 288), (512, 0), (832, 576), (1024, 0)):
             if q + offset <= rows < self.full and torch.equal(
                 self._project(op, sample, weight, rows, offset), ref

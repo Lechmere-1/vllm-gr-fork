@@ -20,6 +20,7 @@ from .input_batch import (
     prepare_input_batch,
 )
 from .kv_cache import PagedKVCache
+from .user_kv import supports_repeat_source
 
 if TYPE_CHECKING:
     from torch.nn import Module
@@ -329,7 +330,15 @@ class AscendModelRunner:
                 if qualified and (
                     self.graph_manager is None
                     or not qualified.issubset(self.graph_manager.repeat_shapes)
-                    or groups != getattr(self.graph_manager, "repeat_groups", {})
+                    # The scheduler keeps the original policy. For each prefix,
+                    # keeping every member compatible with its old anchor
+                    # preserves all pairs, even when groups merge or re-anchor.
+                    or any(
+                        not supports_repeat_source(
+                            self.graph_manager.repeat_groups, full, query, anchor
+                        )
+                        for (full, query), anchor in groups.items()
+                    )
                 ):
                     raise RuntimeError("Reloaded weights failed repeat Prefill qualification")
         except BaseException:
