@@ -13,6 +13,17 @@ if TYPE_CHECKING:
     from vllm.v1.executor.abstract import Executor
 
 
+def supports_repeat_source(
+    groups: Mapping[tuple[int, int], int], prompt_length: int, query: int, source_length: int
+) -> bool:
+    """Check source compatibility for an already qualified target shape."""
+    if source_length == prompt_length:
+        return True
+    prefix = prompt_length - query
+    group = groups.get((prompt_length, query))
+    return group is not None and group == groups.get((source_length, source_length - prefix))
+
+
 @dataclass(frozen=True, slots=True)
 class AscendUserKVGraphPolicy:
     prefill_bounds: Mapping[int, int]
@@ -26,13 +37,7 @@ class AscendUserKVGraphPolicy:
         target = (prompt_length, query)
         if target not in self.repeat_shapes or self.prefill_bounds.get(query, 0) < prompt_length:
             return False
-        if source_length == prompt_length:
-            return True
-        prefix = prompt_length - query
-        group = self.repeat_groups.get(target)
-        return group is not None and group == self.repeat_groups.get(
-            (source_length, source_length - prefix)
-        )
+        return supports_repeat_source(self.repeat_groups, prompt_length, query, source_length)
 
     def validate_decode_width(self, width: int) -> None:
         if width not in self.decode_widths:

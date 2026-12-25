@@ -96,6 +96,56 @@ def test_reload_requalifies_duplicate_prefill_before_serving(
     assert events == ["drain", "reload", "refresh", "sync", "capture"]
 
 
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "before,after,compatible",
+    [
+        ((1088,), (1088, 1088), True),
+        ((1088, 1088), (1152, 1152), True),
+        ((1088, 1152), (1088, 1088), True),
+        ((1088, 1088), (1088, 1152), False),
+    ],
+    ids=["add-shape", "change-anchor", "merge-groups", "split-group"],
+)
+def test_reload_preserves_repeat_prefill_routes(
+    monkeypatch: pytest.MonkeyPatch,
+    before: tuple[int, ...],
+    after: tuple[int, ...],
+    compatible: bool,
+) -> None:
+    from vllm.model_executor.model_loader.reload import inplace
+
+    from vllm_gr.platforms.npu.model_runner import AscendModelRunner
+
+    events: list[str] = []
+    runner = _runner(events)
+    shapes = ((1088, 64), (1152, 128))
+    groups = dict(zip(shapes[: len(before)], before, strict=True))
+    qualified = set(groups)
+
+    def close() -> None:
+        groups.clear()
+        qualified.clear()
+
+    def recapture() -> None:
+        events.append("capture")
+        assert not groups and not qualified
+        groups.update(zip(shapes, after, strict=True))
+        qualified.update(groups)
+
+    runner.graph_manager = SimpleNamespace(
+        repeat_shapes=qualified, repeat_groups=groups, close=close
+    )
+    runner.capture_startup_graphs = recapture
+    monkeypatch.setattr(inplace, "reload_weights", lambda *args: events.append("reload"))
+    if compatible:
+        AscendModelRunner.reload_weights(runner, weights_path="other")
+    else:
+        with pytest.raises(RuntimeError, match="repeat Prefill qualification"):
+            AscendModelRunner.reload_weights(runner, weights_path="other")
+    assert runner._weights_valid is compatible
+    assert events == ["drain", "reload", "refresh", "sync", "capture"]
+
+
 def test_native_reload_failure_leaves_runner_invalid_and_skips_projection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
