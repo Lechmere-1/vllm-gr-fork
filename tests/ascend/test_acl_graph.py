@@ -559,6 +559,39 @@ def test_cached_prefill_requires_exact_rows_and_refreshes_live_pages(graph_modul
     assert manager.misses == 4
 
 
+def test_cached_prefill_excludes_single_request_user_kv(graph_module: Any) -> None:
+    manager = _multi_batch_graph_manager(
+        graph_module,
+        prefill=True,
+        max_context=1024,
+        max_rows=1024,
+        prefill_token_buckets=[128, 512],
+        prefill_kv_bound=1001,
+        npu_bsnd_capture_specs="",
+        npu_cached_prefill_specs=["1x896+105"],
+    )
+    manager.runner.kv_cache = SimpleNamespace(num_blocks=10, block_size=128)
+    mask = torch.ones(1)
+    manager.runner._mask = lambda: mask
+
+    def capture(entry: Any, meta: Any) -> None:
+        entry.output = torch.zeros(105, 1)
+        entry.graph = Mock()
+
+    manager._capture = capture
+    (shape,) = manager.cached_specs
+    manager._capture_cached_prefill(*shape)
+    entry = manager.prefill[("BNSD", *shape)]
+    ids, positions = torch.arange(105), torch.arange(896, 1001)
+    table = torch.arange(8, dtype=torch.int32).reshape(1, 8)
+    metadata = graph_module.AscendAttentionMetadata((0, 105), (1001,), table, positions.int(), mask)
+
+    assert manager.replay(ids, positions, metadata) is entry.output
+    assert manager.replay(ids, positions, metadata, user_kv_prefill_tokens=1001) is None
+    assert entry.graph.replay.call_count == manager.replays["BNSD"] == 1
+    assert manager.misses == 1
+
+
 def test_capture_uses_largest_admitted_batch(graph_module: Any) -> None:
     manager = _multi_batch_graph_manager(graph_module, max_active=3, prefill=True)
     assert manager.bsnd_specs == ((8, 2),)
