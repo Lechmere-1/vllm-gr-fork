@@ -70,6 +70,7 @@ def test_fused_qkv_one_rec_geometry(dtype: torch.dtype, tokens: int) -> None:
     import torch_npu
 
     import vllm_gr.platforms.npu.qkv_fusion  # noqa: F401 - registers the real NPU operator
+    from vllm_gr.platforms.npu.soc import ASCEND_950_SOC
 
     if not torch.npu.is_available():
         pytest.skip("NPU required")
@@ -106,9 +107,10 @@ def test_fused_qkv_one_rec_geometry(dtype: torch.dtype, tokens: int) -> None:
     # FP16 has eight times smaller machine epsilon; tighten proportionally.
     tolerance_scale = torch.finfo(dtype).eps / torch.finfo(torch.bfloat16).eps
     tolerance = {"atol": 0.05 * tolerance_scale, "rtol": 0.005 * tolerance_scale}
+    exact = dtype == torch.float16 or torch.npu.get_soc_version() == ASCEND_950_SOC
     for actual, native, reference in zip(fused[:2], (q_ref, k_ref), cpu[:2]):
         assert actual.dtype == dtype and actual.shape == native.shape
-        if dtype == torch.float16:
+        if exact:
             torch.testing.assert_close(actual, native, atol=0, rtol=0)
         else:
             torch.testing.assert_close(actual.float(), native.float(), **tolerance)

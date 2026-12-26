@@ -3,8 +3,6 @@
 
 FROM nvidia/cuda:13.0.2-devel-ubuntu24.04
 
-ARG VLLM_WHEEL=https://wheels.vllm.ai/86057816a993ee69884bd171e6dc5def9497b5ac/vllm-0.36.0rc0-cp311-abi3-manylinux_2_28_x86_64.whl#sha256=743da6043c5500f4833b239bca3b1dbed42ed4617b69c72778b6880d2eabde78
-
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         ca-certificates git python3-dev python3-venv libnuma1 libgomp1 libsndfile1 ffmpeg curl \
@@ -20,7 +18,7 @@ COPY requirements/ requirements/
 COPY tools/packaging/git_version.py tools/packaging/git_version.py
 COPY benchmarks/open_one_rec/ benchmarks/open_one_rec/
 COPY vllm_gr/ vllm_gr/
-RUN VLLM_GR_TARGET_DEVICE=cuda python3 -m pip install --no-cache-dir "$VLLM_WHEEL" '.[dev,grpc]' \
+RUN VLLM_GR_TARGET_DEVICE=cuda python3 -m pip install --no-cache-dir '.[dev,grpc]' \
     && flashinfer download-kernels \
     && python3 -m pip check
 

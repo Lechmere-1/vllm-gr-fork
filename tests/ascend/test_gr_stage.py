@@ -844,6 +844,86 @@ def test_beam_capacity_uses_admitted_batches_and_decode_budget(native: SimpleNam
         beam_capacity(gr, scheduler)
 
 
+@pytest.mark.parametrize("capture", [False, True])  # type: ignore[misc]
+def test_startup_suffix_budget_covers_eager_decode_fallback(
+    native: SimpleNamespace, capture: bool
+) -> None:
+    from vllm_gr.config import GRConfig
+    from vllm_gr.config.models import DeploymentOptions
+    from vllm_gr.platforms.npu.acl_graph import AscendGraphManager
+    from vllm_gr.platforms.npu.beam_state import PackedSuffixKV
+
+    widths = (127, 127, 128)
+    gr = GRConfig(
+        beam_max_decode_steps=6,
+        beam_graph_enabled=capture,
+        deployment=DeploymentOptions(
+            beam_batch_sizes=(4,),
+            beam_width=widths,
+            candidate_width=widths,
+            prefill_graph_enabled=False,
+        ),
+    )
+    model = SimpleNamespace(
+        max_model_len=512,
+        dtype=torch.bfloat16,
+        hf_config=SimpleNamespace(num_hidden_layers=16, num_key_value_heads=8, head_dim=128),
+    )
+    scheduler = SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=512)
+    ids = ("a", "b", "c", "d")
+    states = {rid: SimpleNamespace(block_ids=(i,)) for i, rid in enumerate(ids)}
+    caches = {
+        str(i): torch.empty((2, 1, 128, 8, 128), dtype=model.dtype, device="meta")
+        for i in range(16)
+    }
+    runner = SimpleNamespace(
+        device=torch.device("meta"),
+        vllm_config=SimpleNamespace(model_config=model, scheduler_config=scheduler),
+        kv_cache=SimpleNamespace(
+            caches=caches, block_size=128, apply_scheduler_updates=lambda _: None
+        ),
+        prepare_inputs=lambda *a, **kw: (states, None),
+        _forward=lambda *a, **kw: None,
+    )
+    table = SimpleNamespace(info=SimpleNamespace(max_top_k=128))
+    execution = native.AscendBeamExecution(runner, gr, {}, table)
+    graph = runner.graph_manager = AscendGraphManager(runner, gr, {})
+    assert not graph.decode
+    assert graph.decode_shapes == (((4, 128),) if capture else ())
+    # Startup reserves runtime buffers before the graph manager allocates any bank.
+    budget = execution.suffix_memory_bytes()
+    mib = 1 << 20
+    assert budget == (320 if capture else 128) * mib + 4 * 8
+    if capture:
+        bank = PackedSuffixKV.from_cache(caches, 4, 128, graph.steps, runner.device)
+        graph.decode[4, 128] = SimpleNamespace(ready=False, suffix_bank=bank)
+        assert execution.suffix_memory_budget().missing_bytes == budget
+        graph.decode[4, 128].ready = True
+
+    # Width 127 misses the captured width but inherits the session's full history.
+    reload_budget = execution.suffix_memory_budget().missing_bytes
+    params = SimpleNamespace(max_tokens=3, dynamic_beam_widths=widths, temperature=1.0)
+    metadata = SimpleNamespace(
+        beam_params=params, decode_step=0, stage_index=1, is_last_stage=False, user_kv_managed=False
+    )
+    view = SimpleNamespace(
+        batch_size=4,
+        input_width=127,
+        output_width=127,
+        request_ids=ids,
+        num_prompt_tokens_by_request=(1,) * 4,
+    )
+    execution.beams = SimpleNamespace(
+        width=127, latest_token_ids=torch.zeros(4, 127, device="meta")
+    )
+    execution._prepare_session_inputs(metadata, view)
+    execution._decode(None, metadata, view)
+    assert execution.suffix.steps == (5 if capture else 2)
+    used = execution.suffix.storage.nbytes + execution._suffix_scratch.nbytes + 4 * 8
+    assert used <= budget
+    assert reload_budget == (used if capture else budget)
+
+
 def test_native_constraint_candidate_capacity(native: SimpleNamespace) -> None:
     from vllm_gr.config import GRConfig
     from vllm_gr.config.models import (

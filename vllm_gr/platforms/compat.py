@@ -8,14 +8,12 @@ from importlib import metadata
 
 # Exact versions supported by the in-tree integrations. The CI resolver reads
 # these literals without importing the target checkout.
-SUPPORTED_VLLM_VERSION = "0.36.0rc0"
+SUPPORTED_VLLM_VERSION = "0.36.0"
 # Native Ascend uses separate PyTorch and torch-npu distributions.
 SUPPORTED_NPU_TORCH_VERSION = "2.14.0"
 SUPPORTED_TORCH_NPU_VERSION = "2.14.0"
 SUPPORTED_TRITON_ASCEND_VERSION = "3.6.0.post2"
 SUPPORTED_CANN_VERSION = "9.3.0"
-#: ROCm builds vLLM from source; accept the pinned release tag and its local ROCm suffix.
-SUPPORTED_ROCM_VLLM_VERSION_RANGE = f"=={SUPPORTED_VLLM_VERSION}"
 
 
 def installed_version(distribution: str) -> str | None:
@@ -54,16 +52,3 @@ def require_runtime_version(distribution: str, required: str) -> str:
 def check_vllm_runtime() -> dict[str, str]:
     """Check the vLLM runtime supported by vllm-gr."""
     return {"vllm": require_runtime_version("vllm", SUPPORTED_VLLM_VERSION)}
-
-
-def check_vllm_runtime_range(specifier: str) -> dict[str, str]:
-    """Check that the installed vLLM public version is inside ``specifier``."""
-    from packaging.specifiers import SpecifierSet
-    from packaging.version import Version
-
-    installed = installed_version("vllm")
-    if installed is None:
-        raise RuntimeError("vllm-gr requires vllm to be installed before runtime initialization")
-    if not SpecifierSet(specifier, prereleases=True).contains(Version(installed.partition("+")[0])):
-        raise RuntimeError(f"Unsupported vllm version: found {installed}, required {specifier}.")
-    return {"vllm": installed}

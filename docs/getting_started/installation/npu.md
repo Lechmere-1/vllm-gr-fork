@@ -8,7 +8,7 @@ provided by this wheel.
 ## Native runtime
 
 The [A2 image](../../../docker/Dockerfile.npu.ci) targets Linux ARM64.
-It builds vLLM 0.36.0rc0 with `VLLM_TARGET_DEVICE=empty` and
+It builds vLLM 0.36.0 with `VLLM_TARGET_DEVICE=empty` and
 uses CANN 9.3.0, Torch 2.14.0, torch-npu 2.14.0 and HCCL.
 
 The tested A2 configuration pairs the CPU build of Torch 2.14.0 with

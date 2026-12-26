@@ -664,7 +664,7 @@ def test_native_startup_plan_reuses_only_a_completed_matching_budget(
         w.init_snapshot = SimpleNamespace(free_memory=free)
         w.cache_config = SimpleNamespace(kv_cache_memory_bytes=None)
         w._kv_budget, w._save_kv_plan = None, False
-        w.model_runner = Mock(graph_manager=manager)
+        w.model_runner = Mock(graph_manager=manager, constraint_backend=None)
         w.model_runner.postprocessing_memory_bytes.return_value = 32
         w.model_runner.beam_execution.suffix_memory_bytes.return_value = 50
         w.model_runner.graph_reserved_bytes.return_value = 40

@@ -238,6 +238,11 @@ def run_device_readiness(
     vocab_size = backend.info.table_metadata.vocab_size
     top_k = backend.info.max_top_k
     for case in cases:
+        window_size = (
+            stage_vocab.stage_token_ids[case.current_step].numel()
+            if stage_vocab is not None
+            else vocab_size
+        )
         background_logit = float(
             torch.tensor(_READINESS_BACKGROUND_LOGIT, dtype=dtype).float().item()
         )
@@ -274,7 +279,7 @@ def run_device_readiness(
                         selected,
                         host_values,
                         normalization_size=(
-                            case.candidate_count if normalize_over_candidates else vocab_size
+                            case.candidate_count if normalize_over_candidates else window_size
                         ),
                         background_logit=background_logit,
                         temperature=temperature_values[row],

@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import Mock
@@ -13,6 +14,7 @@ import pytest
 import torch
 
 from tests.ascend.sid_reference import SIDReference
+from tests.helpers.npu import require_npu
 from vllm_gr.constraints.artifact_compiler import ConstraintTableArtifactCompiler
 from vllm_gr.constraints.backend import (
     INVALID_LOGIT,
@@ -135,6 +137,14 @@ def _table(roots: list[list[tuple[int, int, int]]] | None = None, *, vocab_size:
     )
 
 
+def _no_suffix_budget() -> SimpleNamespace:
+    return SimpleNamespace(
+        missing_bytes=0,
+        stage_missing_bytes=lambda step, batch: 0,
+        stage_shapes=lambda step, batch: (),
+    )
+
+
 def _fused_candidate_set_op(
     logits: torch.Tensor,
     sequence_group: torch.Tensor,
@@ -152,7 +162,7 @@ def _fused_candidate_set_op(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Stand-in for native ABI, independently enumerating each legal bucket."""
     del max_prefix1_degree, max_prefix2_degree
-    assert logits.dtype == torch.float32  # BF16 input must be widened.
+    assert logits.dtype == torch.float32  # xLLM ranks widened inputs.
     token_ids = torch.full((logits.shape[0], top_k), -1, dtype=torch.int32)
     logprobs = torch.full((logits.shape[0], top_k), INVALID_LOGIT, dtype=torch.float32)
     for row, prefix in enumerate(sequence_group[:, 0].tolist()):
@@ -178,11 +188,16 @@ def _fused_candidate_set_op(
                 candidates = []
         if candidates:
             temp = float(temperatures[0 if temperatures.numel() == 1 else row]) or 1.0
-            scores = (logits[row, candidates] / temp).log_softmax(dim=-1)
-            order = torch.argsort(scores, descending=True, stable=True)[:top_k]
+            scaled = logits[row, candidates] / temp
+            scores = scaled.log_softmax(dim=-1)
+            order = torch.argsort(scaled, descending=True, stable=True)[:top_k]
             count = order.numel()
-            token_ids[row, :count] = torch.tensor(candidates, dtype=torch.int32)[order]
-            logprobs[row, :count] = scores[order]
+            # xLLM substitutes the level's first ID even for a single low slot.
+            fallback = (first_token_ids, values1, values2)[step][0]
+            replaced = scaled[order] < -3.0e38
+            selected = torch.tensor(candidates, dtype=torch.int32)[order]
+            token_ids[row, :count] = torch.where(replaced, fallback, selected)
+            logprobs[row, :count] = torch.where(replaced, INVALID_LOGIT, scores[order])
     return token_ids, logprobs
 
 
@@ -204,18 +219,102 @@ def test_root_rebasing_keeps_artifact_immutable() -> None:
 @pytest.mark.parametrize("compact", [False, True])  # type: ignore[misc]
 @pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.cpu_test  # type: ignore[misc]
-def test_constraint_profile_widens_full_decode_batch(compact: bool) -> None:
+def test_constraint_profile_widens_full_decode_batch(
+    compact: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from vllm_gr.config import GRConfig
+    from vllm_gr.platforms.npu import candidates
     from vllm_gr.platforms.npu.ops.warmup import _profile_constraint_selection
 
     calls = []
+    windows: list[int] = []
+    score = candidates.score_selected_tokens
+
+    def observe_scores(window: torch.Tensor, *args: Any) -> torch.Tensor:
+        windows.append(window.shape[1])
+        return score(window, *args)
 
     def observe(logits: torch.Tensor, *args: Any) -> tuple[torch.Tensor, torch.Tensor]:
         calls.append((logits.shape, logits.dtype))
         return _fused_candidate_set_op(logits, *args)
 
     device = torch.device("cpu")
-    backend = AscendConstraintBackend(_table(), device=device, max_top_k=4, max_rows=16, op=observe)
+    # The widest unpadded stage still uses dense scoring, unlike the full head.
+    table = ConstraintTableArtifactCompiler(
+        _TableTokenizer(), 12288, tokenizer_digest="sha256:" + "b" * 64
+    ).compile_catalog([[str(i // 64), str(i + 128), "9000"] for i in range(8192)])
+    backend = AscendConstraintBackend(table, device=device, max_top_k=4, max_rows=16, op=observe)
+    backend.prepare_stage_vocab(compact)
+    if compact:
+        model = SimpleNamespace(
+            lm_head=torch.nn.Linear(2, 12288, bias=False, dtype=torch.bfloat16),
+            logits_processor=SimpleNamespace(scale=1.0, soft_cap=None),
+        )
+        backend.refresh_stage_projection(cast(Any, model))
+    calls.clear()
+    monkeypatch.setattr(candidates, "score_selected_tokens", observe_scores)
+    runner = SimpleNamespace(
+        device=device,
+        profile_full_logits=lambda rows: torch.zeros(rows, 12288, dtype=torch.bfloat16),
+        beam_execution=SimpleNamespace(gr_config=GRConfig(beam_max_width=4)),
+        vllm_config=SimpleNamespace(
+            scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=16),
+            model_config=SimpleNamespace(
+                head_dtype=None, dtype=torch.bfloat16, get_vocab_size=lambda: 12288
+            ),
+        ),
+    )
+    _profile_constraint_selection(runner, backend)
+    expected = [((16, 12288), torch.float32)]
+    if compact:
+        expected.extend([((n, 8320), torch.float32) for n in (4, 16, 16)])
+    assert calls == expected
+    assert windows == ([12288, 128, 8192, 1] if compact else [12288])
+    backend.close()
+
+
+@pytest.mark.parametrize("compact", [False, True])  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "batches,limit,budget,stage_rows,multi_batch",
+    [
+        ((1,), 4, 16, (1, 4, 8), 0),
+        ((2,), 4, 16, (2, 8, 16), 2),
+        ((1, 2, 4), 2, 16, (2, 8, 16), 2),
+        ((1, 2, 4), 4, 3, (2, 3, 3), 2),
+        ((4,), 4, 8, (4, 8, 8), 4),
+        ((4,), 4, 16, (4, 16, 16), 4),
+    ],
+)
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+def test_constraint_profile_probes_admitted_multi_root_routes(
+    compact: bool,
+    batches: tuple[int, ...],
+    limit: int,
+    budget: int,
+    stage_rows: tuple[int, int, int],
+    multi_batch: int,
+) -> None:
+    from vllm_gr.config import GRConfig
+    from vllm_gr.config.models import DeploymentOptions
+    from vllm_gr.platforms.npu.ops.warmup import _profile_constraint_selection
+
+    calls: list[torch.Size] = []
+
+    def observe(logits: torch.Tensor, *args: Any) -> tuple[torch.Tensor, torch.Tensor]:
+        calls.append(logits.shape)
+        return _fused_candidate_set_op(logits, *args)
+
+    device = torch.device("cpu")
+    table = ConstraintTableArtifactCompiler(
+        _TableTokenizer(), 512, tokenizer_digest="sha256:" + "b" * 64
+    ).compile_tries(
+        [
+            compile_relations_json([["1", "2", "3"], ["4", "5", "6"]]),
+            compile_relations_json([["7", "8", "9"]]),
+        ]
+    )
+    backend = AscendConstraintBackend(table, device=device, max_top_k=4, max_rows=16, op=observe)
     backend.prepare_stage_vocab(compact)
     if compact:
         model = SimpleNamespace(
@@ -224,29 +323,1110 @@ def test_constraint_profile_widens_full_decode_batch(compact: bool) -> None:
         )
         backend.refresh_stage_projection(cast(Any, model))
     calls.clear()
+    gr = GRConfig(beam_max_width=8, deployment=DeploymentOptions(beam_batch_sizes=batches))
     runner = SimpleNamespace(
         device=device,
-        beam_execution=SimpleNamespace(gr_config=GRConfig(beam_max_width=4)),
+        profile_full_logits=lambda rows: torch.zeros(rows, 512, dtype=torch.bfloat16),
+        # The table caps K at 4 even when the workspace admits wider rows.
+        beam_execution=SimpleNamespace(gr_config=gr),
         vllm_config=SimpleNamespace(
+            scheduler_config=SimpleNamespace(max_num_seqs=limit, max_num_batched_tokens=budget),
             model_config=SimpleNamespace(
                 head_dtype=None, dtype=torch.bfloat16, get_vocab_size=lambda: 512
-            )
+            ),
         ),
     )
     _profile_constraint_selection(runner, backend)
-    expected = [((16, 512), torch.float32)]
+    expected: list[tuple[int, int]] = []
+
+    def stage(count: int, columns: int) -> None:
+        expected.append((count, columns))
+        if not multi_batch:
+            return
+        width = count // multi_batch
+        half = multi_batch // 2 * width
+        expected.extend([(half, columns)] * 2)
+        if multi_batch == 4:
+            if columns == 512:
+                # Full heads process each contiguous run independently.
+                expected.extend([(width, columns)] * 4)
+            else:
+                # Compact heads group by root. The largest group runs first
+                # or last depending on which root occurs repeatedly.
+                expected.extend([(n * width, columns) for n in (3, 1, 1, 3)])
+
+    stage(stage_rows[-1], 512)
     if compact:
-        expected.append(((16, 128), torch.float32))
+        for count in stage_rows:
+            stage(count, 128)
     assert calls == expected
-    calls.clear()
-    runner.beam_workspace = SimpleNamespace(max_batch_size=2)
-    runner.beam_execution.gr_config = SimpleNamespace(
-        enable_sid_exclusions=True, beam_max_width=4, beam_candidate_width=None
-    )
-    _profile_constraint_selection(runner, backend)
-    # Normal selection, final masking and a narrower refill per projection.
-    assert calls == [shape for shape in expected for _ in range(3)]
     backend.close()
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "compact,final_width,split",
+    [
+        (False, 64, (128, 128)),
+        (False, 128, (128, 128)),
+        (False, 512, (128, 128)),
+        (True, 128, (64, 192)),
+        (True, 128, (128, 64, 64)),
+    ],
+)
+def test_reload_checks_reachable_routed_peak_before_publication(
+    monkeypatch: pytest.MonkeyPatch, compact: bool, final_width: int, split: tuple[int, ...]
+) -> None:
+    from vllm_gr.config import GRConfig
+    from vllm_gr.config.models import DeploymentOptions
+    from vllm_gr.platforms.npu.ops import warmup
+    from vllm_gr.v1.worker import hot_update
+
+    gr = GRConfig(
+        deployment=DeploymentOptions(
+            beam_batch_sizes=(4,), beam_width=(8, 64, final_width), candidate_width=(8, 8, 8)
+        )
+    )
+    model = SimpleNamespace(
+        lm_head=torch.nn.Linear(2, 512, bias=False, dtype=torch.bfloat16),
+        logits_processor=SimpleNamespace(scale=1.0, soft_cap=None),
+    )
+
+    def project(rows: int) -> torch.Tensor:
+        # The final output width is never consumed by a fourth projection.
+        assert rows == 4 * 64
+        return torch.zeros(rows, 512, dtype=torch.bfloat16)
+
+    runner = SimpleNamespace(
+        device=torch.device("cpu"),
+        synchronize=Mock(),
+        profile_constraint_prefill=Mock(),
+        profile_constraint_decode=Mock(),
+        profile_full_logits=project,
+        beam_execution=SimpleNamespace(gr_config=gr, suffix_memory_budget=_no_suffix_budget),
+        vllm_config=SimpleNamespace(
+            scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=2048),
+            model_config=SimpleNamespace(dtype=torch.bfloat16),
+        ),
+    )
+    table = _table(_ROOTS[: len(split)])
+
+    def backend() -> AscendConstraintBackend:
+        return AscendConstraintBackend(
+            table,
+            device=runner.device,
+            max_top_k=8,
+            max_rows=4 * final_width,
+            op=_fused_candidate_set_op,
+        )
+
+    def prepare(runner: Any, candidate: AscendConstraintBackend) -> None:
+        candidate.prepare_stage_vocab(candidate is initial or compact)
+        if candidate.stage_vocab is not None:
+            candidate.refresh_stage_projection(cast(Any, model))
+
+    initial, rejected, replacement = backend(), backend(), backend()
+    tables = hot_update.versioned_constraint_table(
+        runner,
+        initial,
+        prepare_backend=prepare,
+        validate_activation=warmup.validate_constraint_activation,
+    )
+    version = tables.version
+    monkeypatch.setattr(hot_update, "_load_trie", Mock(side_effect=[rejected, replacement]))
+    # Full heads concatenate contiguous groups. Compact grouping sorts
+    # (1, 1, 0, 1) so the smaller group's results are live for the larger one.
+    cat = torch.cat
+
+    def fail_concat(parts: list[torch.Tensor], dim: int = 0) -> torch.Tensor:
+        if tuple(part.shape[0] for part in parts) == split:
+            raise torch.OutOfMemoryError("routed results")
+        return cat(parts, dim=dim)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "cat", fail_concat)
+        with pytest.raises(torch.OutOfMemoryError, match="routed results"):
+            tables.reload("new", "v2")
+    assert tables.version == version and tables.current is initial
+    assert rejected.state is BackendState.CLOSED and initial.state is BackendState.READY
+    assert tables.reload("new", "v2") is replacement
+    assert tables.current is replacement
+    tables.close()
+
+
+def _terminal_bank(scores: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    shape = (*scores.shape, 3)
+    return (
+        torch.zeros(shape, dtype=torch.int32),
+        scores,
+        torch.zeros(shape, dtype=torch.long),
+        torch.ones_like(scores, dtype=torch.bool),
+        torch.zeros_like(scores, dtype=torch.long),
+    )
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+def test_activation_packs_expanded_terminal_width(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm_gr.config import GRConfig
+    from vllm_gr.config.models import DeploymentOptions
+    from vllm_gr.constraints.backend import ConstraintOutput
+    from vllm_gr.platforms.npu.ops import warmup
+
+    gr = GRConfig(
+        deployment=DeploymentOptions(
+            beam_batch_sizes=(8,),
+            beam_width=(8, 8, 1024),
+            candidate_width=(8, 8, 128),
+            result_width=1024,
+        )
+    )
+    # The token budget limits inputs to 64 rows. No further Decode consumes
+    # the 1,024 results per request, so that limit cannot cap the output.
+    scratch = torch.empty(8, 8 * 128)
+    indices = torch.empty_like(scratch, dtype=torch.long)
+    bank = _terminal_bank(torch.full((8, 1024), 9.0))
+    output_view = Mock(return_value=bank)
+    runner = SimpleNamespace(
+        device=torch.device("cpu"),
+        beam_workspace=SimpleNamespace(
+            scores_view=Mock(return_value=(None, scratch, indices)), output_view=output_view
+        ),
+        beam_execution=SimpleNamespace(gr_config=gr, beams=None),
+    )
+    selected = ConstraintOutput(
+        torch.zeros(64, 128, dtype=torch.int32),
+        torch.zeros(64, 128),
+        torch.ones(64, 128, dtype=torch.bool),
+    )
+    cat = Mock(wraps=torch.cat)
+    monkeypatch.setattr(torch, "cat", cat)
+    warmup._profile_beam_advance(runner, 8, 1, selected)
+    cat.assert_not_called()
+    warmup._profile_beam_advance(runner, 8, 2, selected)
+    output_view.assert_called_once_with(None, 8, 1024, 3, torch.int32)
+    cat.assert_called_once()
+    fields = cat.call_args.args[0]
+    assert [t.shape for t in fields] == [(8, 1024, n) for n in (3, 3, 1, 1)]
+    assert all(t.dtype == torch.int32 for t in fields)
+    assert fields[0].data_ptr() == bank[0].data_ptr()
+    assert fields[2].data_ptr() == bank[1].data_ptr()
+    assert (bank[1] == 9).all()
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+@pytest.mark.parametrize("result_width", [32, 256])  # type: ignore[misc]
+def test_reload_profiles_xllm_final_without_touching_leased_state(
+    monkeypatch: pytest.MonkeyPatch, result_width: int
+) -> None:
+    from vllm_gr.config import GRConfig
+    from vllm_gr.config.models import DeploymentOptions
+    from vllm_gr.constraints.backend import ConstraintOutput
+    from vllm_gr.platforms.npu.ops import warmup
+
+    width = 256
+    gr = GRConfig(beam_max_width=width, deployment=DeploymentOptions(result_width=result_width))
+    leased = torch.full((1, width), 7.0)
+    scratch = torch.empty(1, width * width)
+    indices = torch.empty_like(scratch, dtype=torch.long)
+    runner = SimpleNamespace(
+        device=SimpleNamespace(type="npu"),
+        beam_workspace=SimpleNamespace(
+            scores_view=Mock(return_value=(None, scratch, indices)),
+            output_view=Mock(return_value=_terminal_bank(torch.zeros_like(leased))),
+        ),
+        beam_execution=SimpleNamespace(gr_config=gr, beams=SimpleNamespace(scores=leased)),
+    )
+    selected = ConstraintOutput(
+        torch.zeros(width, width, dtype=torch.int32),
+        torch.zeros(width, width),
+        torch.ones(width, width, dtype=torch.bool),
+    )
+    sort = Mock(wraps=torch.sort)
+    final = Mock(side_effect=torch.OutOfMemoryError("terminal decision"))
+    monkeypatch.setattr(torch, "sort", sort)
+    monkeypatch.setattr(warmup, "select_xllm_beams", final)
+    # Both R=32 and R=256 are admissible regardless of the deployment default.
+    # The first Decode must not run the terminal-only selector at W=256.
+    warmup._profile_beam_advance(runner, 1, 1, selected)
+    final.assert_not_called()
+    with pytest.raises(torch.OutOfMemoryError, match="terminal decision"):
+        warmup._profile_beam_advance(runner, 1, 2, selected)
+    assert sort.call_count == 2 and final.call_count == 1
+    previous, ids, scores, mask = final.call_args.args
+    assert final.call_args.kwargs["is_last"]
+    assert previous.parent_history.shape == (1, width, 2)
+    assert previous.scores.data_ptr() != leased.data_ptr()
+    assert (leased == 7).all()
+    assert ids.data_ptr() == selected.token_ids.data_ptr()
+    assert scores.data_ptr() == selected.logprobs.data_ptr()
+    assert mask.data_ptr() == selected.valid_mask.data_ptr()
+
+    # The xLLM selector owns an additional state that survives until packing.
+    final.side_effect = None
+    packed = Mock()
+    final.return_value = SimpleNamespace(state=SimpleNamespace(pack=packed))
+    warmup._profile_beam_advance(runner, 1, 2, selected)
+    packed.assert_called_once_with(include_parents=True, include_scores=True)
+    assert (leased == 7).all()
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+@pytest.mark.parametrize("failure", ["stable sort", "output packing"])  # type: ignore[misc]
+def test_reload_sort_failure_preserves_leased_table_and_beam_state(
+    monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    import weakref
+
+    from vllm_gr.config import GRConfig
+    from vllm_gr.config.models import DeploymentOptions
+    from vllm_gr.platforms.npu.ops import warmup
+    from vllm_gr.v1.worker import hot_update
+
+    scratch = (torch.zeros(2, 16), torch.empty(2, 16), torch.empty(2, 16, dtype=torch.int64))
+    banks = (torch.full((2, 4), 7.0), torch.full((2, 4), 9.0))
+    live: list[Any] = []
+
+    def scores_view(batch: int, width: int, k: int) -> tuple[torch.Tensor, ...]:
+        assert (batch, width, k) == (2, 4, 4)
+        return scratch
+
+    def project(rows: int) -> torch.Tensor:
+        # A strided full head stays live through the Beam decision.
+        assert all(ref() is None for ref in live)
+        original = torch.zeros(rows, 513)[:, :512]
+        live[:] = [weakref.ref(original)]
+        return original
+
+    runner = SimpleNamespace(
+        device=torch.device("cpu"),
+        synchronize=Mock(),
+        profile_constraint_prefill=Mock(),
+        profile_constraint_decode=Mock(),
+        profile_full_logits=project,
+        beam_workspace=SimpleNamespace(
+            max_batch_size=2,
+            max_beam_width=4,
+            max_candidate_width=4,
+            scores_view=scores_view,
+            output_view=Mock(return_value=_terminal_bank(banks[1])),
+            score_banks=banks,
+        ),
+        beam_execution=SimpleNamespace(
+            gr_config=GRConfig(
+                beam_max_width=4, deployment=DeploymentOptions(beam_batch_sizes=(2,))
+            ),
+            beams=SimpleNamespace(scores=banks[0]),
+            suffix_memory_budget=_no_suffix_budget,
+        ),
+        vllm_config=SimpleNamespace(
+            scheduler_config=SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=8),
+            model_config=SimpleNamespace(dtype=torch.float32),
+        ),
+    )
+    table = _table([[(0, 0, 101)], [(0, 0, 102)]])
+
+    def backend() -> AscendConstraintBackend:
+        return AscendConstraintBackend(
+            table, device=runner.device, max_top_k=4, max_rows=8, op=_fused_candidate_set_op
+        )
+
+    initial, rejected, replacement = backend(), backend(), backend()
+    tables = hot_update.versioned_constraint_table(
+        runner,
+        initial,
+        prepare_backend=lambda r, b: b.prepare_stage_vocab(False),
+        validate_activation=warmup.validate_constraint_activation,
+    )
+    version, leased = tables.acquire()
+    select = AscendConstraintBackend.select_for_rows
+    sort = torch.sort
+    calls = 0
+
+    def observe(backend: AscendConstraintBackend, *args: Any) -> Any:
+        # Only the projection may remain live between two routing patterns.
+        assert all(ref() is None for ref in live[1:])
+        result = select(backend, *args)
+        live[1:] = [weakref.ref(t) for t in (result.token_ids, result.logprobs, result.valid_mask)]
+        return result
+
+    def check_sort(scores: torch.Tensor, **kwargs: Any) -> Any:
+        nonlocal calls
+        assert scores.shape == (2, 16) and kwargs["stable"] and kwargs["descending"]
+        assert kwargs["out"][0] is scratch[1] and kwargs["out"][1] is scratch[2]
+        assert len(live) == 4 and all(ref() is not None for ref in live)
+        assert scores.data_ptr() == live[2]().data_ptr()
+        calls += 1
+        if calls == 1 and failure == "stable sort":
+            raise torch.OutOfMemoryError("stable sort")
+        return sort(scores, **kwargs)
+
+    pack = warmup.BeamState.pack
+
+    def check_pack(state: Any, **kwargs: Any) -> torch.Tensor:
+        assert state.scores is banks[1]
+        assert len(live) == 4 and all(ref() is not None for ref in live)
+        if calls == 1 and failure == "output packing":
+            raise torch.OutOfMemoryError("output packing")
+        return pack(state, **kwargs)
+
+    monkeypatch.setattr(hot_update, "_load_trie", Mock(side_effect=[rejected, replacement]))
+    with monkeypatch.context() as patch:
+        patch.setattr(AscendConstraintBackend, "select_for_rows", observe)
+        patch.setattr(torch, "sort", check_sort)
+        patch.setattr(warmup.BeamState, "pack", check_pack)
+        with pytest.raises(torch.OutOfMemoryError, match=failure):
+            tables.reload("new", "v2")
+        assert rejected.state is BackendState.CLOSED
+        assert tables.version == version and tables.current is initial
+        assert tables.reload("new", "v2") is replacement
+        assert calls == 3  # Retry checks both the replacement and the leased table.
+    assert runner.beam_execution.beams.scores is banks[0]
+    assert all(ref() is None for ref in live)
+    assert (banks[0] == 7).all() and (banks[1] == 9).all()
+    metadata = ConstraintMetadata(torch.zeros(1, 3, dtype=torch.int32), torch.ones(1), 2, 1)
+    assert leased.select_for_rows(torch.zeros(1, 512), metadata, (0,)).token_ids.item() == 101
+    tables.release(version)
+    tables.close()
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+def test_suffix_budget_uses_reachable_transitions_and_history(tmp_path: Path) -> None:
+    from vllm_gr.config import GRConfig
+    from vllm_gr.config.models import (
+        ConstraintConfig,
+        ConstraintMode,
+        ConstraintTableSpec,
+        DeploymentOptions,
+    )
+    from vllm_gr.platforms.npu.beam_runner import AscendBeamExecution
+    from vllm_gr.platforms.npu.beam_state import PackedSuffixKV
+
+    mib = 1 << 20
+    model = SimpleNamespace(
+        dtype=torch.bfloat16,
+        head_dtype=None,
+        get_vocab_size=lambda: 512,
+        hf_config=SimpleNamespace(num_hidden_layers=16, num_key_value_heads=8, head_dim=128),
+    )
+
+    def execution(
+        widths: tuple[int, ...], candidates: tuple[int, ...], top_k: int, steps: int
+    ) -> Any:
+        spec = ConstraintTableSpec(
+            path=str(tmp_path / "table.safetensors"),
+            enabled=True,
+            max_top_k=top_k,
+            artifact_digest="sha256:" + "a" * 64,
+            tokenizer_digest="sha256:" + "b" * 64,
+        )
+        gr = GRConfig(
+            beam_max_decode_steps=steps,
+            deployment=DeploymentOptions(beam_width=widths, candidate_width=candidates),
+            constraint=ConstraintConfig(ConstraintMode.TABLE, spec),
+        )
+        runner = SimpleNamespace(
+            device=torch.device("cpu"),
+            graph_manager=None,
+            synchronize=Mock(),
+            vllm_config=SimpleNamespace(
+                model_config=model,
+                scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=512),
+            ),
+        )
+        return AscendBeamExecution(runner, gr, {})
+
+    # The first Decode reorder can only grow 32 -> 128 at batch 4.
+    dynamic = execution((32, 128, 128), (32, 32, 32), 32, 3)
+    offsets = 4 * 8  # One int64 row offset per request per eager bank.
+    budget = dynamic.suffix_memory_budget()
+    assert dynamic.suffix_memory_bytes() == budget.missing_bytes == 80 * mib + 2 * offsets
+    assert budget.stage_missing_bytes(0, 4) == 0
+    assert budget.stage_missing_bytes(1, 4) == 80 * mib + 2 * offsets
+    assert budget.stage_missing_bytes(2, 4) == 64 * mib + offsets
+    assert budget.stage_missing_bytes(2, 2) == 32 * mib + offsets // 2
+    assert budget.stage_shapes(1, 4) == (
+        (32, (16 * mib, offsets, 16 * mib), (16 * mib, offsets, 64 * mib, offsets)),
+    )
+    assert budget.stage_shapes(2, 4) == ((128, (64 * mib, offsets), ()),)
+    # At K=96 the narrower same-width path retains scratch. Its reservation
+    # must not be added to the wider 128-row-per-request projection.
+    mixed = execution((96, 128, 128), (96, 96, 96), 96, 3)
+    assert mixed.suffix_memory_budget().stage_shapes(2, 4) == (
+        (128, (64 * mib, offsets), ()),
+        (96, (48 * mib, offsets, 48 * mib), ()),
+    )
+    # A bank at 128 is only reachable for the terminal Decode, so a live
+    # eager bank needs no same-width scratch reservation.
+    dynamic.suffix = PackedSuffixKV(range(16), 4, 128, 8, 2, 128, device="meta", dtype=model.dtype)
+    budget = dynamic.suffix_memory_budget()
+    assert budget.missing_bytes == 16 * mib + offsets
+    assert budget.stage_missing_bytes(2, 4) == 0
+
+    # Constrained admission fixes max_tokens to three even when the runtime
+    # supports more steps, so history slots stay at two.
+    for steps in (3, 6):
+        fixed = execution((128, 128, 128), (128, 128, 128), 128, steps)
+        assert fixed.suffix_memory_bytes() == 128 * mib + offsets
+        budget = fixed.suffix_memory_budget()
+        # A same-width scratch tensor survives until terminal output retirement.
+        assert budget.missing_bytes == budget.stage_missing_bytes(2, 4) == 128 * mib + offsets
+
+    # A loaded constraint backend also identifies table mode when a partial
+    # runner configuration omits the table specification.
+    partial = GRConfig(
+        beam_max_decode_steps=6,
+        deployment=DeploymentOptions(beam_width=(128, 128, 128), candidate_width=(128, 128, 128)),
+    )
+    runner = SimpleNamespace(
+        device=torch.device("cpu"),
+        graph_manager=None,
+        synchronize=Mock(),
+        vllm_config=SimpleNamespace(
+            model_config=model,
+            scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=512),
+        ),
+    )
+    loaded = AscendBeamExecution(runner, partial, {})
+    loaded.constraint_backend = SimpleNamespace(
+        tables={"v": SimpleNamespace(info=SimpleNamespace(max_top_k=128))}
+    )
+    assert loaded.suffix_memory_bytes() == 128 * mib + offsets
+    assert loaded.suffix_memory_budget().missing_bytes == 128 * mib + offsets
+
+    # Captured Decode banks also use their captured history capacity.
+    captured_steps = execution((128, 128, 128), (128, 128, 128), 128, 6)
+    captured_steps.runner.graph_manager = SimpleNamespace(
+        steps=5,
+        decode={"shape": True},
+        decode_bank=lambda *_: None,
+    )
+    assert captured_steps.suffix_memory_bytes() == 320 * mib + offsets
+    assert captured_steps.suffix_memory_budget().missing_bytes == 320 * mib + offsets
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+def test_reload_uses_survivor_rows_for_compact_decode(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from vllm_gr.config import GRConfig
+    from vllm_gr.config.models import (
+        ConstraintConfig,
+        ConstraintMode,
+        ConstraintTableSpec,
+        DeploymentOptions,
+    )
+    from vllm_gr.platforms.npu.ops import warmup
+    from vllm_gr.v1.worker import hot_update
+
+    table = _table([[(i % 128, i, i % 128) for i in range(8192)]], vocab_size=12288)
+    model = SimpleNamespace(
+        lm_head=torch.nn.Linear(2, 12288, bias=False, dtype=torch.bfloat16),
+        logits_processor=SimpleNamespace(scale=1.0, soft_cap=None),
+    )
+    spec = ConstraintTableSpec(
+        path=str(tmp_path / "table.safetensors"),
+        enabled=True,
+        max_top_k=32,
+        artifact_digest="sha256:" + "a" * 64,
+        tokenizer_digest="sha256:" + "b" * 64,
+    )
+    runner = SimpleNamespace(
+        device=torch.device("cpu"),
+        synchronize=Mock(),
+        profile_constraint_prefill=Mock(),
+        profile_constraint_decode=Mock(),
+        beam_execution=SimpleNamespace(
+            gr_config=GRConfig(
+                deployment=DeploymentOptions(
+                    beam_width=(32, 128, 128), candidate_width=(32, 32, 32)
+                ),
+                constraint=ConstraintConfig(ConstraintMode.TABLE, spec),
+            ),
+            suffix_memory_budget=_no_suffix_budget,
+        ),
+        vllm_config=SimpleNamespace(
+            scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=512),
+            model_config=SimpleNamespace(dtype=torch.bfloat16),
+        ),
+    )
+
+    def backend() -> AscendConstraintBackend:
+        return AscendConstraintBackend(
+            table, device=runner.device, max_top_k=32, max_rows=512, op=_fused_candidate_set_op
+        )
+
+    def prepare(runner: Any, candidate: AscendConstraintBackend) -> None:
+        candidate.prepare_stage_vocab(True)
+        candidate.refresh_stage_projection(cast(Any, model))
+
+    replacement = backend()
+    tables = hot_update.versioned_constraint_table(
+        runner,
+        backend(),
+        prepare_backend=prepare,
+        validate_activation=warmup.validate_constraint_activation,
+    )
+    rows: list[int] = []
+    select = replacement.select_for_rows
+
+    def check_rows(logits: torch.Tensor, metadata: ConstraintMetadata, roots: Any) -> Any:
+        count = logits.shape[0]
+        assert count == metadata.prefix_token_ids.shape[0] == len(roots)
+        if metadata.current_step == 1 and count > 128:
+            raise torch.OutOfMemoryError("oversized first Decode")
+        rows.append(count)
+        return select(logits, metadata, roots)
+
+    monkeypatch.setattr(replacement, "select_for_rows", check_rows)
+    monkeypatch.setattr(hot_update, "_load_trie", lambda *_: replacement)
+    assert tables.reload("new", "v2") is replacement
+    assert tables.current is replacement and rows == [4, 128, 512]
+    tables.close()
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+def test_reload_validation_reserves_non_resident_suffix_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import weakref
+
+    from vllm_gr.config import GRConfig
+    from vllm_gr.platforms.npu import candidates
+    from vllm_gr.platforms.npu.ops import warmup
+
+    device = torch.device("cpu")
+    table = ConstraintTableArtifactCompiler(
+        _TableTokenizer(), 512, tokenizer_digest="sha256:" + "b" * 64
+    ).compile_catalog([["1", "2", "3"]])
+    backend = AscendConstraintBackend(
+        table, device=device, max_top_k=4, max_rows=16, op=_fused_candidate_set_op
+    )
+    backend.prepare_stage_vocab(False)
+    runner = SimpleNamespace(
+        device=device,
+        profile_full_logits=lambda rows: torch.zeros(rows, 512, dtype=torch.bfloat16),
+        synchronize=lambda: None,
+        profile_constraint_prefill=Mock(),
+        profile_constraint_decode=Mock(),
+        beam_execution=SimpleNamespace(
+            gr_config=GRConfig(beam_max_width=4),
+            suffix_memory_budget=lambda: SimpleNamespace(
+                missing_bytes=4096,
+                stage_shapes=lambda step, batch: (
+                    (4, (2048,), (4096,)) if step == 1 else (4, (3072,), ()),
+                ),
+            ),
+        ),
+        vllm_config=SimpleNamespace(
+            scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=16),
+            model_config=SimpleNamespace(
+                head_dtype=None, dtype=torch.bfloat16, get_vocab_size=lambda: 512
+            ),
+        ),
+    )
+    refs: list[Any] = []
+    empty = torch.empty
+
+    def record(size: Any, **kwargs: Any) -> torch.Tensor:
+        tensor = empty(size, **kwargs)
+        if kwargs.get("dtype") == torch.uint8 and size in (2048, 3072, 4096):
+            refs.append((size, weakref.ref(tensor)))
+        return tensor
+
+    monkeypatch.setattr(torch, "empty", record)
+    score = candidates.score_selected_tokens
+    seen = []
+
+    def check(window: torch.Tensor, *args: Any) -> torch.Tensor:
+        assert refs[-1][1]() is not None
+        assert all(ref() is None for _, ref in refs[:-1])
+        seen.append((window.shape, refs[-1][0]))
+        return score(window, *args)
+
+    monkeypatch.setattr(candidates, "score_selected_tokens", check)
+    reorder = warmup._profile_reorder_indices
+
+    def check_reorder(*args: Any) -> torch.Tensor:
+        assert refs[-1][0] == 4096 and refs[-1][1]() is not None
+        indices: torch.Tensor = reorder(*args)
+        assert indices.tolist() == [i * 4 for i in range(4) for _ in range(4)]
+        return indices
+
+    monkeypatch.setattr(warmup, "_profile_reorder_indices", check_reorder)
+    warmup.validate_constraint_activation(runner, [backend])
+    assert seen == [((16, 512), 2048), ((16, 512), 3072)]
+    assert [size for size, _ in refs] == [2048, 4096, 3072]
+    assert refs[-1][1]() is None
+
+    def fail(*args: Any) -> torch.Tensor:
+        raise RuntimeError("probe failed")
+
+    monkeypatch.setattr(candidates, "score_selected_tokens", fail)
+    with pytest.raises(RuntimeError, match="probe failed"):
+        warmup.validate_constraint_activation(runner, [backend])
+    assert refs[-1][1]() is None
+    backend.close()
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+@pytest.mark.parametrize("failure", ["suffix", "top-k"])  # type: ignore[misc]
+def test_reload_checks_decode_peak_before_switch(
+    monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    pytest.importorskip("vllm")
+    from vllm_gr.config import GRConfig
+    from vllm_gr.config.models import DeploymentOptions
+    from vllm_gr.platforms.npu.acl_graph import AscendGraphManager
+    from vllm_gr.platforms.npu.beam_runner import AscendBeamExecution
+    from vllm_gr.platforms.npu.ops import warmup
+    from vllm_gr.v1.worker import hot_update
+
+    gr = GRConfig(
+        deployment=DeploymentOptions(beam_width=(32, 128, 128), candidate_width=(32, 64, 64))
+    )
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            dtype=torch.bfloat16,
+            head_dtype=None,
+            get_vocab_size=lambda: 512,
+            hf_config=SimpleNamespace(num_hidden_layers=16, num_key_value_heads=8, head_dim=128),
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=512),
+    )
+    graph: Any = object.__new__(AscendGraphManager)
+    graph.decode = {}
+    mib = 1 << 20
+    for batch in (1, 2, 4):
+        storage = torch.empty(batch * 16 * mib, device="meta", dtype=torch.uint8)
+        bank = SimpleNamespace(batch_size=batch, beam_width=128, steps=2, storage=storage)
+        graph.decode[batch, 128] = SimpleNamespace(ready=True, suffix_bank=bank)
+    runner = SimpleNamespace(
+        device=torch.device("cpu"),
+        vllm_config=config,
+        graph_manager=graph,
+        synchronize=Mock(),
+        profile_constraint_prefill=Mock(),
+        profile_constraint_decode=Mock(),
+        profile_full_logits=lambda rows: torch.zeros(rows, 512, dtype=torch.bfloat16),
+    )
+    execution = runner.beam_execution = AscendBeamExecution(runner, gr, {})
+    offsets = 4 * 8
+    assert execution.suffix_memory_bytes() == 128 * mib + offsets
+    # B=4 needs 64 MiB scratch at W=128 and an eager bank plus scratch at W=127.
+    assert execution.suffix_memory_budget().missing_bytes == 127 * mib + offsets
+    assert execution.suffix_memory_budget().stage_shapes(2, 4) == (
+        (128, (64 * mib,), ()),
+        (127, (127 * mib // 2, offsets, 127 * mib // 2), ()),
+    )
+    graph.decode[4, 128].ready = False
+    assert execution.suffix_memory_budget().missing_bytes == 128 * mib + offsets
+    graph.decode[4, 128].ready = True
+    # The graph retains its bank when the owner retires. Only scratch is freed.
+    execution.suffix = graph.decode[4, 128].suffix_bank
+    execution._suffix_scratch = torch.empty_like(execution.suffix.storage)
+    assert execution.suffix_memory_budget().missing_bytes == 63 * mib + offsets
+    # The bank may already be cleared while scratch is still being retired.
+    execution.suffix = None
+    assert execution.suffix_memory_budget().missing_bytes == 63 * mib + offsets
+    # Even fully credited storage cannot turn an eager W=127 forward into a graph.
+    execution._suffix_scratch = torch.empty(128 * mib, device="meta", dtype=torch.uint8)
+    assert execution.suffix_memory_budget().stage_shapes(2, 4) == ((128, (), ()), (127, (), ()))
+    execution._release_after_fence()
+
+    table = ConstraintTableArtifactCompiler(
+        _TableTokenizer(), 512, tokenizer_digest="sha256:" + "b" * 64
+    ).compile_catalog([["1", "2", "3"]])
+
+    def backend() -> AscendConstraintBackend:
+        return AscendConstraintBackend(
+            table, device=runner.device, max_top_k=128, max_rows=512, op=_fused_candidate_set_op
+        )
+
+    initial, replacement = backend(), backend()
+    tables = hot_update.versioned_constraint_table(
+        runner,
+        initial,
+        prepare_backend=lambda r, b: b.prepare_stage_vocab(False),
+        validate_activation=warmup.validate_constraint_activation,
+    )
+    version = tables.version
+    monkeypatch.setattr(hot_update, "_load_trie", lambda *_: replacement)
+    empty = torch.empty
+
+    def allocate(size: Any, **kwargs: Any) -> torch.Tensor:
+        if kwargs.get("dtype") == torch.uint8 and isinstance(size, int):
+            if failure == "suffix" and size == 127 * mib // 2:
+                raise torch.OutOfMemoryError("suffix")
+            kwargs["device"] = "meta"
+        return empty(size, **kwargs)
+
+    select_rows = replacement.select_for_rows
+
+    def select(logits: torch.Tensor, metadata: ConstraintMetadata, roots: Any) -> Any:
+        if failure == "top-k" and logits.shape[0] == 512:
+            assert metadata.top_k == 128
+            raise torch.OutOfMemoryError("top-k")
+        return select_rows(logits, metadata, roots)
+
+    monkeypatch.setattr(torch, "empty", allocate)
+    monkeypatch.setattr(replacement, "select_for_rows", select)
+    with pytest.raises(torch.OutOfMemoryError, match=failure):
+        tables.reload("new", "v2")
+    assert tables.current is initial and tables.version == version
+    assert replacement.state is BackendState.CLOSED
+    tables.close()
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+def test_reload_reuses_retiring_eager_suffix_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    import weakref
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    pytest.importorskip("vllm")
+    from vllm_gr.config import GRConfig
+    from vllm_gr.platforms.npu.beam_runner import AscendBeamExecution
+    from vllm_gr.platforms.npu.beam_state import PackedSuffixKV
+    from vllm_gr.platforms.npu.ops import warmup
+    from vllm_gr.v1.worker import hot_update
+
+    model = SimpleNamespace(
+        dtype=torch.bfloat16,
+        head_dtype=None,
+        get_vocab_size=lambda: 512,
+        hf_config=SimpleNamespace(num_hidden_layers=16, num_key_value_heads=8, head_dim=128),
+    )
+    runner = SimpleNamespace(
+        device=torch.device("cpu"),
+        graph_manager=None,
+        profile_full_logits=lambda rows: torch.zeros(rows, 512, dtype=torch.bfloat16),
+        synchronize=Mock(),
+        profile_constraint_prefill=Mock(),
+        # A Mock would retain the credited buffers in its call history.
+        profile_constraint_decode=lambda budget: None,
+        vllm_config=SimpleNamespace(
+            model_config=model,
+            scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=512),
+        ),
+    )
+
+    def backend() -> AscendConstraintBackend:
+        return AscendConstraintBackend(
+            _table(), device=runner.device, max_top_k=128, max_rows=512, op=_fused_candidate_set_op
+        )
+
+    tables = hot_update.versioned_constraint_table(
+        runner,
+        backend(),
+        prepare_backend=lambda r, b: b.prepare_stage_vocab(False),
+        validate_activation=warmup.validate_constraint_activation,
+    )
+    execution = runner.beam_execution = AscendBeamExecution(
+        runner, GRConfig(beam_max_width=128), {}, tables
+    )
+    execution._active_version, execution._active_backend = tables.acquire()
+    execution.suffix = PackedSuffixKV(
+        range(16), 4, 128, 8, 2, 128, device="meta", dtype=model.dtype
+    )
+    mib = 1 << 20
+    assert execution.suffix_memory_budget().missing_bytes == 64 * mib
+    execution._suffix_scratch = execution.suffix.new_scratch()
+    assert execution.suffix_memory_budget().missing_bytes == 0
+    reservations = []
+    empty = torch.empty
+
+    def allocate(size: Any, **kwargs: Any) -> torch.Tensor:
+        if kwargs.get("dtype") == torch.uint8 and isinstance(size, int):
+            live = 128 * mib if execution.suffix is not None else 0
+            if live + size > 192 * mib:
+                raise torch.OutOfMemoryError("suffix limit")
+            reservations.append(size)
+            kwargs["device"] = "meta"
+        return empty(size, **kwargs)
+
+    during, after = backend(), backend()
+    monkeypatch.setattr(hot_update, "_load_trie", Mock(side_effect=[during, after]))
+    monkeypatch.setattr(torch, "empty", allocate)
+    bank = weakref.ref(execution.suffix.storage)
+    scratch = weakref.ref(execution._suffix_scratch)
+    selecting, cleared = Event(), Event()
+    release, select = tables.release, during.select_for_rows
+
+    def retire() -> None:
+        assert selecting.wait(10)
+        execution._release_after_fence()
+
+    def release_lease(version: str) -> None:
+        # Both owner references are gone before release takes the reload lock.
+        cleared.set()
+        release(version)
+
+    def check_selection(*args: Any) -> Any:
+        selecting.set()
+        assert cleared.wait(10)
+        assert execution.suffix is None and execution._suffix_scratch is None
+        assert bank() is not None and scratch() is not None
+        return select(*args)
+
+    fences: list[bool] = []
+    runner.synchronize.side_effect = lambda: fences.append(
+        bank() is not None and scratch() is not None
+    )
+    monkeypatch.setattr(tables, "release", release_lease)
+    monkeypatch.setattr(during, "select_for_rows", check_selection)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        retired = pool.submit(retire)
+        assert tables.reload("during", "v2") is during
+        retired.result(timeout=10)
+    assert fences == [True]
+    assert bank() is None and scratch() is None
+    assert not reservations
+    assert tables.reload("after", "v3") is after
+    assert sorted(reservations) == sorted(
+        size for batch in (1, 2, 4) for size in (batch * 16 * mib, batch * 8, batch * 16 * mib)
+    )
+    tables.close()
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+@pytest.mark.parametrize("failure", ["projection", "copy", "selection"])  # type: ignore[misc]
+def test_reload_full_head_failure_keeps_compact_version(
+    monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    import weakref
+
+    pytest.importorskip("vllm")
+    from vllm_gr.config import GRConfig
+    from vllm_gr.platforms.npu.beam_runner import prepare_constraint_backend
+    from vllm_gr.platforms.npu.model_runner import AscendModelRunner
+    from vllm_gr.platforms.npu.ops import warmup
+    from vllm_gr.v1.worker import hot_update
+
+    device = torch.device("cpu")
+    config = SimpleNamespace(
+        additional_config={},
+        scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=16),
+        model_config=SimpleNamespace(
+            dtype=torch.bfloat16,
+            head_dtype=torch.float16,
+            get_hidden_size=lambda: 8,
+            get_vocab_size=lambda: 511,
+        ),
+    )
+    runner: Any = AscendModelRunner(cast(Any, config), device)
+    runner.beam_execution = SimpleNamespace(
+        gr_config=GRConfig(beam_max_width=4),
+        suffix_memory_budget=_no_suffix_budget,
+    )
+    runner.synchronize = Mock()
+    runner.profile_constraint_prefill = Mock()
+    runner.profile_constraint_decode = Mock()
+    head = torch.nn.Linear(8, 512, bias=False, dtype=torch.bfloat16)
+    original: Any = None
+
+    def compute_logits(hidden: torch.Tensor) -> torch.Tensor:
+        nonlocal original
+        assert hidden.shape == (16, 8) and hidden.dtype == torch.bfloat16
+        if failure == "projection":
+            raise torch.OutOfMemoryError("projection")
+        logits = torch.nn.functional.linear(hidden.half(), head.weight.half())[:, :511]
+        original = weakref.ref(logits)
+        return logits
+
+    runner.model = SimpleNamespace(
+        lm_head=head,
+        logits_processor=SimpleNamespace(scale=1.0, soft_cap=None, head_dtype=torch.float16),
+        compute_logits=compute_logits,
+    )
+
+    def backend(count: int) -> AscendConstraintBackend:
+        table = _table([[(i % 4, i, 1) for i in range(count)]], vocab_size=511)
+        return AscendConstraintBackend(
+            table, device=device, max_top_k=4, max_rows=16, op=_fused_candidate_set_op
+        )
+
+    initial, replacement = backend(4), backend(510)
+    tables = hot_update.versioned_constraint_table(
+        runner,
+        initial,
+        prepare_backend=lambda r, b: prepare_constraint_backend(r, b, stage_lm_head=True),
+        validate_activation=warmup.validate_constraint_activation,
+    )
+    assert initial.stage_projection is not None
+    version = tables.version
+    contiguous = torch.Tensor.contiguous
+
+    def copy(tensor: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
+        if original is not None and original() is tensor and failure == "copy":
+            raise torch.OutOfMemoryError("copy")
+        return contiguous(tensor, *args, **kwargs)
+
+    def select(logits: torch.Tensor, metadata: ConstraintMetadata, roots: Any) -> None:
+        assert logits.shape == (16, 511) and logits.is_contiguous()
+        assert original() is not None and original().stride(0) == 512
+        assert original().data_ptr() != logits.data_ptr()
+        raise torch.OutOfMemoryError("selection")
+
+    monkeypatch.setattr(hot_update, "_load_trie", lambda *_: replacement)
+    monkeypatch.setattr(torch.Tensor, "contiguous", copy)
+    monkeypatch.setattr(replacement, "select_for_rows", select)
+    with pytest.raises(torch.OutOfMemoryError, match=failure):
+        tables.reload("full", "v2")
+    assert tables.current is initial and tables.version == version
+    assert initial.state is BackendState.READY and replacement.state is BackendState.CLOSED
+    tables.close()
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+def test_reload_uses_request_rows_for_wide_compact_prefill(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm_gr.config import GRConfig
+    from vllm_gr.platforms.npu.ops import warmup
+    from vllm_gr.v1.worker import hot_update
+
+    table = _table([[(i, i % 128, i % 128) for i in range(8192)]], vocab_size=12288)
+    model = SimpleNamespace(
+        lm_head=torch.nn.Linear(2, 12288, bias=False, dtype=torch.bfloat16),
+        logits_processor=SimpleNamespace(scale=1.0, soft_cap=None),
+    )
+    runner = SimpleNamespace(
+        device=torch.device("cpu"),
+        synchronize=Mock(),
+        profile_constraint_prefill=Mock(),
+        profile_constraint_decode=Mock(),
+        beam_execution=SimpleNamespace(
+            gr_config=GRConfig(beam_max_width=128),
+            suffix_memory_budget=_no_suffix_budget,
+        ),
+        vllm_config=SimpleNamespace(
+            scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=512),
+            model_config=SimpleNamespace(dtype=torch.bfloat16),
+        ),
+    )
+
+    def backend() -> AscendConstraintBackend:
+        return AscendConstraintBackend(
+            table, device=runner.device, max_top_k=128, max_rows=512, op=_fused_candidate_set_op
+        )
+
+    def prepare(runner: Any, candidate: AscendConstraintBackend) -> None:
+        candidate.prepare_stage_vocab(True)
+        candidate.refresh_stage_projection(cast(Any, model))
+
+    replacement = backend()
+    tables = hot_update.versioned_constraint_table(
+        runner,
+        backend(),
+        prepare_backend=prepare,
+        validate_activation=warmup.validate_constraint_activation,
+    )
+    rows: list[int] = []
+    select = replacement.select_for_rows
+
+    def check_rows(logits: torch.Tensor, metadata: ConstraintMetadata, roots: Any) -> Any:
+        count = logits.shape[0]
+        assert count == metadata.prefix_token_ids.shape[0] == len(roots)
+        if metadata.current_step == 0 and count > 4:
+            raise torch.OutOfMemoryError("oversized Prefill")
+        rows.append(count)
+        return select(logits, metadata, roots)
+
+    monkeypatch.setattr(replacement, "select_for_rows", check_rows)
+    monkeypatch.setattr(hot_update, "_load_trie", lambda *_: replacement)
+    assert tables.reload("new", "v2") is replacement
+    assert tables.current is replacement and rows == [4, 512, 512]
+    tables.close()
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+def test_fp16_projection_padding_failure_blocks_reload(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm_gr.config import GRConfig
+    from vllm_gr.platforms.npu.ops import warmup
+    from vllm_gr.v1.worker import hot_update
+
+    # The middle stage uses tiled selection, but padding still needs both
+    # the 8193-column linear output and the 8320-column padded output.
+    table = _table([[(i % 128, i, i % 128) for i in range(8193)]], vocab_size=12288)
+    model = SimpleNamespace(
+        lm_head=torch.nn.Linear(2, 12288, bias=False, dtype=torch.float16),
+        logits_processor=SimpleNamespace(scale=1.0, soft_cap=None),
+    )
+    runner = SimpleNamespace(
+        device=torch.device("cpu"),
+        synchronize=Mock(),
+        profile_constraint_prefill=Mock(),
+        profile_constraint_decode=Mock(),
+        profile_full_logits=lambda rows: torch.zeros(rows, 12288, dtype=torch.float16),
+        beam_execution=SimpleNamespace(
+            gr_config=GRConfig(beam_max_width=4),
+            suffix_memory_budget=_no_suffix_budget,
+        ),
+        vllm_config=SimpleNamespace(
+            scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=16),
+            model_config=SimpleNamespace(
+                dtype=torch.float16, head_dtype=None, get_vocab_size=lambda: 12288
+            ),
+        ),
+    )
+
+    def backend() -> AscendConstraintBackend:
+        return AscendConstraintBackend(
+            table,
+            device=runner.device,
+            max_top_k=4,
+            max_rows=16,
+            op=lambda logits, *args: _fused_candidate_set_op(logits.float(), *args),
+        )
+
+    def prepare(runner: Any, candidate: AscendConstraintBackend) -> None:
+        candidate.prepare_stage_vocab(True)
+        candidate.refresh_stage_projection(cast(Any, model))
+
+    initial, replacement = backend(), backend()
+    tables = hot_update.versioned_constraint_table(
+        runner,
+        initial,
+        prepare_backend=prepare,
+        validate_activation=warmup.validate_constraint_activation,
+    )
+    version = tables.version
+    pad = torch.nn.functional.pad
+    widths: list[int] = []
+    fail = False
+
+    def check_pad(logits: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
+        expected_rows = 16 if widths else 4
+        assert logits.dtype == torch.float16 and logits.shape[0] == expected_rows
+        widths.append(logits.shape[1])
+        if fail and logits.shape[1] == 8193:
+            raise torch.OutOfMemoryError("projection padding")
+        padded = pad(logits, *args, **kwargs)
+        assert padded.shape == (expected_rows, 8320)
+        return padded
+
+    monkeypatch.setattr(torch.nn.functional, "pad", check_pad)
+    monkeypatch.setattr(hot_update, "_load_trie", lambda *_: replacement)
+    warmup._profile_constraint_selection(runner, initial)
+    assert widths == [128, 8193, 128]
+    widths.clear()
+    fail = True
+    with pytest.raises(torch.OutOfMemoryError, match="projection padding"):
+        tables.reload("new", "v2")
+    assert widths == [128, 8193]
+    assert tables.current is initial and tables.version == version
+    assert replacement.state is BackendState.CLOSED
+    tables.close()
 
 
 @pytest.mark.l1  # type: ignore[misc]
@@ -302,12 +1482,173 @@ def test_wider_trie_reload_keeps_active_projection_on_allocation_failure(
     tables.close()
 
 
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+@pytest.mark.parametrize("dense_owner", ["incoming", "leased", "retained"])  # type: ignore[misc]
+def test_reload_checks_scoring_capacity_before_publication(
+    monkeypatch: pytest.MonkeyPatch, dense_owner: str, tmp_path: Path
+) -> None:
+    pytest.importorskip("vllm")
+    from vllm_gr.config import GRConfig
+    from vllm_gr.config.models import (
+        ConstraintConfig,
+        ConstraintMode,
+        ConstraintTableSpec,
+        DeploymentOptions,
+    )
+    from vllm_gr.platforms.npu import candidates
+    from vllm_gr.platforms.npu.model_runner import AscendModelRunner
+    from vllm_gr.v1.worker import hot_update
+
+    device = torch.device("cpu")
+    rows = 16
+    compiler = ConstraintTableArtifactCompiler(
+        _TableTokenizer(), 12288, tokenizer_digest="sha256:" + "b" * 64
+    )
+    catalog = [[str(i % 128), str(128 + i), str(128 + i)] for i in range(8193)]
+
+    def backend(dense: bool) -> AscendConstraintBackend:
+        # Both heads pad to 8320. Only the second stage crosses into dense scoring.
+        catalog[-1][1] = "8319" if dense else "8320"
+        return AscendConstraintBackend(
+            compiler.compile_catalog(catalog),
+            device=device,
+            max_top_k=4,
+            max_rows=rows,
+            op=_fused_candidate_set_op,
+        )
+
+    initial = backend(False)
+    config = SimpleNamespace(
+        additional_config={},
+        model_config=SimpleNamespace(
+            dtype=torch.bfloat16,
+            head_dtype=None,
+            enforce_eager=True,
+            get_vocab_size=lambda: 12288,
+            hf_config=SimpleNamespace(num_hidden_layers=1, num_key_value_heads=1, head_dim=1),
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=rows),
+    )
+    runner: Any = AscendModelRunner(cast(Any, config), device)
+    runner.model = SimpleNamespace(
+        lm_head=torch.nn.Linear(2, 12288, bias=False, dtype=torch.bfloat16),
+        logits_processor=SimpleNamespace(scale=1.0, soft_cap=None),
+    )
+    runner.synchronize = Mock()
+    runner.profile_constraint_prefill = Mock()
+    runner.profile_constraint_decode = Mock()
+    spec = ConstraintTableSpec(
+        path=str(tmp_path / "table.safetensors"),
+        enabled=True,
+        max_top_k=4,
+        artifact_digest="sha256:" + "a" * 64,
+        tokenizer_digest="sha256:" + "b" * 64,
+    )
+    GRConfig(
+        beam_max_width=4,
+        deployment=DeploymentOptions(beam_batch_sizes=(4,)),
+        constraint=ConstraintConfig(ConstraintMode.TABLE, spec),
+    ).write_to_vllm_config(config)
+    monkeypatch.setattr(StageProjection, "supports", lambda _: True)
+    monkeypatch.setattr("vllm_gr.v1.worker.runner.initialize_gr_attention", lambda _: None)
+    monkeypatch.setattr(
+        "vllm_gr.constraints.loader.load_constraint_backend", lambda *a, **kw: initial
+    )
+    load = Mock()
+    monkeypatch.setattr(hot_update, "_load_trie", load)
+    runner._initialize_gr()
+    tables = runner.constraint_backend
+    tables.retention_seconds = 600
+    dense = backend(True)
+    if dense_owner != "incoming":
+        load.return_value = dense
+        tables.reload("dense", "A")
+    if dense_owner == "leased":
+        lease, pinned = tables.acquire()
+        assert pinned is dense
+    if dense_owner == "retained":
+        load.return_value = backend(False)
+        tables.reload("tiled", "B")
+
+    current = tables.current
+    version = tables.version
+    target = "B" if dense_owner == "leased" else "A"
+    path = "tiled" if target == "B" else "dense"
+    load.return_value = dense if dense_owner == "incoming" else backend(target == "A")
+    runner.synchronize.reset_mock()
+    score = candidates.score_selected_tokens
+    shapes: list[tuple[int, int]] = []
+    fail_dense = True
+
+    def check_capacity(window: torch.Tensor, *args: Any) -> torch.Tensor:
+        if window.shape[0] in (4, rows):
+            assert tables.current is current
+            if dense_owner == "retained":
+                assert load.return_value.state is BackendState.CLOSED
+            shapes.append((window.shape[0], window.shape[1]))
+            if fail_dense and window.shape[1] == 8192:
+                raise torch.OutOfMemoryError("dense scoring allocation failed")
+        return score(window, *args)
+
+    monkeypatch.setattr(candidates, "score_selected_tokens", check_capacity)
+    try:
+        assert initial.stage_projection is not None and initial.stage_projection.vocab_size == 8320
+        assert initial.stage_vocab is not None
+        assert [ids.numel() for ids in initial.stage_vocab.stage_token_ids] == [128, 8193, 8193]
+        tiled = [(4, 128), (rows, 8193), (rows, 8193)] if dense_owner == "leased" else []
+        with pytest.raises(torch.OutOfMemoryError, match="dense scoring"):
+            tables.reload(path, target)
+        assert shapes == tiled + [(4, 128), (rows, 8192)]
+        assert load.return_value.state is BackendState.CLOSED
+        assert tables.version == version and tables.current is current
+        if dense_owner != "incoming":
+            assert tables.get("A") is dense and dense.state is BackendState.READY
+        logits = current.stage_projection.compute_logits(torch.ones(1, 2, dtype=torch.bfloat16), 0)
+        metadata = ConstraintMetadata(torch.zeros(1, 3, dtype=torch.int32), torch.ones(1), 0, 4)
+        assert current.select_for_rows(logits, metadata, (0,)).valid_mask.all()
+
+        fail_dense = False
+        shapes.clear()
+        load.return_value = backend(target == "A")
+        replacement = dense if dense_owner == "retained" else load.return_value
+        assert tables.reload(path, target) is replacement
+        assert shapes == tiled + [(4, 128), (rows, 8192), (rows, 8193)]
+        assert replacement.stage_projection is not None
+        assert replacement.stage_projection.vocab_size == 8320
+        assert tables.version == target and tables.current is replacement
+        runner.synchronize.assert_called_once()
+        if dense_owner == "leased":
+            assert pinned.select_for_rows(logits, metadata, (0,)).valid_mask.all()
+            tables.release(lease)
+    finally:
+        tables.close()
+
+
+def _stage_logits(
+    full: torch.Tensor, backend: AscendConstraintBackend, step: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pair backend input with global-ID logits for the independent CPU oracle."""
+    vocab = backend.stage_vocab
+    if vocab is None:
+        return full, full
+    projected = sorted({path[step] for root in _ROOTS for path in root})
+    assert vocab.stage_token_ids[step].tolist() == projected
+    # An accidentally included alignment column would dominate the normalizer.
+    compact = torch.nn.functional.pad(
+        full[:, projected], (0, vocab.vocab_size - len(projected)), value=1000
+    )
+    window = torch.full_like(full, -torch.inf)
+    window[:, projected] = full[:, projected]
+    return compact, window
+
+
 @pytest.mark.parametrize("compact", [False, True])  # type: ignore[misc]
 @pytest.mark.parametrize("step", [0, 1, 2])  # type: ignore[misc]
 @pytest.mark.parametrize("broadcast_temperature", [False, True])  # type: ignore[misc]
 @pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.cpu_test  # type: ignore[misc]
-def test_mixed_tries_match_legal_set_oracle_in_physical_row_order(
+def test_mixed_tries_match_shared_window_oracle_in_physical_row_order(
     compact: bool, step: int, broadcast_temperature: bool
 ) -> None:
     calls: list[int] = []
@@ -338,14 +1679,7 @@ def test_mixed_tries_match_legal_set_oracle_in_physical_row_order(
     )
     temperatures = torch.tensor([2.0] if broadcast_temperature else [0.0, 2.0, 0.5, 1.0, 3.0, 1.0])
     full = torch.randn(6, 512, generator=torch.Generator().manual_seed(913)).bfloat16()
-    vocab = backend.stage_vocab
-    logits = full
-    if compact:
-        assert vocab is not None
-        ids = vocab.stage_token_ids[step]
-        logits = torch.nn.functional.pad(
-            full.index_select(1, ids), (0, vocab.vocab_size - ids.numel()), value=1000
-        )
+    logits, window = _stage_logits(full, backend, step)
     metadata = ConstraintMetadata(
         prefixes, temperatures, step, 4, torch.tensor(roots, dtype=torch.int32)
     )
@@ -364,7 +1698,7 @@ def test_mixed_tries_match_legal_set_oracle_in_physical_row_order(
         torch.testing.assert_close(output.valid_mask, checked.valid_mask)
         reference = SIDReference(_ROOTS, depth=3, vocab_size=512)
         expected = reference.select(
-            full, temperatures, roots, [tuple(row[:step]) for row in prefixes.tolist()], 4
+            window, temperatures, roots, [tuple(row[:step]) for row in prefixes.tolist()], 4
         )
         mask = expected.valid_mask
         torch.testing.assert_close(output.valid_mask, mask)
@@ -514,11 +1848,483 @@ def test_direct_topk_checks_active_degree_and_prefix(step: int) -> None:
         assert (scores[1:].cpu() == INVALID_LOGIT).all()
 
 
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+@pytest.mark.parametrize("compact", [False, True])  # type: ignore[misc]
+def test_low_mass_singleton_loses_to_confident_parent(compact: bool) -> None:
+    backend = AscendConstraintBackend(
+        _table(), device=torch.device("cpu"), max_top_k=2, max_rows=2, op=_fused_candidate_set_op
+    )
+    try:
+        backend.prepare_stage_vocab(compact)
+        # Both parents have equal cumulative scores. Only 221 is legal after
+        # (53, 137), while (11, 7) permits both 101 and 211.
+        logits = torch.full((2, 512), -20.0)
+        logits[:, 101] = 8.0
+        logits[0, 221] = 0.0
+        logits[1, 211] = 7.0
+        logits, _ = _stage_logits(logits, backend, 2)
+        metadata = ConstraintMetadata(
+            torch.tensor([[53, 137, 0], [11, 7, 0]], dtype=torch.int32), torch.zeros(1), 2, 2
+        )
+        output = backend.select_for_rows(logits, metadata, (0, 0))
+        assert output.valid_mask.tolist() == [[True, False], [True, True]]
+        assert output.token_ids[:, 0].tolist() == [221, 101]
+        assert output.logprobs[0, 1] == INVALID_LOGIT
+        assert output.logprobs[0, 0] < -7.99
+        assert output.logprobs[1, 0] > -0.32
+        assert output.logprobs[:, 0].argmax().item() == 1
+    finally:
+        backend.close()
+
+
+def _check_xllm_rank_ids(device: torch.device, compact: bool, dtype: torch.dtype) -> None:
+    from vllm_gr.platforms.npu.beam_state import BeamState, advance_beams
+
+    workspace = None
+    if device.type == "npu":
+        from vllm_gr.platforms.npu.ops.beam_kernel import BeamAdvanceWorkspace
+
+        workspace = BeamAdvanceWorkspace(1, 2, 2, 3, device)
+    backend = AscendConstraintBackend(
+        _table([[(11, 7, 101), (11, 7, 102), (53, 137, 221)]]),
+        device=device,
+        max_top_k=2,
+        max_rows=2,
+        dtype=dtype,
+        op=_fused_candidate_set_op if device.type == "cpu" else None,
+    )
+    try:
+        backend.prepare_stage_vocab(compact)
+        prefixes = torch.tensor([[11, 7, 0], [53, 137, 0]], dtype=torch.int32, device=device)
+        previous = BeamState(
+            prefixes[None, :, :2].contiguous(),
+            torch.zeros((1, 2), device=device),
+            torch.zeros((1, 2, 2), dtype=torch.int32, device=device),
+            torch.ones((1, 2), dtype=torch.bool, device=device),
+        )
+        # The level's fallback ID (101) is legal for the first parent only.
+        # It must neither replace 221 nor occupy both slots of the first row.
+        for value, temp in ((-torch.inf, 1.0), (torch.finfo(dtype).min, 1.0), (-4.0, 1.25e-38)):
+            full = torch.full((2, 512), -10.0, dtype=dtype)
+            full[:, [101, 102, 221]] = torch.tensor([[10, value, 0], [9, 0, 9]], dtype=dtype)
+            for singleton in (False, True):
+                if singleton:
+                    full[1, 221] = value
+                logits = full
+                if (vocab := backend.stage_vocab) is not None:
+                    logits = torch.nn.functional.pad(
+                        full[:, [101, 102, 221]], (0, vocab.vocab_size - 3), value=-torch.inf
+                    )
+                metadata = ConstraintMetadata(prefixes, torch.tensor([temp], device=device), 2, 2)
+                output = backend.select_for_rows(logits.to(device), metadata, (0, 0))
+                assert output.valid_mask.tolist() == [[True, True], [True, False]]
+                assert output.token_ids[0].tolist() == [101, 102]
+                assert output.token_ids[1, 0].item() == 221
+                if value == -torch.inf:
+                    assert torch.isneginf(output.logprobs[0, 1])
+                state, _ = advance_beams(
+                    previous,
+                    output.token_ids,
+                    output.logprobs,
+                    output.valid_mask,
+                    batch_size=1,
+                    output_width=1 if singleton else 2,
+                    workspace=workspace,
+                )
+                expected = [[11, 7, 101]] if singleton else [[11, 7, 101], [53, 137, 221]]
+                assert state.sequences.tolist() == [expected]
+                assert state.valid_mask.all()
+
+        # Both positives overflow if divided by this temperature before Top-K.
+        logits = torch.zeros_like(logits)
+        logits[0, [0, 1] if compact else [101, 102]] = torch.tensor([6, 7], dtype=dtype)
+        metadata = ConstraintMetadata(prefixes, torch.tensor([1.25e-38], device=device), 2, 1)
+        output = backend.select_for_rows(logits.to(device), metadata, (0, 0))
+        assert output.token_ids[0, 0].item() == 102
+        assert output.logprobs[0, 0].item() == 0.0
+
+        if dtype == torch.float32:
+            # Halving the smallest signed gaps ties them with zero. Clipping
+            # the negative tail would also tie the two lowest finite keys.
+            tiny = 2.0**-149
+            limit = torch.finfo(dtype).max
+            neighbor = limit - 2.0**104
+            for low, high, temp in (
+                (0.0, tiny, tiny),
+                (-tiny, 0.0, tiny),
+                (-limit, -neighbor, 1.0),
+                (neighbor, limit, 1.0),
+            ):
+                logits.fill_(-1.0)
+                logits[0, [0, 1] if compact else [101, 102]] = torch.tensor([low, high])
+                metadata = ConstraintMetadata(prefixes, torch.tensor([temp], device=device), 2, 1)
+                output = backend.select_for_rows(logits.to(device), metadata, (0, 0))
+                assert output.token_ids[0, 0].item() == 102
+
+            # Adjacent FP32 values at -2**127 must not tie before rescoring.
+            # Dropping 102 at K=1 lets the second parent win at -log(2).
+            cutoff = -(2.0**127)
+            logits.fill_(-torch.inf)
+            logits[0, [0, 1] if compact else [101, 102]] = torch.tensor([cutoff - 2.0**104, cutoff])
+            logits[1, [0, 2] if compact else [101, 221]] = 0.0
+            for k in (1, 2):
+                metadata = ConstraintMetadata(prefixes, torch.ones(1, device=device), 2, k)
+                output = backend.select_for_rows(logits.to(device), metadata, (0, 0))
+                state, _ = advance_beams(
+                    previous,
+                    output.token_ids,
+                    output.logprobs,
+                    output.valid_mask,
+                    batch_size=1,
+                    output_width=1,
+                    workspace=workspace,
+                )
+                assert state.sequences.tolist() == [[[11, 7, 102]]]
+                assert state.scores.item() == 0.0
+    finally:
+        backend.close()
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+@pytest.mark.parametrize("compact", [False, True])  # type: ignore[misc]
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])  # type: ignore[misc]
+def test_rank_ids_survive_extreme_logits_and_temperatures(
+    compact: bool, dtype: torch.dtype
+) -> None:
+    _check_xllm_rank_ids(torch.device("cpu"), compact, dtype)
+
+
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.npu_test  # type: ignore[misc]
+@pytest.mark.parametrize("compact", [False, True])  # type: ignore[misc]
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])  # type: ignore[misc]
+def test_real_xllm_rank_ids(compact: bool, dtype: torch.dtype) -> None:
+    require_npu()
+    _check_xllm_rank_ids(torch.device("npu:0"), compact, dtype)
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "device_type",
+    [
+        pytest.param("cpu", marks=[pytest.mark.l1, pytest.mark.cpu_test]),
+        pytest.param("npu", marks=[pytest.mark.l2, pytest.mark.npu_test]),
+    ],
+)
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "compact,width", [(True, 512), (False, 512), (False, 12288)]
+)
+def test_selected_fp32_gap_at_overflow_boundary(
+    device_type: str, compact: bool, width: int
+) -> None:
+    if device_type == "npu":
+        require_npu()
+    device = torch.device(device_type)
+    limit = torch.finfo(torch.float32).max
+    small = 5 * 2.0**-128
+    temperatures = torch.tensor([1.25, 1.25, small, small])
+    # Only 221 is legal for this prefix. A spurious -inf drops the entire path.
+    full = torch.full((4, width), -torch.inf)
+    full[:, 101] = torch.tensor([limit, limit, 4.0 - 2.0**-22, 4.0])
+    full[:, 221] = torch.tensor([-(2.0**126), -limit, -1.0, -1.0])
+    expected = (full.double() / temperatures[:, None]).log_softmax(1)[:, 221].float()
+    assert torch.isfinite(expected).tolist() == [True, False, True, False]
+    backend = AscendConstraintBackend(
+        _table(vocab_size=width),
+        device=device,
+        max_top_k=2,
+        max_rows=4,
+        op=_fused_candidate_set_op if device_type == "cpu" else None,
+    )
+    try:
+        backend.prepare_stage_vocab(compact)
+        logits, _ = _stage_logits(full, backend, 2)
+        prefixes = torch.tensor([[53, 137, 0]] * 4, dtype=torch.int32, device=device)
+        metadata = ConstraintMetadata(prefixes, temperatures.to(device), 2, 1)
+        selected = backend.select_for_rows(logits.to(device), metadata, (0,) * 4)
+        assert selected.token_ids[:, 0].tolist() == [221] * 4
+        torch.testing.assert_close(selected.logprobs[:, 0].cpu(), expected, atol=0, rtol=0)
+    finally:
+        backend.close()
+
+
+def _near_tie_logits(temperature: float) -> torch.Tensor:
+    full = torch.full((2, 512), -20.0)
+    if temperature == 1.1:
+        # The equal 1/4 gaps straddle a power of two after division.
+        full[0, [221, 101]] = torch.tensor([35.25, 35.0])
+        full[1, [101, 221, 211]] = torch.tensor([35.5, 35.25, 21.25])
+    elif temperature == 0.03:
+        # The top two logits in each row differ by exactly 1/16. Scaling
+        # before centering rounds the two gaps in opposite directions.
+        full[0, [221, 101]] = torch.tensor([1.0, 0.9375])
+        full[1, [101, 221, 211]] = torch.tensor([16.0, 15.9375, 15.625])
+    else:
+        # Two tied maxima per row. Only parent 1 has extra mass on 211.
+        full[0, [221, 101]] = 8.0
+        full[1, [101, 221]] = 16.0
+        full[1, 211] = 15.875
+    return full
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+@pytest.mark.parametrize("compact", [False, True])  # type: ignore[misc]
+@pytest.mark.parametrize("temperature", [0.0125, 0.03, 1.1])  # type: ignore[misc]
+def test_temperature_preserves_parent_ranking(compact: bool, temperature: float) -> None:
+    from vllm_gr.platforms.npu.beam_state import BeamState, advance_beams
+
+    backend = AscendConstraintBackend(
+        _table(), device=torch.device("cpu"), max_top_k=2, max_rows=2, op=_fused_candidate_set_op
+    )
+    try:
+        backend.prepare_stage_vocab(compact)
+        logits, window = _stage_logits(_near_tie_logits(temperature).bfloat16(), backend, 2)
+        temperatures = torch.tensor([temperature])
+        prefixes = torch.tensor([[53, 137, 0], [11, 7, 0]], dtype=torch.int32)
+        metadata = ConstraintMetadata(prefixes, temperatures, 2, 2)
+        output = backend.select_for_rows(logits, metadata, (0, 0))
+        expected = SIDReference(_ROOTS, depth=3, vocab_size=512).select(
+            window, temperatures, (0, 0), [(53, 137), (11, 7)], 2
+        )
+        assert output.token_ids[:, 0].tolist() == [221, 101]
+        previous = BeamState(
+            prefixes[None, :, :2].contiguous(),
+            torch.zeros(1, 2),
+            torch.tensor([[[0, 0], [0, 1]]]),
+            torch.ones(1, 2, dtype=torch.bool),
+        )
+        state, parents = advance_beams(
+            previous,
+            output.token_ids,
+            output.logprobs,
+            output.valid_mask,
+            batch_size=1,
+            output_width=2,
+        )
+        assert state.sequences[0, :, -1].tolist() == [221, 101]
+        assert parents[0].tolist() == [0, 1]
+        assert output.logprobs[:, 0].argmax().item() == expected.logprobs[:, 0].argmax().item() == 0
+        torch.testing.assert_close(output.logprobs[:, 0], expected.logprobs[:, 0])
+    finally:
+        backend.close()
+
+
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.npu_test  # type: ignore[misc]
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])  # type: ignore[misc]
+@pytest.mark.parametrize("compact", [False, True])  # type: ignore[misc]
+@pytest.mark.parametrize("temperature", [0.03, 1.1])  # type: ignore[misc]
+def test_temperature_xllm_winner_matches_fp64(
+    dtype: torch.dtype, compact: bool, temperature: float
+) -> None:
+    require_npu()
+    from vllm_gr.platforms.npu.beam_state import BeamState
+    from vllm_gr.platforms.npu.ops.xllm_beam import select_xllm_beams
+
+    device = torch.device("npu:0")
+    width = 128
+    backend = AscendConstraintBackend(
+        _table(), device=device, max_top_k=width, max_rows=width, dtype=dtype
+    )
+    try:
+        backend.prepare_stage_vocab(compact)
+        logits, window = _stage_logits(_near_tie_logits(temperature).to(dtype), backend, 2)
+        temps = torch.tensor([temperature])
+        reference = SIDReference(_ROOTS, depth=3, vocab_size=512).select(
+            window, temps, (0, 0), [(53, 137), (11, 7)], width
+        )
+        order = reference.logprobs[:, 0].argsort(descending=True)
+        assert order.tolist() == [0, 1]
+        prefixes = torch.zeros((width, 3), dtype=torch.int32)
+        prefixes[:2, :2] = torch.tensor([[53, 137], [11, 7]])
+        prefixes = prefixes.to(device)
+        output = backend.select_for_rows(
+            torch.nn.functional.pad(logits, (0, 0, 0, width - 2)).to(device),
+            ConstraintMetadata(prefixes, temps.to(device), 2, width),
+            (0,) * width,
+        )
+        scores = torch.full((1, width), -torch.inf, device=device)
+        scores[:, :2] = 0
+        previous = BeamState(
+            prefixes[None, :, :2].contiguous(), scores, None, torch.isfinite(scores)
+        )
+        decision = select_xllm_beams(
+            previous,
+            output.token_ids,
+            output.logprobs,
+            output.valid_mask,
+            is_last=True,
+            track_parents=False,
+        )
+        assert decision.parent_indices[0, :2].cpu().tolist() == order.tolist()
+        assert decision.state.sequences[0, :2, -1].cpu().tolist() == [221, 101]
+    finally:
+        backend.close()
+
+
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.npu_test  # type: ignore[misc]
+def test_compact_prefix_translation_with_invalid_global_ids() -> None:
+    require_npu()
+    from vllm_gr.platforms.npu.ops.catalog_scoring import local_prefixes
+
+    prefixes = torch.tensor(
+        [[0, 3, 99], [1, 0, 99], [-1, 4, 99], [2**31 - 1, -(2**31), 99]],
+        dtype=torch.int32,
+        device="npu:0",
+    )
+    first = torch.tensor([1, 127, 2, 0], dtype=torch.int32, device="npu:0")
+    second = torch.tensor([2, 0, 127, 1], dtype=torch.int32, device="npu:0")
+    expected = torch.tensor(
+        [[1, 1, 0], [127, 2, 0], [127, 127, 0], [127, 127, 0]], dtype=torch.int32
+    )
+    for step in (2, 1):
+        expected[:, step:] = 0
+        actual = local_prefixes(prefixes, (first, second), 127, step)
+        torch.testing.assert_close(actual.cpu(), expected)
+
+
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.npu_test  # type: ignore[misc]
+@pytest.mark.parametrize("k", [1, 128])  # type: ignore[misc]
+@pytest.mark.parametrize("temperature", [0.03, 1.1])  # type: ignore[misc]
+def test_wide_window_includes_every_tile_and_excludes_padding(k: int, temperature: float) -> None:
+    require_npu()
+    from vllm_gr.platforms.npu.ops.catalog_scoring import score_wide_candidates
+
+    width = 16387
+    values = torch.full((8, width + 13), torch.nan)
+    values[:, :width] = -20
+    values[:2, :512] = _near_tie_logits(temperature)
+    values[2, :width] = -torch.inf
+    values[3, width - 1] = torch.inf
+    values[4, width - 1] = torch.nan
+    values[5, [0, width - 1]] = 1.0
+    values[6, :width] = torch.linspace(-5.0, 5.0, width)
+    values[7, [0, width - 1]] = torch.tensor([-3e38, 3e38])
+    ids = torch.arange(k, dtype=torch.int32).repeat(8, 1)
+    ids[:, 0] = torch.tensor([221, 101, 0, 0, 0, 0, width - 1, 0])
+    mask = torch.ones_like(ids, dtype=torch.bool)
+    if k > 1:
+        mask[:, -1] = False
+        ids[:, 1:3] = torch.tensor([-1, width])
+    temps = torch.tensor([temperature, temperature, 0.0, 0.0, 1.0, 0.0, 2.0, 3e38])
+    device = torch.device("npu:0")
+    actual = score_wide_candidates(
+        values.to(device)[:, :width], ids.to(device), mask.to(device), temps.to(device)
+    ).cpu()
+    expected = values[:, :width].double() / temps.masked_fill(temps == 0, 1)[:, None]
+    expected = expected.log_softmax(1).gather(1, ids.long().clamp(0, width - 1)).float()
+    expected[2] = -torch.inf
+    expected.masked_fill_(~mask | (ids < 0) | (ids >= width), INVALID_LOGIT)
+    torch.testing.assert_close(actual, expected, equal_nan=True, atol=2e-5, rtol=2e-5)
+    assert actual[0, 0] > actual[1, 0]
+
+
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.npu_test  # type: ignore[misc]
+def test_wide_scores_follow_routed_group_sizes() -> None:
+    require_npu()
+    from vllm_gr.platforms.npu.ops.catalog_scoring import score_wide_candidates
+
+    device = torch.device("npu:0")
+    rows, width, k = 512, 16384, 128
+    logits = torch.randn(rows, width, generator=torch.Generator().manual_seed(42))
+    ids = torch.arange(k, dtype=torch.int32).repeat(rows, 1)
+    expected = logits.double().log_softmax(1).gather(1, ids.long()).float()
+    logits, ids = logits.to(device), ids.to(device)
+    mask = torch.ones_like(ids, dtype=torch.bool)
+    temps = torch.ones(1, device=device)
+    # Alternate full batches, 2+2 and 3+1 splits, and smaller launch grids.
+    for count in (512, 256, 384, 128, 8, 1, 512):
+        actual = score_wide_candidates(logits[:count], ids[:count], mask[:count], temps)
+        torch.testing.assert_close(actual.cpu(), expected[:count], atol=2e-5, rtol=2e-5)
+
+
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.npu_test  # type: ignore[misc]
+def test_wide_scores_cross_signed_int32_row_offset() -> None:
+    require_npu()
+    from vllm_gr.platforms.npu.ops.catalog_scoring import score_wide_candidates
+
+    device = torch.device("npu:0")
+    rows, width = 8192, 327680
+    # Keep a wrapped read inside the allocation even if an i32 multiply
+    # regresses. Row 6554 is the first to cross the signed offset boundary.
+    guard = 1 << 31
+    if torch.npu.mem_get_info(0)[0] < 21 * (1 << 30):
+        pytest.skip("Guarded 18 GiB window needs 21 GiB of free NPU memory")
+    storage = torch.empty(guard + rows * width, device=device, dtype=torch.float32)
+    storage[:guard].fill_(-4.0)
+    window = storage[guard:].view(rows, width)
+    row = torch.full((width,), -10.0, dtype=torch.float64)
+    row[0], row[1], row[-1] = 8.0, 5.0, 4.0
+    template = row.float().to(device)
+    for chunk in window.split(512):
+        chunk.copy_(template.expand_as(chunk))
+    ids = torch.arange(128, dtype=torch.int32)
+    ids[-1] = width - 1
+    selected = ids.repeat(rows, 1).to(device)
+    actual = score_wide_candidates(
+        window, selected, torch.ones_like(selected, dtype=torch.bool), torch.ones(1, device=device)
+    ).cpu()
+    expected = row.log_softmax(0)[ids.long()].float().expand(rows, -1)
+    torch.testing.assert_close(actual, expected, atol=2e-5, rtol=2e-5)
+
+
+@pytest.mark.l2  # type: ignore[misc]
+@pytest.mark.npu_test  # type: ignore[misc]
+@pytest.mark.parametrize("k", [7, 128, 256])  # type: ignore[misc]
+def test_compact_scores_match_shared_window_on_npu(k: int) -> None:
+    require_npu()
+    from vllm_gr.constraints.scoring import score_selected_tokens
+    from vllm_gr.platforms.npu.ops.catalog_scoring import score_compact_candidates
+
+    device = torch.device("npu:0")
+    # Non-power-of-two width and poisoned alignment padding. Only the first
+    # slot is legal for the two low-temperature parents with tied maxima.
+    width = 5259
+    logits = torch.full((6, 5376), -20.0)
+    logits[:, width:] = torch.nan
+    logits[0, :2] = 8.0
+    logits[1, :3] = torch.tensor([16.0, 16.0, 15.875])
+    logits[2, :width] = -torch.inf
+    logits[3, width - 1] = torch.inf
+    logits[4, width - 1] = torch.nan
+    logits[5, 0] = -torch.inf
+    window = logits.to(device)[:, :width]
+    temps = torch.tensor([0.0125, 0.0125, 0, 1, 0, 0.5], device=device)
+    ids = torch.arange(k, dtype=torch.int32).repeat(6, 1)
+    ids[:, 1:4] = torch.tensor([width - 1, -1, width], dtype=torch.int32)
+    mask = torch.ones_like(ids, dtype=torch.bool)
+    mask[:2, 1:] = False
+    mask[:, -1] = False
+    stage = torch.arange(width, dtype=torch.int64) * 2 + 11
+    tokens, scores = score_compact_candidates(
+        window, ids.to(device), mask.to(device), temps, stage.to(device)
+    )
+    expected = score_selected_tokens(window, ids.to(device), mask.to(device), temps)
+    mapped = stage[ids.long().clamp(0, width - 1)].int()
+    torch.testing.assert_close(tokens.cpu(), mapped.masked_fill(~mask, 0))
+    actual = scores.cpu()
+    torch.testing.assert_close(actual, expected.cpu(), atol=0, rtol=0, equal_nan=True)
+    assert actual[0, 0] > actual[1, 0]
+    assert torch.isneginf(actual[2, 0]) and torch.isneginf(actual[5, 0])
+    assert torch.isnan(actual[3:5, 0]).all()
+    assert (actual[:, 2:4] == INVALID_LOGIT).all()
+    assert (actual[:, -1] == INVALID_LOGIT).all()
+
+
 @pytest.mark.l2  # type: ignore[misc]
 @pytest.mark.npu_test  # type: ignore[misc]
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])  # type: ignore[misc]
 @pytest.mark.parametrize("k", [1, 4])  # type: ignore[misc]
-def test_real_constraint_backend_matches_legal_set_oracle(dtype: torch.dtype, k: int) -> None:
+@pytest.mark.parametrize("compact", [False, True])  # type: ignore[misc]
+def test_real_constraint_backend_matches_shared_window_oracle(
+    dtype: torch.dtype, k: int, compact: bool
+) -> None:
     pytest.importorskip("torch_npu")
     if not torch.npu.is_available():
         pytest.skip("No usable Ascend NPU")
@@ -528,12 +2334,14 @@ def test_real_constraint_backend_matches_legal_set_oracle(dtype: torch.dtype, k:
     prefixes = torch.tensor([[11, 7, 0], [11, 7, 0]], dtype=torch.int32)
     temperatures = torch.tensor([0.5, 1.0])
     row = torch.arange(512, dtype=torch.float32) / 64
-    logits = torch.stack((row, -row)).to(dtype)
+    full = torch.stack((row, -row)).to(dtype)
     roots = (0, 1)
     reference = SIDReference(_ROOTS, depth=3, vocab_size=512)
     try:
-        backend.prepare_stage_vocab(False)
+        backend.prepare_stage_vocab(compact)
+        assert (backend.stage_vocab is not None) is compact
         for step in range(3):
+            logits, window = _stage_logits(full, backend, step)
             result = backend.select_for_rows(
                 logits.to(device),
                 ConstraintMetadata(
@@ -546,7 +2354,7 @@ def test_real_constraint_backend_matches_legal_set_oracle(dtype: torch.dtype, k:
                 roots,
             )
             expected = reference.select(
-                logits, temperatures, roots, [tuple(row[:step]) for row in prefixes.tolist()], k
+                window, temperatures, roots, [tuple(row[:step]) for row in prefixes.tolist()], k
             )
             mask = expected.valid_mask
             torch.testing.assert_close(result.valid_mask.cpu(), mask)
@@ -645,30 +2453,32 @@ def test_constrained_topk_requires_native_binding(monkeypatch: pytest.MonkeyPatc
 def test_constrained_topk_native_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
     from vllm_gr.platforms.npu.ops import xllm
 
-    def reference(logits: torch.Tensor, *args: Any) -> tuple[torch.Tensor, torch.Tensor]:
-        return _fused_candidate_set_op(logits.float(), *args)
-
-    op = Mock(side_effect=reference)
+    op = Mock(side_effect=_fused_candidate_set_op)
     monkeypatch.setattr(xllm, "custom_ops", lambda: SimpleNamespace(rec_constrained_topk=op))
     table = _table()
     backend = AscendConstraintBackend(table, device=torch.device("cpu"), max_top_k=2, max_rows=2)
     try:
         prefixes = torch.tensor([[11, 7, 0]], dtype=torch.int32)
-        metadata = ConstraintMetadata(prefixes, torch.ones(1), 2, 1)
-        for dtype, op_dtype in ((torch.bfloat16, torch.float32), (torch.float16, torch.float16)):
+        metadata = ConstraintMetadata(prefixes, torch.tensor([0.6]), 2, 1)
+        for dtype in (torch.bfloat16, torch.float16, torch.float32):
             logits = torch.zeros(1, 512, dtype=dtype)
+            logits[0, 101] = 2.0
+            expected = (logits.float() / 0.6).log_softmax(dim=1)[:, 101:102]
             op.reset_mock()
-            backend.select_for_rows(logits, metadata, (0,))
-            op.assert_called_once()
-            args = op.call_args.args
+            selected = backend.select_for_rows(logits, metadata, (0,))
+            torch.testing.assert_close(selected.logprobs, expected)
+            assert op.call_count == (2 if dtype == torch.float32 else 1)
             assert logits.dtype == dtype
-            assert args[0].dtype == op_dtype
-            assert args[9:] == (
-                2,
-                1,
-                table.metadata.max_prefix1_degree,
-                table.metadata.max_prefix2_degree,
-            )
+            for call in op.call_args_list:
+                args = call.args
+                assert args[0].dtype == torch.float32
+                assert args[8].tolist() == [1.0]
+                assert args[9:] == (
+                    2,
+                    1,
+                    table.metadata.max_prefix1_degree,
+                    table.metadata.max_prefix2_degree,
+                )
     finally:
         backend.close()
 
@@ -741,12 +2551,14 @@ def _check_sid_exclusions(compact: bool, k: int, device: torch.device) -> None:
         [451] if k > 1 else []
     ) + [499]
     selected = result.logprobs.cpu()[result.valid_mask.cpu()]
-    assert selected[0].item() == pytest.approx(
-        torch.tensor([5 / 0.6, 0.0]).log_softmax(0)[1].item(), abs=1e-6
-    )
-    assert selected[1].item() == pytest.approx(
-        torch.tensor([2.0, 0.0]).log_softmax(0)[1].item(), abs=1e-6
-    )
+    # The denominator includes other roots and the excluded winners, but
+    # never alignment padding. Compare replacement tokens against that window.
+    window = snapshot.cpu().float()
+    if vocab is not None:
+        window = window[:, : vocab.stage_token_ids[2].numel()]
+    # Both replacement logits are zero.
+    scaled = window[[0, 2]] / torch.tensor([[0.6], [1.0]])
+    torch.testing.assert_close(selected[:2], -scaled.logsumexp(dim=1), atol=1e-6, rtol=1e-6)
     assert torch.isneginf(result.logprobs[~result.valid_mask]).all()
     assert torch.equal(
         result.logprobs[4:][result.valid_mask[4:]], baseline.logprobs[4:][baseline.valid_mask[4:]]
@@ -842,7 +2654,55 @@ def test_refill_preserves_winning_parent_at_small_temperature(compact: bool) -> 
     assert not emptied.any()
     assert torch.equal(result.token_ids, reference.token_ids[:, 1:])
     torch.testing.assert_close(result.logprobs, reference.logprobs[:, 1:])
-    assert result.logprobs.argmax().item() == 1
+    # Scoring centers each row before division, so the smaller gap wins.
+    assert result.logprobs.argmax().item() == 0
+    backend.close()
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+def test_exclusion_profile_covers_full_and_compact_final_step(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm_gr.config.models import DeploymentOptions
+    from vllm_gr.platforms.npu.ops.warmup import _profile_constraint_selection
+
+    device = torch.device("cpu")
+    backend = AscendConstraintBackend(
+        _table(), device=device, max_top_k=4, max_rows=8, op=_fused_candidate_set_op
+    )
+    backend.prepare_stage_vocab(True)
+    model = SimpleNamespace(
+        lm_head=torch.nn.Linear(2, 512, bias=False, dtype=torch.bfloat16),
+        logits_processor=SimpleNamespace(scale=1.0, soft_cap=None),
+    )
+    backend.refresh_stage_projection(cast(Any, model))
+    gr = SimpleNamespace(
+        enable_sid_exclusions=True,
+        beam_max_width=4,
+        beam_candidate_width=None,
+        deployment=DeploymentOptions(beam_batch_sizes=(2,)),
+    )
+    runner = SimpleNamespace(
+        device=device,
+        profile_full_logits=lambda rows: torch.zeros(rows, 512, dtype=torch.bfloat16),
+        beam_execution=SimpleNamespace(gr_config=gr),
+        vllm_config=SimpleNamespace(
+            scheduler_config=SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=8),
+            model_config=SimpleNamespace(dtype=torch.bfloat16),
+        ),
+    )
+    select = Mock(wraps=backend.select_excluding)
+    monkeypatch.setattr(backend, "select_excluding", select)
+    _profile_constraint_selection(runner, backend)
+    # For each final projection, profile masking at K=4 and refill at K=1.
+    observed = []
+    for call in select.call_args_list:
+        logits, meta, _, exclusions, _ = call.args
+        observed.append(
+            (logits.shape, meta.current_step, meta.top_k, len(exclusions.prefix_counts))
+        )
+    assert observed == [((8, width), 2, k, 2) for width in (512, 128) for k in (4, 1)]
     backend.close()
 
 
@@ -903,7 +2763,7 @@ def test_reload_rejects_unprofiled_refill_degree(monkeypatch: pytest.MonkeyPatch
 
 @pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.cpu_test  # type: ignore[misc]
-def test_refill_scales_before_subtracting_opposite_fp32_extremes() -> None:
+def test_refill_keeps_opposite_fp32_extremes_finite() -> None:
     device = torch.device("cpu")
     backend = AscendConstraintBackend(
         _table(), device=device, max_top_k=1, max_rows=4, op=_fused_candidate_set_op

@@ -57,9 +57,11 @@ the error. The session cannot resume and must be retired.
 
 ### Candidate selection
 
-With a [constraint table](../module/constraint_tables.md#ascend), the runner
-normalizes each parent's scores over the legal continuations of its prefix
-in the selected Trie.
+With a [constraint table](../module/constraint_tables.md#ascend), the fused
+operator selects legal continuations in the requested Trie. The runner
+rescores those IDs in FP32 over the shared logits window so children from
+different parents are comparable. A compact stage uses the union of its
+tokens across Tries and excludes alignment padding.
 The session keeps the table version it acquired at Prefill across an
 [online reload](weight_update.md#online-catalog-replacement).
 

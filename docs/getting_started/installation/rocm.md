@@ -17,7 +17,7 @@ These GPUs were validated with OneRec offline Beam search and HTTP serving on
 ModelRunner V2 using vLLM `v0.34.0` built from source on ROCm 10.1
 with PyTorch 2.12 (`rocm/pytorch:rocm10.1.0_ubuntu24.04_py3.12_pytorch_release_2.12.0`).
 
-The hardware results above cover the previous release. The 0.36.0rc0 candidate still needs ROCm validation.
+The hardware results above cover vLLM 0.34.0. ROCm validation for vLLM 0.36.0 is pending.
 
 ## Prerequisites
 
@@ -53,10 +53,10 @@ echo "$ROCM_PATH/share/amd_smi" > "$(python -c 'import sysconfig; print(sysconfi
 
 ## Install vLLM from source
 
-vLLM-GR requires vLLM 0.36.0rc0. Build a wheel and install it without dependencies:
+vLLM-GR requires vLLM 0.36.0. Build a wheel and install it without dependencies:
 
 ```bash
-git clone --branch v0.36.0rc0 https://github.com/vllm-project/vllm.git
+git clone --branch v0.36.0 https://github.com/vllm-project/vllm.git
 cd vllm
 pip install -r requirements/rocm.txt -c "$CONSTRAINTS_FILE"
 VLLM_TARGET_DEVICE=rocm python setup.py bdist_wheel --dist-dir=dist

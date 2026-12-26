@@ -436,6 +436,157 @@ def test_bad_plan_rejected_before_allocation(
         native.cache.PagedKVCache(plan, torch.device("cpu"))
 
 
+@pytest.mark.parametrize("compact", [False, True])  # type: ignore[misc]
+@pytest.mark.parametrize("scheduled,expected", [(None, 8192), (4096, 4096)])  # type: ignore[misc]
+def test_reload_checks_eager_prefill_before_publishing(
+    native_attention: SimpleNamespace, compact: bool, scheduled: int | None, expected: int
+) -> None:
+    import weakref
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    from vllm_gr.config import GRConfig
+    from vllm_gr.constraints.versioned_table import VersionedConstraintTable
+    from vllm_gr.platforms.npu.ops.warmup import validate_constraint_activation
+
+    native_attention.module("vllm.config", set_current_vllm_config=lambda _: nullcontext())
+    config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(
+            max_num_seqs=1, max_num_batched_tokens=8320, max_num_scheduled_tokens=scheduled
+        ),
+        model_config=SimpleNamespace(max_model_len=8195),
+    )
+    runner = native_attention.runner.AscendModelRunner(config, torch.device("cpu"))
+    runner._weights_valid = True
+    runner._causal_mask = torch.empty(0)
+    runner.synchronize = Mock()
+    runner.graph_manager = Mock()
+    runner.beam_execution = SimpleNamespace(
+        session=object(), gr_config=GRConfig(beam_max_width=4), suffix_memory_budget=Mock()
+    )
+    storage: Any = None
+
+    def forward(ids: torch.Tensor, positions: torch.Tensor, metadata: Any) -> torch.Tensor:
+        nonlocal storage
+        assert metadata.slot_mapping is None and metadata.block_table is None
+        assert len(ids) == len(positions) == expected
+        hidden = torch.zeros(len(ids), 2048, dtype=torch.bfloat16)
+        storage = weakref.ref(hidden)
+        return hidden
+
+    def project(rows: torch.Tensor, step: int = 0) -> None:
+        assert step == 0 and rows.shape == (1, 2048)
+        assert storage() is not None and storage().nbytes == expected * 2048 * 2
+        raise torch.OutOfMemoryError("prefill headroom")
+
+    runner._forward_hidden = forward
+    runner.model = SimpleNamespace(compute_logits=project)
+    info = SimpleNamespace(table_metadata=SimpleNamespace(trie_count=1))
+    initial = SimpleNamespace(info=info, close=Mock())
+    candidate = SimpleNamespace(
+        info=info,
+        stage_projection=SimpleNamespace(compute_logits=project) if compact else None,
+        close=Mock(),
+    )
+    tables = VersionedConstraintTable(
+        initial,
+        loader=lambda _: candidate,
+        validate_activation=lambda backends: validate_constraint_activation(runner, backends),
+    )
+    version, leased = tables.acquire()
+    with pytest.raises(torch.OutOfMemoryError, match="prefill headroom"):
+        tables.reload("next", "v2")
+    assert tables.version == version and tables.current is leased is initial
+    runner.graph_manager.replay.assert_not_called()
+    candidate.close.assert_called_once()
+    initial.close.assert_not_called()
+    tables.release(version)
+    tables.close()
+
+
+def test_reload_checks_eager_decode_before_publishing(
+    native_attention: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import weakref
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    from vllm_gr.constraints.versioned_table import VersionedConstraintTable
+    from vllm_gr.platforms.npu.ops import warmup
+
+    native_attention.module("vllm.config", set_current_vllm_config=lambda _: nullcontext())
+    config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=512))
+    runner = native_attention.runner.AscendModelRunner(config, torch.device("cpu"))
+    runner._weights_valid = True
+    runner.synchronize = Mock()
+    runner.profile_constraint_prefill = Mock()
+    monkeypatch.setattr(warmup, "_profile_constraint_selection", Mock())
+    paged = torch.full((2, 2, 128, 1, 128), 2.0, dtype=torch.bfloat16)
+    runner.kv_cache = SimpleNamespace(caches={"a": paged, "b": paged}, block_size=128)
+    runner.graph_manager = Mock()
+    live = torch.ones(8192, dtype=torch.uint8)
+    runner.graph_manager.decode_bank.side_effect = lambda b, w, h: live if w == 128 else None
+    shapes = {
+        (0, 1): (SimpleNamespace(width=1, selection=()),),
+        (1, 1): (
+            SimpleNamespace(width=128, selection=()),
+            SimpleNamespace(width=127, selection=()),
+        ),
+        (2, 1): (SimpleNamespace(width=127, selection=(262144, 8, 262144)),),
+    }
+    budget = SimpleNamespace(scratch=live, shapes=shapes, history=2)
+    runner.beam_execution = SimpleNamespace(session=object(), suffix_memory_budget=lambda: budget)
+    allocations: list[Any] = []
+    empty = torch.empty
+
+    def allocate(*args: Any, **kwargs: Any) -> torch.Tensor:
+        buf = empty(*args, **kwargs)
+        if buf.dtype == torch.uint8:
+            allocations.append(weakref.ref(buf))
+        return buf
+
+    steps: list[int] = []
+
+    def forward(ids: torch.Tensor, positions: torch.Tensor, metadata: Any) -> torch.Tensor:
+        step = metadata.decode_step
+        steps.append(step)
+        assert len(ids) == 127 and positions.tolist() == [509 + step] * 127
+        assert metadata.prefix_lens.tolist() == [509] and metadata.block_table.tolist() == [[0] * 4]
+        key, value = metadata.suffix_caches["a"]
+        assert key is metadata.suffix_caches["b"][0]
+        assert key.shape == value.shape == (1, 127, 1, 2, 128)
+        assert not key.any() and not value.any()
+        key.fill_(7)
+        if step == 1:
+            assert [ref().nbytes for ref in allocations if ref() is not None] == [262144, 8, 262144]
+            raise torch.OutOfMemoryError("decode headroom")
+        return torch.zeros(len(ids), 128)
+
+    monkeypatch.setattr(torch, "empty", allocate)
+    runner._forward_hidden = forward
+    info = SimpleNamespace(table_metadata=SimpleNamespace(trie_count=1))
+    initial = SimpleNamespace(info=info, close=Mock())
+    candidate = SimpleNamespace(info=info, close=Mock())
+    tables = VersionedConstraintTable(
+        initial,
+        loader=lambda _: candidate,
+        validate_activation=lambda backends: warmup.validate_constraint_activation(
+            runner, backends
+        ),
+    )
+    version, leased = tables.acquire()
+    with pytest.raises(torch.OutOfMemoryError, match="decode headroom"):
+        tables.reload("next", "v2")
+    assert steps == [0, 1]
+    assert torch.all(paged == 2) and torch.all(live == 1)
+    assert tables.version == version and tables.current is leased is initial
+    runner.graph_manager.replay.assert_not_called()
+    candidate.close.assert_called_once()
+    initial.close.assert_not_called()
+    tables.release(version)
+    tables.close()
+
+
 def test_runner_collects_only_owned_layer_configs(native_attention: SimpleNamespace) -> None:
     native = native_attention
     config = SimpleNamespace()
@@ -576,6 +727,35 @@ def test_bulk_prefill_upload_reuses_host_arrays(native_attention: SimpleNamespac
         actual = runner._upload_ints(values, expected.dtype)
         assert actual.data_ptr() == expected.data_ptr()
         torch.testing.assert_close(actual, expected)
+
+
+def test_packed_prefill_preserves_native_pages_and_logical_indices(
+    native_attention: SimpleNamespace,
+) -> None:
+    runner = native_attention.runner.AscendModelRunner(SimpleNamespace(), torch.device("cpu"))
+    # One cached page, unequal table widths, an odd slot count and reversed
+    # logical request order exercise every boundary in the packed upload.
+    _, batch = prepare_input_batch(
+        {},
+        frame(
+            new=[new_request("a", list(range(130)), 128, [5, 2]), new_request("b", [42], 0, [3])],
+            counts={"a": 2, "b": 1},
+        ),
+        {},
+        block_size=128,
+        num_blocks=6,
+    )
+    tensors = runner._upload_batch(batch, (2, 1))
+    expected = (
+        torch.tensor([128, 129, 42]),
+        torch.tensor([128, 129, 0]),
+        torch.tensor([2, 1]),
+        torch.tensor([256, 257, 384], dtype=torch.int32),
+        torch.tensor([[5, 2], [3, 0]], dtype=torch.int32),
+    )
+    torch.testing.assert_close(tensors, expected)
+    assert len({t.untyped_storage().data_ptr() for t in tensors}) == 1
+    assert all(t.is_contiguous() for t in tensors)
 
 
 def test_native_kv_zero_and_copy_on_write(native_attention: SimpleNamespace) -> None:

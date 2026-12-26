@@ -58,6 +58,7 @@ def versioned_constraint_table(
     prepare_backend: Callable[[Any, Any], None] | None = None,
     load_backend: Callable[..., Any] | None = None,
     before_publish: Callable[[Any, Any], None] | None = None,
+    validate_activation: Callable[[Any, tuple[Any, ...]], None] | None = None,
 ) -> VersionedConstraintTable:
     """Finish runner-specific preparation before initial or replacement publication."""
     from vllm_gr.constraints.loader import load_constraint_backend
@@ -85,6 +86,9 @@ def versioned_constraint_table(
         retention_seconds=settings.trie_retention_seconds,
         before_release=lambda: _sync(runner),
         before_publish=partial(before_publish, runner) if before_publish is not None else None,
+        validate_activation=(
+            partial(validate_activation, runner) if validate_activation is not None else None
+        ),
     )
 
 

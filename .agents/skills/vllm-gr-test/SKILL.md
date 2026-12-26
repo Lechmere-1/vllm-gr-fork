@@ -1,16 +1,24 @@
 ---
 name: vllm-gr-test
-description: Select or run targeted vLLM-GR regression tests for a PR, commit, branch diff or local change. Use for test planning, level and platform selection, and identifying gaps when a backend is unavailable.
+description: Select or run targeted vLLM-GR regression tests and write the PR Test Result from observed evidence. Use for test planning, level and platform selection, and reporting gaps when a backend is unavailable.
 ---
 
-# Select vLLM-GR regression tests
+# Select and report vLLM-GR regression tests
+
+For a report-only request, fill in the [Test Result template](references/test-result.md)
+from existing local or CI evidence. Do not collect or run tests. When
+identifying coverage gaps or proposing follow-up commands, read the diff
+and test definitions to [trace the change](#start-with-a-failure-the-change-could-cause)
+and [check test levels and platforms](#check-eligibility-and-expand-by-risk).
+
+For a plan-only request, select tests and return proposed commands without
+collecting or running them.
 
 ## Start with a failure the change could cause
 
 1. Identify the requested revision and scope. For a branch or PR, inspect
    `git diff <base>...<head>`. For local edits, include staged, unstaged and
-   relevant untracked files. For a plan-only request, return proposed
-   commands without collecting or running tests.
+   relevant untracked files.
 2. Use [development navigation](../../../docs/contributing/development.md)
    to trace the changed producer to its consumer. Name the input that reaches
    the changed branch and the assertion that would detect a regression.
@@ -51,9 +59,9 @@ execution. Filter by level and platform with `-m`.
   In [mixed modules](../../../tests/v1/beam/test_dynamic_beam.py), device
   parameters can inherit `cpu_test` from the module.
 
-Collect with `--collect-only` first. Check the selected cases and their
-parameter values before executing. Investigate collection errors, skips and
-empty selections before drawing conclusions.
+Before running tests, use `--collect-only` to check the selected cases and
+their parameter values. Investigate collection errors, skips and empty
+selections before drawing conclusions.
 
 Add a case only when it covers a distinct risk. Start directly at the level
 that reaches the changed path.
@@ -66,10 +74,8 @@ that reaches the changed path.
   comparisons, follow the [benchmark skill](../vllm-gr-benchmark/SKILL.md).
 - **L5** targets sustained failures such as memory growth over repeated reloads.
 
-Report the revision, commands, outcomes and remaining risks following
-[project guidance](../../../AGENTS.md#validation-and-reporting). Separate
-pytest skips from checks never run. Give the reason and an exact follow-up
-command for missing coverage.
+After running tests, use the [Test Result template](references/test-result.md)
+to report the observed outcomes and remaining coverage gaps.
 
 ## Worked selections
 

@@ -28,7 +28,7 @@ def test_dispatch_patch_in_nested_environment(
         "def maybe_run_omni():\n    return False\n\n"
         "def main():\n    if maybe_run_omni():\n        return\n    return 'native'\n"
     )
-    patch = REPO_ROOT / "docs/cli/patches/vllm-0.36.0rc0-gr-cli.patch"
+    patch = REPO_ROOT / "docs/cli/patches/vllm-0.36.0-gr-cli.patch"
     apply_cli_patch(package_root, patch)
     installed = cli.read_bytes()
     apply_cli_patch(package_root, patch)

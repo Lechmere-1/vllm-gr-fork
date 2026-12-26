@@ -20,7 +20,7 @@ from packaging.version import Version
 logger = logging.getLogger("vllm_gr.setup")
 
 _VALID_DEVICES = frozenset(("cuda", "npu", "cpu", "musa", "mlu"))
-VLLM_GR_BASE_VERSION = "0.36.0rc0"
+VLLM_GR_BASE_VERSION = "0.36.0"
 ROOT_DIR = Path(__file__).resolve().parent
 _SCM_OVERRIDE = "SETUPTOOLS_SCM_PRETEND_VERSION_FOR_VLLM_GR"
 

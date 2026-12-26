@@ -27,16 +27,13 @@ python -m pip --version
 
 ### Install vLLM-GR
 
-The CUDA install resolves the [supported vLLM version](../installation.md#runtime-compatibility)
-from the [CUDA requirements](../../../requirements/cuda.txt). Set the target
-explicitly so the build selects the CUDA dependencies even when the build
-environment lacks Torch. The following commands use the Linux x86-64
-release candidate wheel pinned in the CUDA CI image.
+Set `VLLM_GR_TARGET_DEVICE=cuda` to select the CUDA dependencies even when
+the build environment lacks Torch. By default, pip installs the
+[supported vLLM version](../installation.md#runtime-compatibility) from PyPI
+using the pin in [requirements/cuda.txt](../../../requirements/cuda.txt).
 
 ```bash
-python -m pip install 'https://wheels.vllm.ai/86057816a993ee69884bd171e6dc5def9497b5ac/vllm-0.36.0rc0-cp311-abi3-manylinux_2_28_x86_64.whl#sha256=743da6043c5500f4833b239bca3b1dbed42ed4617b69c72778b6880d2eabde78'
 VLLM_GR_TARGET_DEVICE=cuda python -m pip install -e .
-python -c 'from importlib.metadata import version; assert version("vllm").split("+")[0] == "0.36.0rc0"'
 python -m pip check
 ```
 

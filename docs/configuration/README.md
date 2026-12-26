@@ -172,7 +172,7 @@ inherit vLLM defaults unless they explicitly set this option.
 
 The Python and CLI entry points use [CUDA ModelRunner V2](../design/module/model_runner_v2.md)
 on CUDA and ROCm. On Ascend, set `VLLM_PLUGINS=vllm_gr,vllm_gr_ascend` to
-select the native GR Worker and ModelRunner V2. vLLM 0.36.0rc0 does not support Model
+select the native GR Worker and ModelRunner V2. vLLM 0.36.0 does not support Model
 Runner V1 and retired `VLLM_USE_V2_MODEL_RUNNER`: remove the variable from
 launch scripts. vLLM rejects any value other than `1` when it validates the
 environment, and logs a warning for `1`, which is redundant.

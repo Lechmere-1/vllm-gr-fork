@@ -107,6 +107,24 @@ def test_exact_candidates_ties_invalid_padding_and_temperature(
             _check(strided[:, ::2], t, k)
 
 
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "device",
+    [
+        pytest.param("cpu", marks=[pytest.mark.l1, pytest.mark.cpu_test]),
+        pytest.param("npu", marks=[pytest.mark.l2, pytest.mark.npu_test]),
+    ],
+    indirect=True,
+)
+def test_unconstrained_preserves_finite_fp32_tail(device: torch.device) -> None:
+    limit = torch.finfo(torch.float32).max
+    logits = torch.tensor([[limit, -(2.0**126)], [limit, -limit]], device=device)
+    result = select_unconstrained_candidates(logits, torch.tensor([1.25], device=device), 2)
+    assert result.valid_mask.tolist() == [[True, True], [True, False]]
+    assert result.token_ids.tolist() == [[0, 1], [0, 0]]
+    expected = (logits.cpu().double() / 1.25).log_softmax(1).float()
+    torch.testing.assert_close(result.logprobs.cpu(), expected, atol=0, rtol=0)
+
+
 @pytest.mark.npu_test  # type: ignore[misc]
 @pytest.mark.l2  # type: ignore[misc]
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])  # type: ignore[misc]

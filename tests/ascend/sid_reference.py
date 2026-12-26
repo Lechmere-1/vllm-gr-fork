@@ -12,7 +12,7 @@ from vllm_gr.constraints.backend import ConstraintOutput
 
 
 class SIDReference:
-    """Logical SID table for testing with finite, full-vocabulary logits on CPU.
+    """Logical SID table for testing with global token IDs on CPU.
 
     Each request starts at (root, ()). For a selected parent with state
     (root, prefix), token t leads to (root, prefix + (t,)). A missing prefix
@@ -65,8 +65,11 @@ class SIDReference:
             if not legal:
                 continue
             temp = temps[row] or 1.0
-            # Normalize before truncation, including legal tokens outside the returned top-k.
-            logprobs = (logits[row, legal].float() / temp).log_softmax(dim=0)
+            # Projection may mask unavailable columns with -inf. Score the
+            # whole window before selecting legal children of this prefix.
+            # Divide in FP64 so the oracle does not repeat FP32 rounding
+            # when a small temperature magnifies a common row offset.
+            logprobs = (logits[row].double() / temp).log_softmax(dim=0)[legal]
             order = torch.argsort(logprobs, descending=True, stable=True)[:top_k]
             count = order.numel()
             ids[row, :count] = torch.tensor(legal, dtype=torch.int32)[order]
