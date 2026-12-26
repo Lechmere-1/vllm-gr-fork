@@ -192,10 +192,21 @@ class DecodeGraph:
     output: torch.Tensor | None = None
 
 
-StageKey = tuple[int, tuple[int, ...], int, str]
+DecodeWidths = tuple[int, int]
+StageKey = tuple[int, tuple[int, ...], DecodeWidths, str]
 StageChainKey = tuple[StageKey, tuple[str, int] | None]
 _MAX_STAGE_CHAINS = 4
 _MAX_PREFILL_GROUPS = 6
+_COMMON_DECODE_ROWS = (128, 96, 64, 32)
+_MAX_EXTRA_WIDTHS = 2
+
+
+def _decode_widths(view) -> DecodeWidths:
+    # D1 and D2 consume W0 and W1. W2 only changes the terminal selection.
+    widths = getattr(view, "dynamic_beam_widths", None)
+    if widths is None:
+        return view.beam_width, view.beam_width
+    return widths[0], widths[1]
 
 
 @dataclass
@@ -249,7 +260,12 @@ class AscendGraphManager:
         self.stages: dict[int, StageGraph] = {}
         self._stage_chains: OrderedDict[StageChainKey, dict[int, StageGraph]] = OrderedDict()
         self._recent_chains: deque[StageChainKey] = deque(maxlen=32)
-        self._split_stages: dict[int, StageGraph] = {}
+        self._split_stages: OrderedDict[tuple[str, DecodeWidths], dict[int, StageGraph]] = (
+            OrderedDict()
+        )
+        self._shared_decode = None
+        self._pinned_rows: dict[int, set[int]] = {}
+        self._width_graphs: dict[int, OrderedDict[int, StageGraph]] = {}
         self._prefill_groups: OrderedDict[int, StageGraph] = OrderedDict()
         self._startup_routes: dict[int, int] = {}
         self._suffix_groups: dict[int, StageGraph] = {}
@@ -396,6 +412,7 @@ class AscendGraphManager:
                 or self.prefill
                 or self._stage_chains
                 or self._split_stages
+                or self._width_graphs
                 or self._prefill_groups
                 or self._suffix_groups
             )
@@ -854,7 +871,13 @@ class AscendGraphManager:
         )
         from .qwen3_5.user_cache import SUFFIX_CHECKPOINT
 
-        if not buckets or self._prefill_groups or self._split_stages or self._stage_chains:
+        if (
+            not buckets
+            or self._prefill_groups
+            or self._split_stages
+            or self._width_graphs
+            or self._stage_chains
+        ):
             return
         started = perf_counter()
         model = self.runner.get_model()
@@ -890,10 +913,18 @@ class AscendGraphManager:
                         entry.graph.replay()
                         plan.bucket_prefill.restore(state, entry, capacity)
                 prefix_length = self._warmup_suffixes(state, model, buckets)
-                # Split Decode binds the current prefix at replay. One pair is sufficient.
-                for step in (1, 2):
-                    with state.warmup_stage(model, self.device, prefix_length, step) as plan:
-                        self._run_stage_graph(plan.ids, plan.positions, plan, split=True)
+                # Capture the configured pair, not two copies of the peak width.
+                widths = self.gr.deployment.beam_width
+                if not widths or len(widths) != 3:
+                    widths = (self.gr.beam_max_width,) * 3
+                if state.onela_enabled:
+                    self._warmup_width_graphs(state, model, prefix_length, widths)
+                else:
+                    for step in (1, 2):
+                        with state.warmup_stage(
+                            model, self.device, prefix_length, step, widths=widths
+                        ) as plan:
+                            self._run_stage_graph(plan.ids, plan.positions, plan, split=True)
                 self.runner.synchronize()
             finally:
                 state.restore(history)
@@ -906,6 +937,29 @@ class AscendGraphManager:
             len(self._startup_routes),
             self._startup_seconds,
         )
+
+    def _warmup_width_graphs(self, state, model, length, widths):
+        from .qwen3_5.split_decode import SharedDecodeState
+
+        capacity = self.gr.beam_max_width
+        self._shared_decode = SharedDecodeState(state, capacity)
+        self._width_graphs = {1: OrderedDict(), 2: OrderedDict()}
+        # Preserve exact GEMM row counts. Each independently replayable stage
+        # receives the same prompt or the shared, fully populated D1 bank.
+        prompt = state.snapshot()
+        for step in (1, 2):
+            preferred = widths[step - 1]
+            sizes = {preferred, capacity}
+            for n in _COMMON_DECODE_ROWS:
+                if n <= capacity and len(sizes) < len(_COMMON_DECODE_ROWS):
+                    sizes.add(n)
+            self._pinned_rows[step] = sizes
+            initial = state.snapshot() if step == 2 else prompt
+            for n in sorted(sizes, reverse=True):
+                state.restore(initial)
+                schedule = (n, n, n) if step == 1 else (capacity, n, n)
+                with state.warmup_stage(model, self.device, length, step, widths=schedule) as plan:
+                    self._run_stage_graph(plan.ids, plan.positions, plan, split=True)
 
     def _warmup_suffixes(self, state, model, buckets) -> int:
         from .qwen3_5.bucket_prefill import suffix_layout
@@ -1023,7 +1077,7 @@ class AscendGraphManager:
         key = (
             view.batch_size,
             tuple(view.num_prompt_tokens_by_request),
-            view.beam_width,
+            _decode_widths(view),
             plan.decode_mode,
         )
         variant = plan.graph_variant
@@ -1040,7 +1094,7 @@ class AscendGraphManager:
         split = (
             self._stage_deferred
             and plan.split_decode is not None
-            and (step in self._split_stages or self.stage_deferrals >= 3)
+            and (bool(self._width_graphs) or bool(self._split_stages) or self.stage_deferrals >= 3)
         )
         if self._stage_deferred and not split:
             output = None
@@ -1072,10 +1126,52 @@ class AscendGraphManager:
         )
         return entry.output
 
+    def _split_pair(self, plan) -> dict[int, StageGraph]:
+        # D2 captures the addresses produced by D1. Lookup, keep and retire
+        # the pair together, even if only one of its input widths changes.
+        key = (plan.decode_mode, _decode_widths(plan.view))
+        if key in self._split_stages:
+            self._split_stages.move_to_end(key)
+            return self._split_stages[key]
+        if plan.view.stage_index != 1:
+            raise RuntimeError("Split Decode requires the matching first step")
+        if len(self._split_stages) >= _MAX_STAGE_CHAINS:
+            self.runner.synchronize()
+            _, old = self._split_stages.popitem(last=False)
+            with ExitStack() as reset:
+                for entry in old.values():
+                    reset.callback(entry.graph.reset)
+            self.stage_evictions += 1
+        self._split_stages[key] = {}
+        return self._split_stages[key]
+
+    def _width_stage(self, step, rows):
+        stages = self._width_graphs[step]
+        pinned = self._pinned_rows.get(step, set())
+        if rows in pinned:
+            return stages
+        if rows in stages:
+            stages.move_to_end(rows)
+        elif len(stages) >= len(pinned) + _MAX_EXTRA_WIDTHS:
+            # Only the external bank crosses a stage boundary. A rare row
+            # count must never evict a prewarmed graph or the other step.
+            cold = next(k for k in stages if k not in pinned)
+            self.runner.synchronize()
+            victim = stages.pop(cold)
+            victim.graph.reset()
+            self.stage_evictions += 1
+        return stages
+
     def _run_stage_graph(self, ids, positions, plan, *, split, slot=None):
         step = plan.view.stage_index
-        stages = self._split_stages if split else self.stages
-        first = step not in stages
+        shared = self._shared_decode if split and plan.decode_mode == "onela" else None
+        if shared is not None:
+            key = ids.numel()
+            stages = self._width_stage(step, key)
+        else:
+            key = step
+            stages = self._split_pair(plan) if split else self.stages
+        first = key not in stages
         if first:
             with _cleanup_on_graph_error(self.close):
                 if self.capture_stream is None:
@@ -1083,19 +1179,24 @@ class AscendGraphManager:
                 # Keep independent pools. Later stages still read earlier outputs.
                 parents = plan.parents.clone() if plan.parents is not None else None
                 entry = StageGraph(ids.clone(), positions.clone(), parents, user_input=slot)
-                stages[step] = entry
+                stages[key] = entry
                 if split:
                     assert plan.split_decode is not None
                     entry.graph = plan.split_decode()
+                    if shared is not None:
+                        entry.graph.bind_shared(shared, step)
                     entry.graph.prepare(plan.state)
                 self._capture(entry, plan)
                 entry.history = entry.graph.snapshot(plan.state) if split else plan.state.snapshot()
                 entry.onela = step > 0 and getattr(plan.state, "onela_active", False)
-        entry = stages[step]
+        entry = stages[key]
         if entry.parents is not None:
             if plan.parents is None or plan.parents.shape != entry.parents.shape:
                 raise RuntimeError("Beam parent indices do not match the captured stage")
-            entry.parents.copy_(plan.parents)
+            if shared is not None and step == 2:
+                shared.copy_parents(entry.parents, plan.parents, _decode_widths(plan.view)[0])
+            else:
+                entry.parents.copy_(plan.parents)
         if split:
             if not first:
                 entry.graph.prepare(plan.state)
@@ -1289,16 +1390,24 @@ class AscendGraphManager:
         prefill_shapes = sorted(shape for shape, entry in self.prefill.items() if entry.ready)
         stage_status: dict[str, Any] = {}
         if self.stage_key is not None or self._prefill_groups:
-            for ((batch, lengths, width, _), _variant), chain in self._stage_chains.items():
+            for ((batch, lengths, widths, _), _variant), chain in self._stage_chains.items():
                 shape = ("stage", sum(lengths), batch)
                 if shape not in prefill_shapes:
                     prefill_shapes.append(shape)
-                if 1 in chain and (batch, width) not in decode_shapes:
-                    decode_shapes.append((batch, width))
+                for step, width in enumerate(widths, 1):
+                    if step in chain and (batch, width) not in decode_shapes:
+                        decode_shapes.append((batch, width))
             stage_status = {
                 "stage_graphs": sorted(self.stages),
                 "stage_chains": len(self._stage_chains),
-                "split_decode_stages": sorted(self._split_stages),
+                "split_decode_stages": sorted(
+                    {step for pair in self._split_stages.values() for step in pair}
+                    | self._width_graphs.keys()
+                ),
+                "shared_decode_widths": {
+                    step: sorted(graphs) for step, graphs in self._width_graphs.items()
+                },
+                "split_decode_widths": [widths for _, widths in self._split_stages],
                 "split_decode_replays": self.split_replays,
                 "stage_prefill_buckets": sorted(self._prefill_groups),
                 "stage_suffix_buckets": sorted(self._suffix_groups),
@@ -1344,7 +1453,8 @@ class AscendGraphManager:
                 *self.decode.values(),
                 *self.prefill.values(),
                 *staged,
-                *self._split_stages.values(),
+                *(entry for pair in self._split_stages.values() for entry in pair.values()),
+                *(entry for stage in self._width_graphs.values() for entry in stage.values()),
                 *self._prefill_groups.values(),
                 *self._suffix_groups.values(),
             ):
@@ -1371,6 +1481,9 @@ class AscendGraphManager:
             self.stages.clear()
             self._stage_chains.clear()
             self._split_stages.clear()
+            self._width_graphs.clear()
+            self._pinned_rows.clear()
+            self._shared_decode = None
             self._prefill_groups.clear()
             self._suffix_groups.clear()
             self._suffix_routes.clear()

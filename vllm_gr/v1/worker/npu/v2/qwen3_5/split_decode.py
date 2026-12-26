@@ -9,13 +9,51 @@ import torch
 from .beam_state import reference_decode
 
 
+class SharedDecodeState:
+    """Stable D1 destinations consumed by every D2 graph of this serial worker."""
+
+    def __init__(self, state, capacity):
+        from vllm_gr.ops.npu.qwen35_onela import Transition
+
+        self.initial = {}
+        self.gdn = {}
+        self.suffix = {}
+        self.pools = {step: torch.npu.graph_pool_handle() for step in (1, 2)}
+        self.indices = torch.arange(capacity, device=state.full_pos.device, dtype=torch.long)
+        for name, (window, matrix) in state.gdn.items():
+            prompt = torch.empty_like(matrix)
+            self.initial[name] = torch.empty_like(window), prompt
+            rows = (capacity, state.layout.v_heads)
+            record = Transition(
+                prompt,
+                window.new_empty((*rows, 128)),
+                window.new_empty((*rows, 128), dtype=torch.float32),
+                window.new_empty(rows, dtype=torch.float32),
+            )
+            self.gdn[name] = window.new_empty((capacity, *window.shape[1:])), record
+        for name, (k, v) in state.prefix_kv.items():
+            shape = (capacity, 1, *k.shape[1:])
+            self.suffix[name] = k.new_empty(shape), v.new_empty(shape)
+
+    def copy_parents(self, target, parents, active):
+        # Use the same gather bounds as an exact-width D1 state. Narrow the
+        # identity table once per stage, not the captured tensors at each layer.
+        torch.index_select(self.indices[:active], 0, parents, out=target)
+
+
 class SplitDecode:
     """One fixed-width Decode step. Only GQA reads the variable-length prefix."""
 
     def __init__(self):
+        self.shared = self.pool = None
         self.initial = {}
         self.graphs = []
         self.attention = []
+
+    def bind_shared(self, shared, step):
+        self.shared = shared
+        self.pool = shared.pools[step]
+        self.initial = shared.initial
 
     def prepare(self, state):
         # D1 consumes a different eager Prefill each time. D2 always consumes
@@ -39,7 +77,7 @@ class SplitDecode:
             def begin():
                 graph = torch.npu.NPUGraph()
                 self.graphs.append(graph)
-                segment.enter_context(torch.npu.graph(graph, stream=stream))
+                segment.enter_context(torch.npu.graph(graph, pool=self.pool, stream=stream))
 
             def split(name, query, keys, values, scale):
                 # Keep both sides of each graph break alive. The GQA output
@@ -52,9 +90,11 @@ class SplitDecode:
 
             begin()
             state.split_attention = split
+            state.shared_output = self.shared if state.step == 1 else None
             try:
                 yield
             finally:
+                state.shared_output = None
                 state.split_attention = None
         if len(self.attention) != state.expected_layers[2]:
             raise RuntimeError("Missing variable-length GQA boundaries")

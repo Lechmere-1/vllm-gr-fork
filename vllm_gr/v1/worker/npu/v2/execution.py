@@ -183,7 +183,8 @@ class AscendBeamRuntime:
             or not self.capabilities.supports_hybrid_user_kv
             or not self.gr.beam_graph_active
             or not self.gr.deployment.prefill_graph_enabled
-            or self.gr.beam_max_width != 128
+            or self.gr.beam_max_width is None
+            or self.gr.beam_max_width > 128
             or self.gr.beam_max_decode_steps != 3
             or self.model_config.dtype != torch.bfloat16
             or self.model_config.quantization is not None

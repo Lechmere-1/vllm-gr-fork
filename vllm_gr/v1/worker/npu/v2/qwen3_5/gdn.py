@@ -125,7 +125,12 @@ def forward(self, st, hidden_states, output=None):
         # Convolution updates a private window in place. The prompt matrix
         # and D1 transition remain read-only even with repeated parents.
         window, state = st.gdn[name]
-        conv = select_parents(window, st.all_parents)
+        if st.shared_output is not None:
+            # Write directly into the active rows of the shared convolution bank.
+            conv = st.shared_output.gdn[name][0][:n]
+            torch.index_select(window, 0, st.all_parents, out=conv)
+        else:
+            conv = select_parents(window, st.all_parents)
     else:
         conv, state = _decode_history(st, name)
     if st.prefill:
@@ -199,6 +204,7 @@ def forward(self, st, hidden_states, output=None):
             state,
             st.all_parents,
             step=st.step,
+            destination=st.shared_output.gdn[name][1] if st.shared_output is not None else None,
         )
     else:
         o = recurrent_gated_delta_rule(
@@ -213,6 +219,6 @@ def forward(self, st, hidden_states, output=None):
             ssm_state_indices=st.slots,
         )
     if not st.is_last:
-        st.gdn[name] = (conv, state)
+        st.gdn[name] = (conv, state) if st.shared_output is None else st.shared_output.gdn[name]
     norm = self.norm(o.reshape(-1, 128), z.reshape(-1, 128)).reshape(n, v_width)
     return projections.output(self.out_proj, st, norm, output)

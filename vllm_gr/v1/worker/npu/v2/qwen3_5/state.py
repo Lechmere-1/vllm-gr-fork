@@ -68,6 +68,7 @@ class HybridState:
         self.initial: History | GraphHistory | None = None
         self.graph_variant: tuple[str, int] | None = None
         self.split_attention = None
+        self.shared_output = None
         self.decode_scratch: LayerPairs = {}
         self.prefill_bucket: BucketPrefill | None = None
         self.capture_length = 0
@@ -112,7 +113,7 @@ class HybridState:
                 raise RuntimeError("Decode requires matching Prefill and parent indices")
             self.total_rows = view.input_width
         # Keep the graph's execution mode fixed across all layers and both Decode steps.
-        self.onela_active = self.onela_enabled and not self.xattention and view.beam_width == 128
+        self.onela_active = self.onela_enabled and not self.xattention
         self.use_xattention = not self.prefill and self.xattention
         self.seen.clear()
         self._configure_rows()
@@ -264,7 +265,7 @@ class HybridState:
             salt,
             prompt_length,
             allow_bucket=(
-                step.view.beam_width == 128
+                step.view.beam_width <= 128
                 and os.getenv(self.xattention_flag) != "1"
                 and not self.config.model_config.enforce_eager
             ),
@@ -281,12 +282,12 @@ class HybridState:
             raise ValueError("Qwen3.5 requires one constrained request")
         if view.stage_index not in (0, 1, 2) or is_last != (view.stage_index == 2):
             raise ValueError("Expected one Prefill followed by two Decode steps")
-        if (
-            view.output_width != view.beam_width
-            or view.candidate_top_k != view.beam_width
-            or any(w != view.beam_width for w in view.dynamic_beam_widths or ())
+        if view.candidate_top_k != view.output_width:
+            raise ValueError("Qwen3.5 requires matching per-stage K and W")
+        if any(w != view.beam_width for w in view.dynamic_beam_widths or ()) and (
+            self.layout != DENSE_08 or self.tp is not None or os.getenv(self.xattention_flag) == "1"
         ):
-            raise ValueError("Qwen3.5 requires a fixed Beam width and matching candidate width")
+            raise ValueError("Dynamic Qwen3.5 Beam requires single-device Dense without XAttention")
         initial = None
         capture = None
         if step.decode_inputs is None:
@@ -324,7 +325,9 @@ class HybridState:
             },
         )
 
-    def warmup_stage(self, model, device, capacity: int, step: int, *, staging=None):
+    def warmup_stage(
+        self, model, device, capacity: int, step: int, *, staging=None, widths=(128, 128, 128)
+    ):
         """Use synthetic model inputs only. No scheduler session or user cache lookup."""
         from vllm_gr.v1.beam.execution_batch import BeamBatchExecutionView
 
@@ -337,7 +340,8 @@ class HybridState:
             owner_generation=0,
             request_ids=("warmup",),
             num_prompt_tokens_by_request=(capacity,),
-            beam_width=128,
+            beam_width=max(widths),
+            dynamic_beam_widths=widths,
             produces_output=True,
         )
         offset = 0 if staging is None else staging.length
@@ -387,7 +391,7 @@ class HybridState:
             adaptive = self.layout == DENSE_08 and self.tp is None and not self.xattention
             bucket = (
                 adaptive
-                and view.beam_width == 128
+                and view.beam_width <= 128
                 and self.prefill
                 and (
                     capture is None
@@ -412,7 +416,7 @@ class HybridState:
                 adaptive_graph=adaptive,
                 bind_graph_input=self._bind_graph_input if initial is not None else None,
                 split_decode=SplitDecode
-                if adaptive and view.beam_width == 128 and not self.prefill
+                if adaptive and view.beam_width <= 128 and not self.prefill
                 else None,
                 bucket_prefill=(SuffixBucket if initial is not None else BucketPrefill)
                 if bucket

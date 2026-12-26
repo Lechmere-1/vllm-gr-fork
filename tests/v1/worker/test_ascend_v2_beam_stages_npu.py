@@ -510,6 +510,83 @@ def _stage_runner(*, adaptive_graph: bool = False) -> tuple[Any, Any]:
     return manager, run
 
 
+def test_split_decode_evicts_dependent_graphs_by_input_widths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager, _ = _stage_runner(adaptive_graph=True)
+    monkeypatch.setattr("vllm_gr.v1.worker.npu.v2.acl_graph._MAX_STAGE_CHAINS", 2)
+    events: list[str] = []
+    manager.runner.synchronize = lambda: events.append("sync")
+
+    def pair(widths: tuple[int, int, int], step: int = 1) -> dict[int, Any]:
+        view = SimpleNamespace(stage_index=step, beam_width=128, dynamic_beam_widths=widths)
+        return manager._split_pair(SimpleNamespace(view=view, decode_mode="onela"))
+
+    try:
+        active = pair((64, 128, 32))
+        victim = pair((32, 128, 32))
+        assert active is not victim
+        victim[1], victim[2] = Mock(), Mock()
+        victim[1].graph.reset.side_effect = lambda: events.append("D1")
+        victim[2].graph.reset.side_effect = lambda: events.append("D2")
+
+        # Changing only the terminal width reuses both graphs and refreshes their LRU slot.
+        assert pair((64, 128, 64), step=2) is active
+        assert pair((64, 32, 32)) is not active
+        assert events == ["sync", "D2", "D1"]
+        assert manager.stage_evictions == 1
+        with pytest.raises(RuntimeError, match="matching first step"):
+            pair((32, 128, 32), step=2)
+    finally:
+        manager.close()
+
+
+def test_shared_decode_widths_evict_only_the_cold_stage(monkeypatch: pytest.MonkeyPatch) -> None:
+    from collections import OrderedDict
+
+    manager, _ = _stage_runner(adaptive_graph=True)
+    monkeypatch.setattr("vllm_gr.v1.worker.npu.v2.acl_graph._MAX_EXTRA_WIDTHS", 2)
+    manager._pinned_rows = {1: {96}, 2: {128}}
+    pinned = Mock()
+    events: list[str] = []
+    manager.runner.synchronize = lambda: events.append("sync")
+    first, cold, second = Mock(), Mock(), Mock()
+    cold.graph.reset.side_effect = lambda: events.append("reset")
+    manager._width_graphs = {
+        1: OrderedDict([(96, pinned), (64, first), (128, cold)]),
+        2: OrderedDict([(128, second)]),
+    }
+    try:
+        assert manager._width_stage(1, 64)[64] is first
+        manager._width_stage(1, 32)[32] = Mock()
+        assert events == ["sync", "reset"]
+        assert manager.stage_evictions == 1
+        assert list(manager._width_graphs[1]) == [96, 64, 32]
+        pinned.graph.reset.assert_not_called()
+        assert manager._width_stage(2, 128)[128] is second
+        first.graph.reset.assert_not_called()
+        second.graph.reset.assert_not_called()
+    finally:
+        manager.close()
+
+
+def test_shared_decode_parents_respect_current_width() -> None:
+    from vllm_gr.v1.worker.npu.v2.qwen3_5.split_decode import SharedDecodeState
+
+    shared = SharedDecodeState.__new__(SharedDecodeState)
+    shared.indices = torch.arange(8)
+    parents = torch.tensor([3, 0, 3, 1, 2, 0])
+    target = torch.empty_like(parents)
+    address = target.data_ptr()
+    shared.copy_parents(target, parents, active=4)
+    assert target.data_ptr() == address
+    torch.testing.assert_close(target, parents)
+
+    # Row 3 still exists in the bank but is stale once the active width shrinks.
+    with pytest.raises(IndexError):
+        shared.copy_parents(target, parents, active=3)
+
+
 def test_failed_hybrid_warmup_releases_partial_graphs(monkeypatch: pytest.MonkeyPatch) -> None:
     from contextlib import nullcontext
 

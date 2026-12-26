@@ -106,7 +106,7 @@ def test_worker_history_isolation(config: NS) -> None:
     [
         (False, False, 128, "constrained"),
         (True, True, 128, "two Decode"),
-        (True, False, 64, "fixed Beam"),
+        (True, False, 64, "matching per-stage K and W"),
     ],
 )
 def test_bad_stage_does_not_initialize_history(
@@ -140,6 +140,28 @@ def test_bad_stage_does_not_initialize_history(
     ):
         pytest.fail("Invalid Beam inputs reached the model")
     assert state.prefill_tokens is None and state.parents is None
+
+
+def test_dynamic_hybrid_rejects_xattention(config: NS, monkeypatch: pytest.MonkeyPatch) -> None:
+    spec = resolve_beam_model(config)
+    assert spec is not None
+    state = spec.create_state(config)
+    monkeypatch.setenv("GR_QWEN3_5_XATTENTION", "1")
+    view = NS(
+        batch_size=1,
+        stage_index=0,
+        beam_width=128,
+        output_width=128,
+        candidate_top_k=128,
+        dynamic_beam_widths=(128, 64, 128),
+    )
+    step = NS(view=view, metadata=NS(is_last_stage=False, user_kv_managed=False), constrained=True)
+    with (
+        pytest.raises(ValueError, match="without XAttention"),
+        state.prepare_stage(NS(), step, model=None, upload=None),
+    ):
+        pytest.fail("Unsupported width schedule reached the model")
+    assert state.prefill_tokens is None
 
 
 def test_backend_without_hybrid_support_keeps_native_policy(
@@ -229,11 +251,13 @@ def _hybrid_request(
 
 
 @pytest.mark.parametrize("enforce_eager", [True, False], ids=["eager", "graph"])  # type: ignore[misc]
+@pytest.mark.parametrize("widths", [None, (2, 4, 2), (4, 2, 4)])  # type: ignore[misc]
 @pytest.mark.parametrize("operation", ["populate", "reuse"])  # type: ignore[misc]
 def test_hybrid_user_history_keeps_full_native_schedule(
     config: NS,
     monkeypatch: pytest.MonkeyPatch,
     operation: Literal["populate", "reuse"],
+    widths: tuple[int, ...] | None,
     enforce_eager: bool,
 ) -> None:
     from dataclasses import replace
@@ -247,6 +271,14 @@ def test_hybrid_user_history_keeps_full_native_schedule(
     )
 
     scheduler, batch, ref = _hybrid_request(config, operation, enforce_eager)
+    if widths:
+        from msgspec.structs import replace as replace_struct
+
+        batch = replace_struct(
+            batch,
+            beam_params=replace_struct(batch.beam_params, dynamic_beam_widths=widths),
+            output_options=replace_struct(batch.output_options, num_return_sequences=widths[-1]),
+        )
     req = batch.items[0].request
     assert req.sampling_params is not None
     native = scheduler.requests[batch.batch_id]
@@ -274,6 +306,7 @@ def test_hybrid_user_history_keeps_full_native_schedule(
     first = NS(num_scheduled_tokens={batch.batch_id: prompt_length})
     prefill = attach_gr_stage_metadata(scheduler, first, session)
     assert prefill is not None and prefill.hybrid_user_kv == ref
+    assert prefill.beam_params.dynamic_beam_widths == widths
     assert prefill.hybrid_cache_salt == "tenant-a" and prefill.num_prompt_tokens == prompt_length
     assert not prefill.user_kv_managed and prefill.user_kv_cached_tokens is None
     first.gr_stage_metadata = {batch.batch_id: prefill}

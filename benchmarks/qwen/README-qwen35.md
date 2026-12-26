@@ -284,3 +284,21 @@ OneLA works with a full Prefill or with the user history option above.
 A history hit restores the saved prefix first. Decode shares the state
 after processing the current suffix. Beam updates live only for this
 request and leave the saved user history unchanged.
+
+### Dynamic Beam widths
+
+For a maximum width of 128, try `dynamic_beam_widths=[128, 64, 128]`
+and the same list for `per_parent_beam_widths`. Keep the candidate
+count per parent equal to the retained width at each step.
+The first two widths determine the input rows of the two Decode
+stages. The last width sets the number of returned candidates.
+
+Enable both graph flags and set an explicit KV memory budget for
+startup warmup. With OneLA enabled, the two Decode stages cache
+graphs independently. Widths in the same stage share a temporary
+memory pool. Fixed buffers carry the first stage's outputs to the
+second stage. The worker reads only active parent rows.
+
+At maximum width 128, the default warmup covers 32, 64, 96 and 128
+rows per stage. Each stage can also cache two additional widths.
+Switching among more cold widths can trigger repeated capture.

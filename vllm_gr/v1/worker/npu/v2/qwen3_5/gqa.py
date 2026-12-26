@@ -72,6 +72,11 @@ def forward(self, st, positions, hidden_states, output=None):
             hk, hv = st.suffix_kv[name]
             k = torch.cat((select_parents(hk, st.all_parents), k), 1)
             v = torch.cat((select_parents(hv, st.all_parents), v), 1)
+        elif st.shared_output is not None:
+            sk, sv = st.shared_output.suffix[name]
+            sk[:n].copy_(k)
+            sv[:n].copy_(v)
+            st.suffix_kv[name] = sk, sv
         else:
             st.suffix_kv[name] = (k, v)
         if st.use_xattention:

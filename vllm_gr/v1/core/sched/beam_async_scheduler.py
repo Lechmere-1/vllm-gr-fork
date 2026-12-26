@@ -634,10 +634,10 @@ def _prepare_gr_session(scheduler: Any, request: BeamBatchRequest) -> GRSessionS
             if len(request.items) != 1:
                 raise GRAdmissionError("user_kv requires opt-in Ascend Beam with B=1")
             params = request.beam_params
-            widths = (params.dynamic_beam_widths or ()) + (params.per_parent_beam_widths or ())
-            if any(width != params.beam_width for width in widths):
-                raise GRAdmissionError("user_kv requires fixed Beam width")
             if cache is not None:
+                widths = (params.dynamic_beam_widths or ()) + (params.per_parent_beam_widths or ())
+                if any(width != params.beam_width for width in widths):
+                    raise GRAdmissionError("user_kv requires fixed Beam width")
                 user_kv = cache.admit(item.request, extra[USER_KV_EXTRA_ARG], params.beam_width)
                 continue
             # This branch leaves native token accounting and KV allocation intact.
@@ -647,6 +647,18 @@ def _prepare_gr_session(scheduler: Any, request: BeamBatchRequest) -> GRSessionS
                 getattr(scheduler, "_gr_hybrid_kv_rpc", None)
             ):
                 raise GRAdmissionError("user_kv requires opt-in Ascend Beam with B=1")
+            # The hybrid entry holds only prompt history. Decode rows belong
+            # to this request and may grow or shrink at each SID position.
+            retained = params.dynamic_beam_widths or (params.beam_width,) * params.max_tokens
+            if (
+                params.per_parent_beam_widths is not None
+                and params.per_parent_beam_widths != retained
+            ) or (
+                params.per_parent_beam_widths is None
+                and params.candidate_width is not None
+                and any(w != params.candidate_width for w in retained)
+            ):
+                raise GRAdmissionError("hybrid user_kv requires matching per-stage K and W")
             hybrid_user_kv = UserKVRef.from_wire(extra[USER_KV_EXTRA_ARG])
             tokens = item.request.prompt_token_ids
             history_length = hybrid_user_kv.history_length
