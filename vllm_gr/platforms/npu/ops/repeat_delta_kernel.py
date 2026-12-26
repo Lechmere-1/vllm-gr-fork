@@ -18,6 +18,8 @@ import triton
 import triton.language as tl
 from triton.language.extra.cann.extension import sort
 
+from ..repeat_delta import _can_index_correction
+
 _T = 2048
 
 
@@ -154,13 +156,9 @@ class _Layout:
         self.tiles_per_page = 2 * len(self.layers) * (self.span // _T)
         self.tiles = self.tiles_per_page * len(blocks)
         if (
-            not blocks
-            or not self.span
+            not self.span
             or self.span % _T
-            or self.tiles * (_T + _T // 4) > 2**31 - 1
-            or layer.numel() > 2**31 - 1
-            or not cache.num_blocks <= first <= layer.shape[1] - len(blocks)
-            or any(not 0 <= i < (first if scratch else cache.num_blocks) for i in blocks)
+            or not _can_index_correction(cache, blocks, first, scratch=scratch)
             or any(
                 not t.is_contiguous()
                 or t.dtype not in (torch.bfloat16, torch.float16)
@@ -279,6 +277,7 @@ class PendingFill:
         self.ready = torch.npu.Event()
         self.entry: Packed | None = None
         self.submitted = False
+        self.published = False
 
     def start(self):
         self.layout.run(
@@ -297,4 +296,6 @@ class PendingFill:
     def publish(self):
         if not self.submitted:
             raise RuntimeError("History correction has not been submitted")
-        self.store.publish(self.key, self.entry)
+        if not self.published:
+            self.store.publish(self.key, self.entry)
+            self.published = True

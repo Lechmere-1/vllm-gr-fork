@@ -4,13 +4,14 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 import torch
 
 from vllm_gr.platforms.npu.input_batch import EagerInputBatch
-from vllm_gr.platforms.npu.repeat_delta import RepeatDeltas, _Words
+from vllm_gr.platforms.npu.repeat_delta import RepeatDeltas, _Delta, _Key, _Words
 
 pytestmark = [pytest.mark.l1, pytest.mark.cpu_test]
 
@@ -81,6 +82,58 @@ def test_cold_and_corrected_prefill_leave_original_pages_untouched() -> None:
     assert store.nbytes > 0
     _, _, reset = store.prepare(cache, _BATCH, _REQUEST, (3, 6, 1), 5, 4)
     assert reset is not None and not store.entries and store.nbytes == 0
+
+
+@pytest.mark.parametrize("pages", [234, 235])  # type: ignore[misc]
+def test_cold_prefill_at_correction_index_limit(pages: int) -> None:
+    # Check the packed payload bound without allocating the multi-GiB KV pool.
+    cached = pages * 128
+    layer = torch.empty((2, 2 * pages + 2, 128, 8, 128), dtype=torch.bfloat16, device="meta")
+    cache = SimpleNamespace(
+        num_blocks=pages + 1, block_size=128, caches=dict.fromkeys(range(28), layer)
+    )
+    store = RepeatDeltas(budget=64 << 20, page_offset=1, pages=pages)
+    batch = replace(
+        _BATCH,
+        positions=(cached,),
+        seq_lens=(cached + 1,),
+        block_tables=(tuple(range(pages + 1)),),
+        slot_mapping=(cached,),
+    )
+    request = SimpleNamespace(req_id="r", prefill_token_ids=tuple(range(cached)) + (9,))
+    source = (1, cached + 2, 0)
+    full, private, key = store.prepare(cache, batch, request, source, 5, cached)
+    first = cache.num_blocks + 1
+    assert private == tuple(range(first, first + pages))
+    assert full.block_tables == (private + (pages,),)
+    assert full.slot_mapping == tuple(range(first * 128, first * 128 + cached)) + (cached,)
+    assert full.token_ids == request.prefill_token_ids
+    assert full.query_start_loc == (0, cached + 1) and full.logits_indices == (cached,)
+    assert (key is None) == (pages == 235)
+    assert store.bypasses == int(pages == 235) and not store.entries
+
+    invalid = replace(batch, block_tables=((cache.num_blocks,) + batch.block_tables[0][1:],))
+    with pytest.raises(ValueError, match="page layout"):
+        store.prepare(cache, invalid, request, source, 5, cached)
+
+
+def test_repeated_publication_and_replacement_charge_only_resident_bytes() -> None:
+    store = RepeatDeltas(budget=200, page_offset=1, pages=2)
+    first = _Key(1, 6, 5, (2, 1))
+    second = replace(first, serial=2)
+    small = _Delta(1, (), 80)
+    large = _Delta(0, (), 160)
+    store.publish(first, small)
+    store.publish(first, small)
+    assert store.fills == 1 and store.nbytes == 80
+    assert store.nbytes == sum(entry.nbytes for entry in store.entries.values())
+    store.publish(second, large)
+    assert list(store.entries) == [second] and store.evictions == 1
+    assert store.nbytes == sum(entry.nbytes for entry in store.entries.values()) == 160
+    store.publish(second, small)
+    store.publish(first, small)
+    assert list(store.entries) == [second, first] and store.evictions == 1
+    assert store.nbytes == sum(entry.nbytes for entry in store.entries.values()) == 160
 
 
 def test_delta_byte_budget_lru_bypass_and_clear() -> None:

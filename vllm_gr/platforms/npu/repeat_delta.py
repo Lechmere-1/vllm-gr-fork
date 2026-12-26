@@ -20,6 +20,21 @@ from vllm_gr.v1.worker.model_runner_contracts import UserKVGraphReplayRejected
 _LAYERS_PER_CHUNK = 4
 
 
+def _can_index_correction(cache, blocks, first, *, scratch=False) -> bool:
+    """Reject invalid pages even when the codec cannot index this history."""
+    layer = next(iter(cache.caches.values()))
+    if (
+        not blocks
+        or not cache.num_blocks <= first <= layer.shape[1] - len(blocks)
+        or any(not 0 <= i < (first if scratch else cache.num_blocks) for i in blocks)
+    ):
+        raise ValueError("Invalid Ascend correction page layout")
+    # Each word may need an exception plus its four-bit code. The Ascend
+    # kernel indexes layer storage and the packed payload in signed int32.
+    words = 2 * len(cache.caches) * len(blocks) * layer.stride(1)
+    return layer.numel() < 2**31 and words + words // 4 < 2**31
+
+
 @dataclass(frozen=True)
 class _Words:
     difference: torch.Tensor
@@ -191,6 +206,8 @@ class RepeatDeltas:
             self.clear()
             self.epoch = epoch
         key = _Key(serial, length, group, batch.block_tables[0][:count])
+        if len(key.blocks) != count:
+            raise ValueError("Incomplete Ascend correction page layout")
         private = tuple(range(first, first + count))
         packed = self.entries.get(key)
         if packed is not None:
@@ -217,6 +234,11 @@ class RepeatDeltas:
             slot_mapping=tuple(range(start, start + cached)) + tuple(batch.slot_mapping),
             logits_indices=(full - 1,),
         )
+        if not _can_index_correction(cache, key.blocks, first):
+            # Keep the full Prefill and its private pages for Decode, but
+            # do not stage or remember a correction with overflowing offsets.
+            self.bypasses += 1
+            return batch, private, None
         return batch, private, key
 
     def remember(self, cache, key):
@@ -233,9 +255,15 @@ class RepeatDeltas:
         self.publish(key, entry)
 
     def publish(self, key, entry):
-        if entry is None:
+        if entry is None or entry.nbytes > self.budget:
             self.bypasses += 1
             return
+        previous = self.entries.get(key)
+        if previous is entry:
+            return
+        if previous is not None:
+            del self.entries[key]
+            self.nbytes -= previous.nbytes
         while self.nbytes + entry.nbytes > self.budget:
             _, victim = self.entries.popitem(last=False)
             self.nbytes -= victim.nbytes
