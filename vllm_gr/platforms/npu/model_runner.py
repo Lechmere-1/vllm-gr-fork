@@ -341,6 +341,7 @@ class AscendModelRunner:
             decode_token_ids,
             block_size=cache.block_size,
             num_blocks=cache.num_blocks,
+            resumed_req_ids=self.thinking.preempted if self.thinking is not None else (),
         )
 
     def execute_model(self, scheduler_output, intermediate_tensors=None):
@@ -350,7 +351,7 @@ class AscendModelRunner:
 
         thinking = self.thinking
         if thinking is not None:
-            thinking.discard(self, scheduler_output.finished_req_ids)
+            thinking.release_requests(self, scheduler_output)
             if (
                 not getattr(scheduler_output, GR_STAGE_OUTPUT_ATTR, None)
                 and getattr(scheduler_output, GR_RETIRE_OUTPUT_ATTR, None) is None

@@ -12,10 +12,19 @@ class ThinkingSession:
     def __init__(self):
         self.rows = {}
         self.tokens = {}
+        self.preempted: set[str] = set()
         self.pending = None
 
-    def discard(self, runner, finished):
-        for rid in finished:
+    def release_requests(self, runner, frame):
+        for rid in frame.preempted_req_ids or ():
+            if rid in self.rows:
+                # vLLM frees the blocks and re-sends the full token history.
+                # The next sample must continue the same per-request RNG stream.
+                self.preempted.add(rid)
+                self.tokens.pop(rid, None)
+                runner.requests.pop(rid, None)
+        for rid in frame.finished_req_ids:
+            self.preempted.discard(rid)
             if self.rows.pop(rid, None) is not None:
                 self.tokens.pop(rid, None)
                 runner.requests.pop(rid, None)
@@ -37,8 +46,9 @@ class ThinkingSession:
             if (
                 params is None
                 or params.n != 1
-                or params.logprobs is not None
+                or params.num_logprobs is not None
                 or params.prompt_logprobs is not None
+                or params.prompt_logprob_token_ids is not None
                 or params.min_tokens
                 or params.presence_penalty
                 or params.frequency_penalty
@@ -52,11 +62,16 @@ class ThinkingSession:
                 raise NotImplementedError(
                     "Offline thinking supports temperature, top-k and top-p sampling"
                 )
-            generator = None if params.seed is None else torch.Generator().manual_seed(params.seed)
+            generator = None
+            if req.req_id in self.preempted:
+                generator = self.rows[req.req_id][1]
+            elif params.seed is not None:
+                generator = torch.Generator().manual_seed(params.seed)
             new[req.req_id] = (params, generator)
         # No stage projection: ordinary generation must see the full LM head.
         self.pending = runner.execute_step(frame, decode_token_ids=self.tokens)
         self.rows.update(new)
+        self.preempted.difference_update(new)
 
     def sample(self, grammar_output):
         if grammar_output is not None:

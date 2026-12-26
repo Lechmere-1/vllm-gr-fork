@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from array import array
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, TypeAlias
 
@@ -52,6 +52,7 @@ def prepare_input_batch(
     *,
     block_size: int,
     num_blocks: int,
+    resumed_req_ids: Collection[str] = (),
 ) -> tuple[dict[str, RequestState], EagerInputBatch]:
     """Consume the native logical schedule; the caller owns actual Decode IDs.
 
@@ -80,18 +81,18 @@ def prepare_input_batch(
         if request.prefill_token_ids is None:
             raise ValueError("Ascend V2 requires native prefill_token_ids")
         prompt = request.prefill_token_ids
-        if (
-            request.replay_start != 0
-            or request.prompt_token_ids is None
-            or len(prompt) != len(request.prompt_token_ids)
-        ):
-            raise NotImplementedError("Ascend V2 does not support replayed or preempted requests")
+        if request.replay_start != 0 or request.prompt_token_ids is None:
+            raise NotImplementedError("Ascend V2 requires a token prompt without replay")
+        # Only a previously preempted thinking request may include generated IDs.
+        prompt_len = len(request.prompt_token_ids)
+        if len(prompt) < prompt_len or (len(prompt) > prompt_len and req_id not in resumed_req_ids):
+            raise NotImplementedError("Unexpected Ascend V2 Prefill history")
         start = request.num_computed_tokens
         count = scheduled[req_id]
         if not 0 <= start < len(prompt) or count != len(prompt) - start:
             raise ValueError("Ascend V2 requires a complete uncached prompt suffix")
         blocks = _single_group(request.block_ids)
-        states[req_id] = RequestState(len(prompt), start, blocks)
+        states[req_id] = RequestState(prompt_len, start, blocks)
         # Slicing a native TokenBuffer would materialize a Python list.
         if bulk and start and isinstance(prompt, array):
             step_tokens[req_id] = memoryview(prompt)[start:]
