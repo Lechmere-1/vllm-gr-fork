@@ -1663,7 +1663,9 @@ def test_user_kv_full_history_pressure_retries_once_or_releases_owner(
 
 
 @pytest.mark.l1
-@pytest.mark.parametrize("outcome", ["success", "abort", "publish_failed", "rpc_failed"])
+@pytest.mark.parametrize(
+    "outcome", ["success", "abort", "publish_failed", "rpc_failed", "over_budget"]
+)
 def test_user_kv_correction_waits_for_scheduler_acceptance(outcome: str) -> None:
     from vllm_gr.platforms.npu.beam_runner import AscendBeamExecution
     from vllm_gr.platforms.npu.repeat_delta import RepeatDeltas
@@ -1704,7 +1706,7 @@ def test_user_kv_correction_waits_for_scheduler_acceptance(outcome: str) -> None
     resident = SimpleNamespace(nbytes=80, shared=0)
     replacement = SimpleNamespace(nbytes=160, shared=0)
     store.publish("resident", resident)
-    before = store.status()
+    expected = store.status()
     execution = AscendBeamExecution(
         SimpleNamespace(), SimpleNamespace(beam_sid_stage_vocab=False), {}
     )
@@ -1739,10 +1741,17 @@ def test_user_kv_correction_waits_for_scheduler_acceptance(outcome: str) -> None
         setattr(frame, GR_STAGE_OUTPUT_ATTR, {sid: sent})
         pending = False
         if sent.is_last_stage:
-            execution.pending_fill = SimpleNamespace(store=store, key="new", entry=replacement)
+            entry = None if outcome == "over_budget" else replacement
+            execution.pending_fill = SimpleNamespace(store=store, key="new", entry=entry)
             execution._terminal_pending = SimpleNamespace(metadata=sent, terminal_success=True)
             pending = execution._complete_terminal(execution._terminal_pending)
-            assert pending and store.status() == before
+            if outcome == "over_budget":
+                assert not pending
+                execution.assert_drained()
+                expected["bypasses"] += 1
+            else:
+                assert pending
+            assert store.status() == expected
         receipt = GRWorkerResult(
             session_id=sid,
             dispatch_id=sent.dispatch_id,
@@ -1780,14 +1789,17 @@ def test_user_kv_correction_waits_for_scheduler_acceptance(outcome: str) -> None
 
     # Replaying a late receipt must never commit twice or undo an abort.
     update_gr_from_output(scheduler, session, frame, output)
-    scheduler._gr_settle_correction.assert_called_once_with(
-        sid, session.owner_generation, sent.dispatch_id, outcome in ("success", "rpc_failed")
-    )
+    if outcome == "over_budget":
+        scheduler._gr_settle_correction.assert_not_called()
+    else:
+        scheduler._gr_settle_correction.assert_called_once_with(
+            sid, session.owner_generation, sent.dispatch_id, outcome in ("success", "rpc_failed")
+        )
     if outcome == "success":
         assert store.entries == {"new": replacement}
         assert (store.fills, store.evictions, store.nbytes) == (2, 1, 160)
     else:
-        assert store.status() == before and store.entries == {"resident": resident}
+        assert store.status() == expected and store.entries == {"resident": resident}
     assert session.resource_status is GRResourceStatus.CLOSED
     assert (history.ref_cnt, tail.ref_cnt) == (1, 0)
 

@@ -763,6 +763,10 @@ class AscendBeamExecution:
             self._release_after_fence()
             if fill is None:
                 return False
+            if fill.entry is None:
+                # Count an over-budget fill locally. There is nothing to settle.
+                fill.store.publish(fill.key, None)
+                return False
             # Keep just the packed result, not the private pages or kernel
             # workspace. Formatting a valid result does not prove acceptance.
             m = output.metadata
