@@ -277,6 +277,11 @@ class AscendWorker(WorkerBase):
     def sample_tokens(self, grammar_output=None):
         return self._require_runner().sample_tokens(grammar_output)
 
+    def settle_gr_correction(self, session_id, generation, dispatch_id, success):
+        execution = self._require_runner().beam_execution
+        if execution is not None:
+            execution.settle_correction(session_id, generation, dispatch_id, success)
+
     def get_gr_beam_graph_runtime_stats(self):
         return self._require_runner().gr_graph_status()
 

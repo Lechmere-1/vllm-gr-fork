@@ -278,7 +278,7 @@ def _finalize_ready_gr_session(scheduler, result, session) -> None:
             worker_released=not session.worker_resources_allocated,
         )
 
-    _close_gr_session(scheduler, session)
+    _close_gr_session(scheduler, session, accept_correction=terminal_result.failure is None)
 
 
 class GRBatchRollbackError(RuntimeError):

@@ -665,7 +665,9 @@ class AscendModelRunner:
                         group,
                         cached,
                     )
-                    user_kv_repeat = pending_delta is None
+                    # Both a hit and an unencodable history have no pending
+                    # fill. Only a hit runs the suffix graph.
+                    user_kv_repeat = batch.query_start_loc[-1] != full
                     if (
                         pending_delta is not None
                         and cache.device.type == "npu"

@@ -204,18 +204,26 @@ def test_host_conversion_failure_still_fences_owner(monkeypatch: pytest.MonkeyPa
 @pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.cpu_test  # type: ignore[misc]
 @pytest.mark.parametrize(  # type: ignore[misc]
-    "outcome", ["success", "format_error", "no_valid_beams"]
+    "outcome", ["success", "cancelled", "format_error", "no_valid_beams"]
 )
-def test_pending_fill_publishes_only_after_terminal_success(
+def test_pending_fill_waits_for_scheduler_acceptance(
     monkeypatch: pytest.MonkeyPatch, outcome: str
 ) -> None:
     from vllm_gr.platforms.npu import async_output
+    from vllm_gr.platforms.npu.repeat_delta import RepeatDeltas
 
     execution, sync = _execution("cpu")
     events: list[str] = []
+    store = RepeatDeltas(200, 0, 1)
+    resident = SimpleNamespace(nbytes=80, shared=0)
+    replacement = SimpleNamespace(nbytes=160, shared=0)
+    store.publish("old", resident)
+    before = store.status()
     execution.pending_fill = SimpleNamespace(
         finish=lambda: events.append("finish"),
-        publish=lambda: events.append("publish"),
+        store=store,
+        key="new",
+        entry=replacement,
     )
     monkeypatch.setattr(
         execution,
@@ -248,9 +256,22 @@ def test_pending_fill_publishes_only_after_terminal_success(
         output.get_output()
         assert not output.terminal_success and events == ["finish", "event"]
     else:
-        output.get_output()
-        output.get_output()
-        assert events == ["finish", "event", "publish"]
+        result = output.get_output()
+        assert output.get_output() is result
+        assert result.gr_worker_results["batch"].correction_pending
+        assert events == ["finish", "event"]
+        for wrong in (("other", 1, 2), ("batch", 2, 2), ("batch", 1, 3)):
+            execution.settle_correction(*wrong, True)
+        assert store.status() == before and store.entries == {"old": resident}
+        execution.settle_correction("batch", 1, 2, outcome == "success")
+    # Duplicate or out-of-order acknowledgements must not resurrect a cancelled fill.
+    execution.settle_correction("batch", 1, 2, True)
+    if outcome == "success":
+        assert store.entries == {"new": replacement}
+        assert (store.fills, store.evictions, store.nbytes) == (2, 1, 160)
+    else:
+        assert store.status() == before and store.entries == {"old": resident}
+    execution.assert_drained()
     assert execution._terminal_pending is None
     assert execution.pending_fill is None and not sync
 

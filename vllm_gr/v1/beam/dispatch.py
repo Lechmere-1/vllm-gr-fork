@@ -213,6 +213,9 @@ class GRWorkerResult:
     terminal_result: BeamBatchResult | None = None
     resources_released: bool = False
     owner_generation: int = 0
+    # The packed entry stays on the worker until the scheduler accepts or
+    # discards this terminal dispatch. No tensor crosses the receipt boundary.
+    correction_pending: bool = False
 
 
 # Every GRStageMetadata field is either proven once per session and then compared

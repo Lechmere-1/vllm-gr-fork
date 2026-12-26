@@ -100,6 +100,7 @@ class AscendBeamExecution:
         self.runner = runner
         self._private_prefix = ()
         self.pending_fill = None
+        self._unconfirmed = None
         self.gr_config = gr_config
         self.constraint_backend = constraint_backend
         self.stage_lm_head = bool(options.get("stage_lm_head"))
@@ -148,6 +149,7 @@ class AscendBeamExecution:
             self.session is not None
             or self.pending is not None
             or self._terminal_pending is not None
+            or self._unconfirmed is not None
         ):
             raise RuntimeError("Weight reload requires a drained GR session")
 
@@ -194,6 +196,8 @@ class AscendBeamExecution:
         if self.session is None:
             # Record ownership before allocating or enqueuing anything. A
             # failed first stage is still retired by this owner generation.
+            # A missing or malformed receipt can never authorize a late fill.
+            self._unconfirmed = None
             self.session = session
             self.owner_generation = metadata.owner_generation
             self.request_ids = view.request_ids
@@ -563,14 +567,28 @@ class AscendBeamExecution:
         if self._terminal_pending is not output:
             raise RuntimeError("GR terminal output no longer owns its session")
         try:
-            try:
-                if self.pending_fill is not None and output.terminal_success and not self._failed:
-                    self.pending_fill.publish()
-            finally:
-                self._release_after_fence()
+            fill = self.pending_fill if output.terminal_success and not self._failed else None
+            self._release_after_fence()
+            if fill is None:
+                return False
+            # Keep just the packed result, not the private pages or kernel
+            # workspace. Formatting a valid result does not prove acceptance.
+            m = output.metadata
+            owner = (m.session_id, m.owner_generation, m.dispatch_id)
+            self._unconfirmed = (owner, fill.store, fill.key, fill.entry)
+            return True
         finally:
             # A concurrent retire must drain this owner until release is done.
             self._terminal_pending = None
+
+    def settle_correction(self, session_id, generation, dispatch_id, success):
+        pending = self._unconfirmed
+        if pending is None or pending[0] != (session_id, generation, dispatch_id):
+            return
+        self._unconfirmed = None
+        if success:
+            _, store, key, entry = pending
+            store.publish(key, entry)
 
     def _release(self):
         # Fence device consumers before returning native request, suffix, or
@@ -629,6 +647,11 @@ class AscendBeamExecution:
                 if self.pending is not None and not self._failed:
                     raise RuntimeError("Retirement requires a drained GR stage")
                 self._release()
+            if self._unconfirmed is not None and self._unconfirmed[0][:2] == (
+                metadata.session_id,
+                metadata.owner_generation,
+            ):
+                self._unconfirmed = None
             self.last_retirement = metadata
         output = GRModelRunnerOutput.logical()
         setattr(
@@ -650,6 +673,7 @@ class AscendBeamExecution:
     def close(self):
         if self.session is not None or self._terminal_pending is not None:
             self._release()
+        self._unconfirmed = None
         self._terminal_host_buffer = None
         self._terminal_copy_stream = None
         if self.projection is not None:

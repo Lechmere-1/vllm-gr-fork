@@ -51,3 +51,15 @@ def init_user_kv_cache(engine: Any, config: GRConfig) -> None:
     platform = get_current_gr_platform(required=False)
     policy = platform.get_user_kv_graph_policy(engine.model_executor)
     engine.scheduler._gr_user_kv_cache = UserKVCache(manager, config.user_kv, block_size, policy)
+    executor = engine.model_executor
+
+    def settle_correction(
+        session_id: str, generation: int, dispatch_id: int, success: bool
+    ) -> None:
+        # Only a cold correction fill needs this control message. The worker
+        # may live in another process, so send identity and disposition only.
+        executor.collective_rpc(
+            "settle_gr_correction", args=(session_id, generation, dispatch_id, success)
+        )
+
+    engine.scheduler._gr_settle_correction = settle_correction
