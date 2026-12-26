@@ -69,8 +69,17 @@ def beam_capacity(gr, scheduler) -> tuple[int, int]:
     return batch, min(batch * gr.beam_max_width, budget)
 
 
-def prepare_constraint_backend(runner, backend, *, stage_lm_head: bool) -> None:
+def prepare_constraint_backend(
+    runner, backend, *, stage_lm_head: bool, max_refill_degree: int | None = None
+) -> None:
     """Prepare compact data and projection only for the selected plan."""
+    if max_refill_degree is not None:
+        degree = backend.info.table_metadata.max_prefix2_degree
+        if degree > max_refill_degree:
+            raise ValueError(
+                f"Trie degree {degree} exceeds the profiled SID exclusion refill "
+                f"degree {max_refill_degree}. Restart with the wider Trie."
+            )
     backend.prepare_stage_vocab(stage_lm_head)
     if stage_lm_head and backend.stage_vocab is not None:
         backend.refresh_stage_projection(runner.get_model())

@@ -602,11 +602,12 @@ class AscendConstraintBackend:
 
         rows = logits.shape[0]
         limit = getattr(config, "MAX_EXCLUDED_SIDS_PER_PROMPT", 4096)
-        # Reserve the full list budget even when the token budget is not
-        # divisible by the maximum batch. Dummy rows have no real matches.
+        # Fold all list slots into one dummy prompt for uneven row counts.
+        # Refill must still cover min(rows, batch * limit) lanes, even on misses.
         count = batch if rows % batch == 0 else 1
-        data = logits.new_full((2, batch, limit), -1, dtype=torch.int64)
-        exclusions = SidExclusions(data[0, :count], data[1, :count].flatten(), (limit,) * count)
+        slots = batch * limit // count
+        data = logits.new_full((2, count, slots), -1, dtype=torch.int64)
+        exclusions = SidExclusions(data[0], data[1].flatten(), (slots,) * count)
         root = self._root_degrees.index(max(self._root_degrees))
         degree = self._root_degrees[root]
         parents = logits.new_zeros(rows, dtype=torch.float32)
@@ -722,12 +723,12 @@ class AscendConstraintBackend:
         temp = metadata.temperatures.float().reshape(-1, 1)
         if temp.numel() != 1:
             temp = temp[selected]
-        # Divide first for T > 1: subtracting opposite FP32 extrema first
-        # can overflow even when the temperature-scaled difference is finite.
-        large = temp.clamp_min(1.0)
-        small = torch.where(temp > 0, temp.clamp_max(1.0), 1.0)
-        delta = values / large - best / large
-        added = old_scores[:, :1] + torch.where(delta == 0, 0.0, delta / small)
+        # Match xLLM's FP32 scale-before-subtract order, including for T < 1.
+        # Fall back to scaling the difference only if the scaled logits overflow.
+        divisor = torch.where(temp > 0, temp, 1.0)
+        delta = values / divisor - best / divisor
+        delta = torch.where(torch.isfinite(delta), delta, (values - best) / divisor)
+        added = old_scores[:, :1] + delta
         scores = torch.where(rank >= 0, reused, added)
         valid = torch.isfinite(values) & torch.isfinite(scores)
         return ConstraintOutput(

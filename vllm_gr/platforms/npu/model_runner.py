@@ -195,11 +195,21 @@ class AscendModelRunner:
                 dtype=model.dtype,
                 max_rows=rows,
             )
+            # Keep the startup bound across reloads, including after a narrower Trie.
+            max_refill_degree = (
+                self.constraint_backend.info.table_metadata.max_prefix2_degree
+                if getattr(gr, "enable_sid_exclusions", False)
+                and self.constraint_backend is not None
+                else None
+            )
             versioned_table = versioned_constraint_table(
                 self,
                 self.constraint_backend,
                 prepare_backend=lambda runner, backend: prepare_constraint_backend(
-                    runner, backend, stage_lm_head=bool(options.get("stage_lm_head"))
+                    runner,
+                    backend,
+                    stage_lm_head=bool(options.get("stage_lm_head")),
+                    max_refill_degree=max_refill_degree,
                 ),
             )
             self.constraint_backend = versioned_table

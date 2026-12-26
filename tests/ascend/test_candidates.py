@@ -810,6 +810,97 @@ def test_refill_is_bounded_by_listed_prefixes_and_active_root(
     backend.close()
 
 
+@pytest.mark.parametrize("compact", [False, True])  # type: ignore[misc]
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+def test_refill_preserves_winning_parent_at_small_temperature(compact: bool) -> None:
+    device = torch.device("cpu")
+    backend = AscendConstraintBackend(
+        _table(), device=device, max_top_k=2, max_rows=2, op=_fused_candidate_set_op
+    )
+    backend.prepare_stage_vocab(compact)
+    logits = torch.zeros(2, 512)
+    logits[:, [101, 211]] = torch.tensor([[16.0, 16.0 - 2**-20], [0.0, -1.2e-6]])
+    if compact:
+        vocab = backend.stage_vocab
+        assert vocab is not None
+        ids = vocab.stage_token_ids[2]
+        logits = torch.nn.functional.pad(
+            logits.index_select(1, ids), (0, vocab.vocab_size - ids.numel())
+        )
+    prefix = torch.tensor([[11, 7, 0]] * 2, dtype=torch.int32)
+    temp = torch.tensor([1e-7])
+    reference = backend.select_for_rows(logits, ConstraintMetadata(prefix, temp, 2, 2), (0, 0))
+    banned = [(11, 7, 101)]
+    result, emptied = backend.select_excluding(
+        logits,
+        ConstraintMetadata(prefix, temp, 2, 1),
+        (0, 0),
+        _exclusions(device, banned, banned),
+        torch.zeros(2, 1),
+    )
+    assert not emptied.any()
+    assert torch.equal(result.token_ids, reference.token_ids[:, 1:])
+    torch.testing.assert_close(result.logprobs, reference.logprobs[:, 1:])
+    assert result.logprobs.argmax().item() == 1
+    backend.close()
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+def test_refill_profile_covers_uneven_row_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm_gr import config
+
+    # Scale down the list limit so the row budget exceeds one prompt's allowance.
+    monkeypatch.setattr(config, "MAX_EXCLUDED_SIDS_PER_PROMPT", 4, raising=False)
+    backend = AscendConstraintBackend(
+        _table(), device=torch.device("cpu"), max_top_k=1, max_rows=6, op=_fused_candidate_set_op
+    )
+    refill = Mock(wraps=backend._refill)
+    monkeypatch.setattr(backend, "_refill", refill)
+    meta = ConstraintMetadata(torch.zeros(6, 3, dtype=torch.int32), torch.ones(1), 2, 1)
+    backend.profile_exclusions(torch.zeros(6, 512), meta, batch=5)
+    refill.assert_called_once()
+    assert refill.call_args.args[-2].numel() == 6
+    backend.close()
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+def test_reload_rejects_unprofiled_refill_degree(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("vllm")
+    from vllm_gr.platforms.npu.beam_runner import prepare_constraint_backend
+    from vllm_gr.v1.worker import hot_update
+
+    device = torch.device("cpu")
+
+    def backend(degree: int) -> AscendConstraintBackend:
+        return AscendConstraintBackend(
+            _table([[(11, 7, i) for i in range(degree)]]),
+            device=device,
+            max_top_k=128,
+            max_rows=16,
+            op=_fused_candidate_set_op,
+        )
+
+    initial = backend(1)
+    tables = hot_update.versioned_constraint_table(
+        SimpleNamespace(device=device),
+        initial,
+        prepare_backend=lambda r, b: prepare_constraint_backend(
+            r, b, stage_lm_head=False, max_refill_degree=1
+        ),
+    )
+    replacement = backend(129)
+    monkeypatch.setattr(hot_update, "_load_trie", lambda *_: replacement)
+    with pytest.raises(ValueError, match="exceeds the profiled SID exclusion refill"):
+        tables.reload("wider", "v2")
+    assert replacement.state is BackendState.CLOSED
+    assert tables.get() is initial and tables.version != "v2"
+    replacement = backend(1)
+    assert tables.reload("same", "v3") is replacement
+
+
 @pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.cpu_test  # type: ignore[misc]
 def test_refill_scales_before_subtracting_opposite_fp32_extremes() -> None:
