@@ -5,6 +5,7 @@
 from functools import wraps
 
 from vllm_gr.platforms import compat
+from vllm_gr.platforms.npu.soc import is_supported_soc
 
 
 def check_runtime() -> dict[str, str]:
@@ -34,18 +35,13 @@ def check_runtime() -> dict[str, str]:
     return {"platform": "ascend", "cann": cann, **{name: actual for name, actual, _ in versions}}
 
 
-def is_a2_soc(soc: int) -> bool:
-    return 220 <= soc <= 225
-
-
 def check_device() -> None:
-    """Validate the bound device against A2 or Ascend 950 hardware."""
+    """Validate that the bound device is supported by the native Ascend backend."""
     import torch
 
-    # SoC codes for the A2 family in the reference Ascend hardware table.
     soc = torch.npu.get_soc_version()
-    if not (is_a2_soc(soc) or soc == 260):
-        raise RuntimeError(f"The independent Ascend backend requires A2 or 950, found SoC {soc}")
+    if not is_supported_soc(soc):
+        raise RuntimeError(f"The native Ascend backend does not support SoC {soc}")
 
 
 def install_npu_allocator_compat() -> bool:

@@ -9,6 +9,7 @@ from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -246,6 +247,7 @@ def test_compile_factors(monkeypatch: pytest.MonkeyPatch) -> None:
     factors = compilation.AscendCompiler().compile_factors(None)
     assert factors["torch_npu"] == "2.10.0.post7"
     assert factors["triton_ascend"] == "3.6.0.post2"
+    assert "soc.py" in factors["qkv_fusion_sources"]
     assert factors["cann"] == "9.3.0"
     assert factors["compiler_options"] == compilation.COMPILER_OPTIONS
 
@@ -306,6 +308,62 @@ def test_fixed_compile_range_preserves_concrete_fake_tensor_geometry() -> None:
         dynamic = compilation._normalize_inputs([symbolic], Range(start=1, end=8))[0]
         assert dynamic.fake_mode is dynamic_target
         assert isinstance(dynamic.shape[0], torch.SymInt)
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "soc,dtype,head_size,enabled",
+    [
+        (220, torch.float16, 128, True),
+        (225, torch.bfloat16, 128, True),
+        (260, torch.bfloat16, 128, True),
+        (260, torch.float16, 128, True),
+        (260, torch.float32, 128, False),
+        (260, torch.bfloat16, 256, False),
+        (250, torch.bfloat16, 128, False),
+        (None, torch.bfloat16, 128, False),
+    ],
+)
+def test_qkv_fusion_registration(
+    monkeypatch: pytest.MonkeyPatch,
+    soc: int | None,
+    dtype: torch.dtype,
+    head_size: int,
+    enabled: bool,
+) -> None:
+    from vllm.config import CompilationConfig
+
+    from vllm_gr.platforms.npu import compilation, qkv_fusion
+
+    npu = SimpleNamespace(
+        is_initialized=lambda: soc is not None, get_soc_version=Mock(return_value=soc)
+    )
+    monkeypatch.setattr(compilation, "torch", SimpleNamespace(npu=npu))
+    layer = SimpleNamespace(num_heads=16, num_kv_heads=8, head_size=head_size)
+    layers = Mock(return_value={"attn": layer})
+    register = Mock()
+    monkeypatch.setattr(qkv_fusion, "get_layers_from_vllm_config", layers)
+    monkeypatch.setattr(qkv_fusion, "register_qkv_pattern", register)
+
+    text = SimpleNamespace(model_type="qwen3", rms_norm_eps=1e-6)
+    device = torch.device("cpu")
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(dtype=dtype, hf_text_config=text),
+        compilation_config=CompilationConfig(),
+        device_config=SimpleNamespace(device=device),
+    )
+    manager = compilation.AscendPassManager()
+    manager.configure(config)
+    if soc is None:
+        npu.get_soc_version.assert_not_called()
+    if not enabled:
+        assert not manager.passes
+        register.assert_not_called()
+        return
+
+    (fusion,) = manager.passes
+    assert isinstance(fusion, qkv_fusion.QkNormRopeFusionPass)
+    assert fusion.geometries == ((2048, 1024),)
+    register.assert_called_once_with(fusion.patterns, 2048, 1024, 1e-6, dtype, device)
 
 
 def test_post_grad_manager_accepts_vendor_hook_contract(vendor: list[Any]) -> None:

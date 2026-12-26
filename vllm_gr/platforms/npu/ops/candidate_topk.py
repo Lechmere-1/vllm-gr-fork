@@ -2,17 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """Tiled NPU Beam selection with full-vocabulary FP32 normalization."""
 
-from functools import lru_cache
 from math import prod
 
 import torch
 import triton
 import triton.language as tl
 
-
-@lru_cache(maxsize=None)
-def _cores(index):
-    return int(triton.runtime.driver.active.utils.get_device_properties(index)["num_vectorcore"])
+from vllm_gr.platforms.npu.soc import get_vector_core_count
 
 
 @triton.jit
@@ -207,7 +203,9 @@ def select_npu_candidates(
     keep = triton.next_power_of_2(min(count, tile))
     device = logits.device
     cores = min(
-        _cores(device.index if device.index is not None else torch.npu.current_device()),
+        get_vector_core_count(
+            device.index if device.index is not None else torch.npu.current_device()
+        ),
         rows * tiles,
     )
     si, sv = logits.stride()

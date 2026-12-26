@@ -97,12 +97,12 @@ class AscendPassManager:
         self.passes = []
 
     def configure(self, config):
-        from .runtime import is_a2_soc
+        from .soc import supports_qkv_fusion
 
-        # The fused QKV SIMD implementation is A2-specific. Other SoCs keep
-        # the public layer operators rather than running an A2 kernel.
         npu = getattr(torch, "npu", None)
-        if npu is not None and npu.is_initialized() and not is_a2_soc(npu.get_soc_version()):
+        if npu is None or not npu.is_initialized():
+            return
+        if not supports_qkv_fusion(npu.get_soc_version()):
             return
         from .qkv_fusion import QkNormRopeFusionPass
 
@@ -194,7 +194,7 @@ class AscendCompiler(CompilerInterface):
 
         fusion_sources = {
             name: hashlib.sha256((Path(__file__).parent / name).read_bytes()).hexdigest()
-            for name in ("qkv_fusion.py", "ops/qkv_kernel.py")
+            for name in ("qkv_fusion.py", "ops/qkv_kernel.py", "soc.py")
         }
         self._options = compiler_options(vllm_config)
         return {
