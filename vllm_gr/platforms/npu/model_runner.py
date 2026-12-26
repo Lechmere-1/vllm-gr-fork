@@ -72,6 +72,7 @@ class AscendModelRunner:
         self.beam_workspace: BeamAdvanceWorkspace | None = None
         self.constraint_backend: ConstraintBackend | VersionedConstraintTable | None = None
         self.graph_manager: AscendGraphManager | None = None
+        self._startup_repeat_routes: tuple[tuple[int, int, int], ...] | None = None
         self._weights_valid = False
         self._registered_layers: dict[str, Any] = {}
         self._gr_ready = False
@@ -295,8 +296,14 @@ class AscendModelRunner:
         self._weights_valid = False
         graphs = self.graph_manager
         signature = None
-        qualified = frozenset(getattr(graphs, "repeat_shapes", ()))
-        groups = dict(getattr(graphs, "repeat_groups", {}))
+        # The scheduler reads the startup policy once. Snapshot it before the
+        # first reload retires the captures, even if no routes qualified.
+        qualified = getattr(graphs, "repeat_shapes", ())
+        if self._startup_repeat_routes is None:
+            groups = getattr(graphs, "repeat_groups", {})
+            self._startup_repeat_routes = tuple(
+                (full, query, groups.get((full, query), full)) for full, query in qualified
+            )
         if graphs is not None:
             options = getattr(graphs, "options", {})
             # Projection plans are qualified against real weights at capture.
@@ -327,18 +334,15 @@ class AscendModelRunner:
                     assert graphs is not None
                     graphs.close()
                 self.capture_startup_graphs()
-                if qualified and (
+                # Keeping each member compatible with its startup anchor
+                # preserves all pairs even when groups merge or re-anchor.
+                if any(
                     self.graph_manager is None
-                    or not qualified.issubset(self.graph_manager.repeat_shapes)
-                    # The scheduler keeps the original policy. For each prefix,
-                    # keeping every member compatible with its old anchor
-                    # preserves all pairs, even when groups merge or re-anchor.
-                    or any(
-                        not supports_repeat_source(
-                            self.graph_manager.repeat_groups, full, query, anchor
-                        )
-                        for (full, query), anchor in groups.items()
+                    or (full, query) not in self.graph_manager.repeat_shapes
+                    or not supports_repeat_source(
+                        self.graph_manager.repeat_groups, full, query, anchor
                     )
+                    for full, query, anchor in self._startup_repeat_routes
                 ):
                     raise RuntimeError("Reloaded weights failed repeat Prefill qualification")
         except BaseException:
