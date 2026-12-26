@@ -44,10 +44,21 @@ If the width changes, it gathers directly into a bank sized for the new width.
 On [eligible intermediate steps](../../configuration/README.md#xllm-fixed-width-beam-decision),
 [`beam_search_group`](../../../vllm_gr/platforms/npu/ops/xllm_beam.py)
 groups winners by parent. The runner subtracts each request's row offset
-from both parent indices and cumulative child counts before passing them
-to `select_unshared_kv` for in-place reorder. Two winners with the same
-parent inherit the same history and can append distinct tokens on the next
-step.
+from both parent indices and cumulative child counts. Two winners with the
+same parent inherit the same history and can append distinct tokens on the
+next step.
+
+After the first Decode, only slot zero contains history. On eligible
+in-process A2 runs, the worker uses the cumulative child counts to recover
+the physical parent for each beam. It gathers slot zero in place and leaves
+the second slot untouched. Each kernel task reads all 128 source beams for
+one request, layer, head and K or V plane before writing any of them.
+
+This path requires a warmed FULL graph bank, BF16, eight KV heads of size
+128, two slots and a batch size from 1 to 8. The [engine checks](../../../vllm_gr/platforms/npu/runtime.py)
+limit it to single-device, table-constrained Qwen3 deployments with three
+stages and fixed beam and candidate widths of 128. Other xLLM reorders
+continue to use `select_unshared_kv`.
 
 The final step skips KV reorder. It uses `beam_search_rec_final_select`
 when eligible and the standard decision otherwise.

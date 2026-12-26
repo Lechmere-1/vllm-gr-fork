@@ -129,6 +129,53 @@ def select_xllm_beams(
     return BeamDecision(state, parents, prefix)
 
 
+def warmup_first_slot_reorder(suffix: PackedSuffixKV, gr: GRConfig) -> None:
+    """Compile the exact grouped selection on an idle offline FULL bank."""
+    if (
+        not suffix.first_slot_layout
+        or suffix.first_slot_ready
+        or not suffix.caches
+        or not gr.beam_graph_active
+    ):
+        return
+    width = suffix.beam_width
+    deployment = gr.deployment
+    if not supports_xllm_beam(
+        gr,
+        suffix.batch_size,
+        width,
+        gr.beam_candidate_width or width,
+        deployment.beam_width,
+        deployment.candidate_width,
+        deployment.result_width or width,
+        is_last=False,
+        suffix_shape=suffix.storage.shape[-3:],
+    ):
+        return
+    from .first_slot_kv import reorder_first_slot
+
+    # A single child from every parent leaves the bank unchanged and
+    # compiles both kernels outside capture, without a second suffix bank.
+    prefix = torch.arange(1, width + 1, device=suffix.storage.device, dtype=torch.int32)
+    reorder_first_slot(suffix.storage, prefix.expand(suffix.batch_size, width).contiguous())
+    suffix.first_slot_ready = True
+
+
+def _can_reorder_first_slot(suffix: PackedSuffixKV, prefix: torch.Tensor, step: int) -> bool:
+    if not suffix.first_slot_ready or step != 0:
+        return False
+
+    from vllm import envs
+
+    return (
+        not envs.VLLM_ENABLE_V1_MULTIPROCESSING
+        and prefix.shape == (suffix.batch_size, suffix.beam_width)
+        and prefix.device == suffix.storage.device
+        and prefix.dtype == torch.int32
+        and prefix.is_contiguous()
+    )
+
+
 def reorder_xllm_suffix(
     suffix: PackedSuffixKV,
     parents: torch.Tensor,
@@ -136,6 +183,14 @@ def reorder_xllm_suffix(
     decode_step: int,
 ) -> None:
     """Reorder every layer's active same-width K/V bank in place."""
+    if _can_reorder_first_slot(suffix, prefix, decode_step):
+        from .first_slot_kv import reorder_first_slot
+
+        # The initial reset cleared slot one in every layer, so gathering
+        # only slot zero is equivalent to a full copy.
+        reorder_first_slot(suffix.storage, prefix)
+        return
+
     keys, values = zip(*suffix.caches.values(), strict=True)
     slots = torch.arange(suffix.batch_size, dtype=torch.int32, device=parents.device)
     ops = require_ops("select_unshared_kv")

@@ -38,6 +38,47 @@ def is_a2_soc(soc: int) -> bool:
     return 220 <= soc <= 225
 
 
+def use_offline_beam_kernels(config) -> bool:
+    """Select the validated in-process A2 graph path once per engine."""
+    import torch
+    from vllm import envs
+
+    from vllm_gr.config import GRConfig
+    from vllm_gr.config.models import runtime_constraint_table
+
+    model = getattr(config, "model_config", None)
+    hf = getattr(model, "hf_config", None)
+    parallel = getattr(config, "parallel_config", None)
+    if (
+        envs.VLLM_ENABLE_V1_MULTIPROCESSING
+        or model is None
+        or getattr(hf, "model_type", None) != "qwen3"
+        or getattr(hf, "hidden_size", None) != 2048
+        or getattr(hf, "intermediate_size", None) != 6144
+        or model.dtype != torch.bfloat16
+        or model.quantization is not None
+        or model.enforce_eager
+        or getattr(parallel, "world_size", None) != 1
+        or getattr(config, "lora_config", None) is not None
+        or getattr(config, "speculative_config", None) is not None
+    ):
+        return False
+    gr = GRConfig.from_vllm_config(config)
+    table = runtime_constraint_table(gr)
+    plan = gr.deployment
+    return (
+        gr.beam_graph_active
+        and gr.npu_xllm_beam_decision
+        and gr.beam_max_decode_steps == 3
+        and plan.beam_width == plan.candidate_width == (128, 128, 128)
+        and plan.result_width in (None, 128)
+        and table is not None
+        and table.enabled
+        and torch.npu.is_initialized()
+        and is_a2_soc(torch.npu.get_soc_version())
+    )
+
+
 def check_device() -> None:
     """Validate the bound device against A2 or Ascend 950 hardware."""
     import torch

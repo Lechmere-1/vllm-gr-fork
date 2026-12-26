@@ -217,8 +217,13 @@ def super_kernel_scope(enabled):
 class AscendGraphManager:
     """Startup capture, runtime replay-only, with exact Beam geometry."""
 
+    offline_beam = False
+
     def __init__(self, runner, gr, options):
+        from .runtime import use_offline_beam_kernels
+
         self.runner = runner
+        self.offline_beam = use_offline_beam_kernels(runner.vllm_config)
         self.device = runner.device
         self.gr = gr
         self.options = options
@@ -545,6 +550,14 @@ class AscendGraphManager:
         prefix = max(1, min(1024, self.runner.vllm_config.model_config.max_model_len - self.steps))
         lengths = torch.full((batch,), prefix, dtype=torch.int32, device=self.device)
         step = torch.ones(1, dtype=torch.int32, device=self.device)
+        if self.offline_beam:
+            bank.configure_first_slot_reorder()
+        if bank.first_slot_layout:
+            from .ops.xllm_beam import warmup_first_slot_reorder
+
+            # The serving stream owns the new bank. _capture waits for this
+            # stream before warming the model on the capture stream.
+            warmup_first_slot_reorder(bank, self.gr)
         slots = torch.arange(batch, dtype=torch.int32, device=self.device)
         metadata = BeamDecodeMetadata(
             table, lengths, bank.caches, 0, step_tensor=step, beam_slots=slots
