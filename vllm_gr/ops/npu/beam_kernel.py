@@ -30,6 +30,7 @@ class BeamAdvanceWorkspace:
         device: torch.device,
         token_dtype: torch.dtype = torch.int32,
     ):
+        self.dynamic_widths = False
         self.max_batch_size = max_batch_size
         self.max_beam_width = max_beam_width
         self.max_candidate_width = max_candidate_width
@@ -110,7 +111,10 @@ class BeamAdvanceWorkspace:
         )
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=["count", "width"],
+    do_not_specialize_on_alignment=["count", "width"],
+)
 def _prepare_scores(
     Logprobs,
     Mask,
@@ -121,20 +125,25 @@ def _prepare_scores(
     K: tl.constexpr,
     HAS_PREVIOUS: tl.constexpr,
     BLOCK: tl.constexpr,
+    count,
+    width,
 ):
     row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    active = row < N
+    active = row < (N if N else count)
     score = tl.load(Logprobs + row, mask=active, other=0).to(tl.float32)
     valid = tl.load(Mask + row, mask=active, other=0) != 0
     if HAS_PREVIOUS:
-        parent = row // K
+        parent = row // (K if K else width)
         score += tl.load(PreviousScores + parent, mask=active, other=0).to(tl.float32)
         valid = valid & (tl.load(PreviousMask + parent, mask=active, other=0) != 0)
     valid = valid & (score > -float("inf")) & (score < float("inf"))
     tl.store(Cumulative + row, tl.where(valid, score, -float("inf")), mask=active)
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=["count", "width"],
+    do_not_specialize_on_alignment=["count", "width"],
+)
 def _finalize_beams(
     SortedScores,
     SortedIndices,
@@ -153,16 +162,23 @@ def _finalize_beams(
     OUTPUT_WIDTH: tl.constexpr,
     STEPS: tl.constexpr,
     BLOCK: tl.constexpr,
+    count,
+    width,
 ):
     beam = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    active = beam < N
-    request = beam // OUTPUT_WIDTH
-    rank = beam % OUTPUT_WIDTH
+    active = beam < (N if N else count)
+    if OUTPUT_WIDTH:
+        request = beam // OUTPUT_WIDTH
+        rank = beam % OUTPUT_WIDTH
+    else:
+        # One request: all offsets are local, including the last partial tile.
+        request = 0
+        rank = beam
     sorted_offset = request * CANDIDATES + rank
     score = tl.load(SortedScores + sorted_offset, mask=active, other=-float("inf"))
     winner = tl.load(SortedIndices + sorted_offset, mask=active, other=0).to(tl.int32)
     valid = active & (score > -float("inf")) & (score < float("inf"))
-    parent = tl.where(valid, winner // K, 0)
+    parent = tl.where(valid, winner // (K if K else width), 0)
     for step in tl.static_range(STEPS - 1):
         previous = (request * INPUT_WIDTH + parent) * (STEPS - 1) + step
         token = tl.load(PreviousSequences + previous, mask=valid, other=0)
@@ -196,6 +212,9 @@ def advance_beams_npu(
     # the constexpr branch, rather than allocating dummy device tensors.
     previous_scores = logprobs if previous is None else previous.scores.contiguous()
     previous_mask = valid_mask if previous is None else previous.valid_mask.contiguous()
+    # OneLA uses a single request. Do not specialize the two ranking kernels
+    # on the logical row counts: a new width should not compile a new program.
+    dynamic = workspace.dynamic_widths and batch_size == 1
     block = 256
     _prepare_scores[(triton.cdiv(cumulative.numel(), block),)](
         logprobs.contiguous(),
@@ -203,10 +222,12 @@ def advance_beams_npu(
         previous_scores,
         previous_mask,
         cumulative,
-        cumulative.numel(),
-        candidate_width,
+        0 if dynamic else cumulative.numel(),
+        0 if dynamic else candidate_width,
         previous is not None,
         block,
+        cumulative.numel() if dynamic else 0,
+        candidate_width if dynamic else 0,
     )
 
     # Native stable sort preserves exact parent-major tie order.
@@ -241,12 +262,14 @@ def advance_beams_npu(
         history,
         valid,
         parents,
-        scores.numel(),
-        candidates,
-        input_width,
-        candidate_width,
-        output_width,
+        0 if dynamic else scores.numel(),
+        0 if dynamic else candidates,
+        0 if dynamic else input_width,
+        0 if dynamic else candidate_width,
+        0 if dynamic else output_width,
         steps,
         finalize_block,
+        scores.numel() if dynamic else 0,
+        candidate_width if dynamic else 0,
     )
     return sequences, scores, history, valid, parents

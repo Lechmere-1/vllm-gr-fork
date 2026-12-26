@@ -299,6 +299,13 @@ graphs independently. Widths in the same stage share a temporary
 memory pool. Fixed buffers carry the first stage's outputs to the
 second stage. The worker reads only active parent rows.
 
-At maximum width 128, the default warmup covers 32, 64, 96 and 128
-rows per stage. Each stage can also cache two additional widths.
-Switching among more cold widths can trigger repeated capture.
+At maximum width 128, the default warmup uses 48, 64, 79, 80,
+112, 127 and 128 rows per stage. A smaller width can use a larger
+graph only if the BF16 projection probes match on the device.
+For example, 47 active rows may use a 48-row graph. Only active
+rows reach GQA, the LM head and candidate selection.
+
+When a probe fails, the worker keeps the original width. Each
+stage can cache two additional widths. An exact width may need a
+new capture after eviction. Compare startup time, peak memory and
+tail latency with your actual width distribution.

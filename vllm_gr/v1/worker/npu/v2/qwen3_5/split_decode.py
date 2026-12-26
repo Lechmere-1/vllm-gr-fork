@@ -7,6 +7,32 @@ from contextlib import ExitStack, contextmanager
 import torch
 
 from .beam_state import reference_decode
+from .bucket_prefill import _same_reductions, _weights
+
+
+def decode_routes(device) -> dict[int, int]:
+    """Gate each candidate prefix on all Dense 0.8B BF16 projection shapes."""
+    routes = {}
+    # Tested row families on 910B4. Rounding up to a multiple of 32 changes
+    # the order of K reductions, even for some adjacent widths (e.g. 63/64).
+    # GQA is run at its true row count outside each segment.
+    try:
+        for n in range(1, 129):
+            if n in (64, 80, 128):
+                size = n
+            elif n <= 48:
+                size = 48
+            elif n <= 79:
+                size = 79
+            elif n in (96, 112):
+                size = 112
+            else:
+                size = 127
+            if n == size or _same_reductions(device, n, size, n):
+                routes[n] = size
+    finally:
+        _weights.cache_clear()
+    return routes
 
 
 class SharedDecodeState:
@@ -83,7 +109,7 @@ class SplitDecode:
                 # Keep both sides of each graph break alive. The GQA output
                 # buffer is filled on every replay before the next segment.
                 segment.close()
-                output = torch.empty_like(query, memory_format=torch.contiguous_format)
+                output = torch.zeros_like(query, memory_format=torch.contiguous_format)
                 self.attention.append((name, query, keys, values, scale, output))
                 begin()
                 return output
@@ -111,6 +137,12 @@ class SplitDecode:
             graph.replay()
             name, query, keys, values, scale, output = boundary
             pk, pv = prefix[name]
+            if self.shared is not None and state.total_rows < query.size(0):
+                rows = state.total_rows
+                # Padded rows are independent beams, never ancestors. Keep
+                # the original FP32 BMM geometry for every live query.
+                query, keys, values = query[:rows], keys[:rows], values[:rows]
+                output = output[:rows]
             output.copy_(reference_decode(query, pk, pv, keys, values, scale))
         self.graphs[-1].replay()
         state.restore(history)

@@ -587,6 +587,50 @@ def test_shared_decode_parents_respect_current_width() -> None:
         shared.copy_parents(target, parents, active=3)
 
 
+@pytest.mark.parametrize("reject", [None, 65])
+def test_decode_routes_only_pad_verified_widths(
+    monkeypatch: pytest.MonkeyPatch, reject: int | None
+) -> None:
+    from vllm_gr.v1.worker.npu.v2.qwen3_5 import split_decode
+
+    monkeypatch.setattr(
+        split_decode, "_same_reductions", lambda device, actual, capacity, rows: actual != reject
+    )
+    routes = split_decode.decode_routes(torch.device("cpu"))
+    expected = dict.fromkeys(range(1, 49), 48)
+    expected.update(dict.fromkeys(range(49, 80), 79))
+    expected.update(dict.fromkeys(range(81, 128), 127))
+    expected.update({64: 64, 80: 80, 96: 112, 112: 112, 128: 128})
+    if reject is not None:
+        del expected[reject]
+    assert routes == expected
+
+
+@pytest.mark.parametrize("shared", [True, False])
+def test_split_decode_gqa_uses_active_rows(monkeypatch: pytest.MonkeyPatch, shared: bool) -> None:
+    from vllm_gr.v1.worker.npu.v2.qwen3_5 import split_decode
+
+    split = split_decode.SplitDecode()
+    split.shared = Mock() if shared else None
+    split.graphs = [Mock(), Mock()]
+    prefix = torch.zeros(7, 1, 4)
+    state = SimpleNamespace(prefix_kv={"gqa": (prefix, prefix)}, total_rows=2, restore=Mock())
+    query = torch.zeros(4, 2, 4)
+    suffix = torch.zeros(4, 1, 1, 4)
+    output = torch.zeros_like(query)
+    split.attention = [("gqa", query, suffix, suffix, 0.5, output)]
+    rows = 2 if shared else 4
+    attention = Mock(return_value=torch.ones_like(query[:rows]))
+    monkeypatch.setattr(split_decode, "reference_decode", attention)
+    split.replay_into(state, None)
+
+    q, pk, pv, k, v, _ = attention.call_args.args
+    assert q.shape[0] == k.shape[0] == v.shape[0] == rows
+    assert pk is prefix and pv is prefix
+    torch.testing.assert_close(output[:rows], torch.ones_like(query[:rows]))
+    assert not output[rows:].any()
+
+
 def test_failed_hybrid_warmup_releases_partial_graphs(monkeypatch: pytest.MonkeyPatch) -> None:
     from contextlib import nullcontext
 

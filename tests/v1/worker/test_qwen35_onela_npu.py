@@ -77,3 +77,45 @@ def test_onela_matches_native_repeated_parents(
     torch.testing.assert_close(actual.cpu(), expected.cpu(), atol=0, rtol=0)
     for current, original in zip(record, saved, strict=True):
         torch.testing.assert_close(current.cpu(), original.cpu(), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("widths", [(3, 5, 4), (47, 71, 109)])
+@torch.inference_mode()
+def test_dynamic_beam_advance_matches_cpu(widths: tuple[int, int, int]) -> None:
+    pytest.importorskip("torch_npu")
+    if not torch.npu.is_available():
+        pytest.skip("Ascend NPU is unavailable")
+
+    from vllm_gr.ops.npu.beam_kernel import BeamAdvanceWorkspace
+    from vllm_gr.v1.worker.npu.v2.beam_state import advance_beams
+
+    device = torch.device("npu", torch.npu.current_device())
+    workspace = BeamAdvanceWorkspace(1, 128, 128, 3, device)
+    workspace.dynamic_widths = True
+    expected = actual = None
+    for step, width in enumerate(widths):
+        rows = 1 if expected is None else expected.width
+        tokens = torch.arange(1, rows * width + 1, dtype=torch.int32).view(rows, width)
+        # Exact ties exercise stable parent-major ordering. One child per parent
+        # in D1 leaves invalid slots that must not re-enter the search in D2.
+        scores = -((tokens - 1) % width % 3).float()
+        valid = torch.ones_like(tokens, dtype=torch.bool)
+        if step == 1:
+            valid[:, 1:] = False
+        expected, parents = advance_beams(
+            expected, tokens, scores, valid, batch_size=1, output_width=width
+        )
+        actual, indices = advance_beams(
+            actual,
+            tokens.to(device),
+            scores.to(device),
+            valid.to(device),
+            batch_size=1,
+            output_width=width,
+            workspace=workspace,
+        )
+        torch.testing.assert_close(indices.cpu(), parents, rtol=0, atol=0)
+        for field in ("sequences", "scores", "parent_history", "valid_mask"):
+            torch.testing.assert_close(
+                getattr(actual, field).cpu(), getattr(expected, field), rtol=0, atol=0
+            )

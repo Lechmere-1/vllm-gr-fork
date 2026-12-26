@@ -264,6 +264,7 @@ class AscendGraphManager:
             OrderedDict()
         )
         self._shared_decode = None
+        self._decode_routes: dict[int, int] = {}
         self._pinned_rows: dict[int, set[int]] = {}
         self._width_graphs: dict[int, OrderedDict[int, StageGraph]] = {}
         self._prefill_groups: OrderedDict[int, StageGraph] = OrderedDict()
@@ -939,20 +940,26 @@ class AscendGraphManager:
         )
 
     def _warmup_width_graphs(self, state, model, length, widths):
-        from .qwen3_5.split_decode import SharedDecodeState
+        from .qwen3_5.split_decode import SharedDecodeState, decode_routes
 
         capacity = self.gr.beam_max_width
         self._shared_decode = SharedDecodeState(state, capacity)
         self._width_graphs = {1: OrderedDict(), 2: OrderedDict()}
-        # Preserve exact GEMM row counts. Each independently replayable stage
-        # receives the same prompt or the shared, fully populated D1 bank.
+        # Only the qualified single-request Dense profile can share row buckets.
+        # Other capacities retain the exact-width cache.
+        if capacity == 128:
+            self._decode_routes = decode_routes(self.device)
         prompt = state.snapshot()
         for step in (1, 2):
             preferred = widths[step - 1]
-            sizes = {preferred, capacity}
-            for n in _COMMON_DECODE_ROWS:
-                if n <= capacity and len(sizes) < len(_COMMON_DECODE_ROWS):
-                    sizes.add(n)
+            if self._decode_routes:
+                sizes = set(self._decode_routes.values())
+                sizes.add(self._decode_routes.get(preferred, preferred))
+            else:
+                sizes = {preferred, capacity}
+                for n in _COMMON_DECODE_ROWS:
+                    if n <= capacity and len(sizes) < len(_COMMON_DECODE_ROWS):
+                        sizes.add(n)
             self._pinned_rows[step] = sizes
             initial = state.snapshot() if step == 2 else prompt
             for n in sorted(sizes, reverse=True):
@@ -1124,6 +1131,9 @@ class AscendGraphManager:
             ids.shape[0],
             plan.decode_mode,
         )
+        if split and entry.ids.numel() > ids.numel():
+            # Keep LM Head, candidate masking and parent selection at logical width.
+            return entry.output[: ids.numel()]
         return entry.output
 
     def _split_pair(self, plan) -> dict[int, StageGraph]:
@@ -1165,9 +1175,14 @@ class AscendGraphManager:
     def _run_stage_graph(self, ids, positions, plan, *, split, slot=None):
         step = plan.view.stage_index
         shared = self._shared_decode if split and plan.decode_mode == "onela" else None
+        rows = ids.numel()
+        padded = False
         if shared is not None:
-            key = ids.numel()
+            key = self._decode_routes.get(rows, rows)
+            padded = key > rows
             stages = self._width_stage(step, key)
+            if padded and key not in stages:
+                raise RuntimeError("Missing prewarmed OneLA Decode graph")
         else:
             key = step
             stages = self._split_pair(plan) if split else self.stages
@@ -1191,17 +1206,26 @@ class AscendGraphManager:
                 entry.onela = step > 0 and getattr(plan.state, "onela_active", False)
         entry = stages[key]
         if entry.parents is not None:
-            if plan.parents is None or plan.parents.shape != entry.parents.shape:
+            target = entry.parents[:rows] if padded else entry.parents
+            if plan.parents is None or plan.parents.shape != target.shape:
                 raise RuntimeError("Beam parent indices do not match the captured stage")
+            if padded:
+                entry.parents[rows:].zero_()
             if shared is not None and step == 2:
-                shared.copy_parents(entry.parents, plan.parents, _decode_widths(plan.view)[0])
+                shared.copy_parents(target, plan.parents, _decode_widths(plan.view)[0])
             else:
-                entry.parents.copy_(plan.parents)
+                target.copy_(plan.parents)
         if split:
             if not first:
                 entry.graph.prepare(plan.state)
-            entry.ids.copy_(ids)
-            entry.positions.copy_(positions)
+            if padded:
+                entry.ids[:rows].copy_(ids)
+                entry.positions[..., :rows].copy_(positions)
+                entry.ids[rows:].zero_()
+                entry.positions[..., rows:].zero_()
+            else:
+                entry.ids.copy_(ids)
+                entry.positions.copy_(positions)
             entry.graph.replay_into(plan.state, entry.history)
         else:
             self._replay_exact(entry, ids, positions)
@@ -1404,6 +1428,7 @@ class AscendGraphManager:
                     {step for pair in self._split_stages.values() for step in pair}
                     | self._width_graphs.keys()
                 ),
+                "shared_decode_routes": dict(self._decode_routes),
                 "shared_decode_widths": {
                     step: sorted(graphs) for step, graphs in self._width_graphs.items()
                 },
@@ -1483,6 +1508,7 @@ class AscendGraphManager:
             self._split_stages.clear()
             self._width_graphs.clear()
             self._pinned_rows.clear()
+            self._decode_routes.clear()
             self._shared_decode = None
             self._prefill_groups.clear()
             self._suffix_groups.clear()

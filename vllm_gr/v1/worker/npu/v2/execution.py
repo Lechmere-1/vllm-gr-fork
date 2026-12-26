@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 from contextlib import ExitStack
 from dataclasses import dataclass
 from time import perf_counter
@@ -149,6 +150,15 @@ class AscendBeamRuntime:
         self.beam_workspace = BeamAdvanceWorkspace(
             batch, width, candidates, gr.beam_max_decode_steps, self.device
         )
+        self.beam_workspace.dynamic_widths = (
+            self.capabilities.supports_hybrid_user_kv
+            and os.getenv("GR_QWEN3_5_ONELA") == "1"
+            and os.getenv("GR_QWEN3_5_XATTENTION") != "1"
+            and not model.enforce_eager
+            and model.dtype == torch.bfloat16
+            and width == 128
+            and gr.beam_max_decode_steps == 3
+        )
         if self.constraint_backend is None:
             sid_vocab = self.beam_execution.sid_vocab
             candidate_vocab = (
@@ -167,8 +177,6 @@ class AscendBeamRuntime:
 
     @torch.inference_mode()
     def warmup_hybrid_graphs(self) -> None:
-        import os
-
         from vllm.config import set_current_vllm_config
 
         from vllm_gr.platforms.ascend.beam.qwen3_5 import Qwen35DenseSpec
