@@ -14,7 +14,7 @@ and vendor runtime you will use.
 
 ## Runtime compatibility
 
-The built-in CUDA, ROCm and Ascend platforms require **vLLM 0.36.0rc0**. The
+The built-in CUDA, ROCm and Ascend platforms require **vLLM 0.36.0**. The
 runtime check compares the public package version and accepts a local build
 suffix. The CUDA install resolves the pinned vLLM package. The Ascend install
 uses the native GR platform plugin and an empty-device vLLM build.

@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+import torch
 
 from tests.e2e.npu_beam_diagnostics import NPUV2BeamTrace
 
@@ -126,10 +127,12 @@ def test_exact_prefill_rejects_mismatched_metadata(
     [("NONE", 2), ("PIECEWISE", 2), ("FULL", 2), ("FULL", 1)],
 )
 @pytest.mark.parametrize("fails", [False, True])
+@pytest.mark.parametrize("packed", [False, True])
 def test_forward_probe_observes_real_arguments_and_restores(
     mode: str,
     batch_size: int,
     fails: bool,
+    packed: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from vllm_gr.v1.beam.dispatch import GR_STAGE_OUTPUT_ATTR
@@ -171,6 +174,8 @@ def test_forward_probe_observes_real_arguments_and_restores(
 
     def execute(frame: Any) -> Any:
         runtime.prepare_inputs()
+        if packed:
+            return runtime._forward(torch.tensor(tokens), torch.tensor(positions), (), attention)
         return runtime._forward(tokens, positions, (), attention)
 
     owner = SimpleNamespace(execute=execute)

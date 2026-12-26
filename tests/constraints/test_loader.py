@@ -24,6 +24,7 @@ from vllm_gr.constraints.validity import (
     valid_mask_from_counts,
 )
 from vllm_gr.ops.rec_constrained_topk import rec_constrained_topk_torch
+from vllm_gr.platforms.npu import candidates
 from vllm_gr.platforms.npu.candidates import AscendConstraintBackend
 
 
@@ -139,9 +140,8 @@ def _readiness_backend(
 def _fused_candidate_set_op(*args: object) -> tuple[torch.Tensor, torch.Tensor]:
     """Simulate the fused NPU operator: torch selection, candidate-set scoring.
 
-    NPU readiness validates the fused operator's established candidate-set
-    normalization domain.  Readiness cases keep every legal candidate within
-    the Top-K slots, so the candidate set equals the valid selected slots.
+    The backend must replace these prefix-local scores with shared-window
+    scores before readiness checks the final output.
     """
     tokens, _ = rec_constrained_topk_torch(*args)
     logits = cast(torch.Tensor, args[0])
@@ -198,62 +198,28 @@ def test_readiness_rejects_unnormalized_logprobs(
 ) -> None:
     table = make_table(first_token_ids=np.asarray([1, 3, 4], dtype=np.int32))
 
-    def broken_op(*args: object) -> tuple[torch.Tensor, torch.Tensor]:
+    score = candidates.score_selected_tokens
+
+    def broken_score(
+        logits: torch.Tensor,
+        token_ids: torch.Tensor,
+        valid: torch.Tensor,
+        temperatures: torch.Tensor,
+    ) -> torch.Tensor:
         if failure_mode == "ignore_temperature":
-            modified = list(args)
-            temperatures = modified[8]
-            assert isinstance(temperatures, torch.Tensor)
-            modified[8] = torch.ones_like(temperatures)
-            tokens, logprobs = rec_constrained_topk_torch(*modified)
-            return tokens.to(torch.int32), logprobs
-
-        tokens, _ = rec_constrained_topk_torch(*args)
-        logits = args[0]
-        assert isinstance(logits, torch.Tensor)
-        selected_logits = logits.gather(1, tokens.to(torch.long)).float()
-        sequence_group = args[1]
-        current_step = args[9]
-        top_k = args[10]
-        assert isinstance(sequence_group, torch.Tensor)
-        assert isinstance(current_step, int)
-        assert isinstance(top_k, int)
-        counts = constraint_candidate_counts(
-            sequence_group,
-            cast(torch.Tensor, args[2]),
-            cast(torch.Tensor, args[3]),
-            cast(torch.Tensor, args[5]),
-            cast(torch.Tensor, args[6]),
-            current_step=current_step,
-            vocab_size=table.metadata.vocab_size,
-        )
-        valid = valid_mask_from_counts(counts, top_k)
+            return score(logits, token_ids, valid, torch.ones_like(temperatures))
         if failure_mode == "raw":
-            logprobs = torch.where(
-                valid,
-                selected_logits,
-                torch.full_like(selected_logits, INVALID_LOGIT),
-            )
-        else:
-            temperatures = args[8]
-            assert isinstance(temperatures, torch.Tensor)
-            temperatures = temperatures.reshape(-1, 1)
-            temperatures = torch.where(
-                temperatures == 0,
-                torch.ones_like(temperatures),
-                temperatures,
-            )
-            selected_scores = (selected_logits / temperatures).masked_fill(~valid, float("-inf"))
-            logprobs = selected_scores - torch.logsumexp(selected_scores, dim=1, keepdim=True)
-            logprobs = torch.where(
-                valid,
-                logprobs,
-                torch.full_like(logprobs, INVALID_LOGIT),
-            )
-        return tokens.to(torch.int32), logprobs.contiguous()
+            selected = logits.float().gather(1, token_ids.long().clamp(0, logits.shape[1] - 1))
+            return selected.masked_fill(~valid, INVALID_LOGIT)
+        scores = score(logits, token_ids, valid, temperatures)
+        normalized = scores.masked_fill(~valid, -torch.inf).log_softmax(1)
+        return normalized.masked_fill(~valid, INVALID_LOGIT)
 
+    # xLLM supplies IDs. Inject each error where the final beam scores are produced.
+    monkeypatch.setattr(candidates, "score_selected_tokens", broken_score)
     monkeypatch.setattr(readiness, "synchronize", lambda device: None)
     with pytest.raises(RuntimeError, match="normalized reference"):
-        _readiness_backend(broken_op, table=table, top_k=2)
+        _readiness_backend(_fused_candidate_set_op, table=table, top_k=2)
 
 
 @pytest.mark.parametrize("failed_step", [0, 1, 2])

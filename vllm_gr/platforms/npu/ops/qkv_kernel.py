@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 # SPDX-FileCopyrightText: Copyright (c) 2025 Huawei Technologies Co., Ltd.
-"""A2 SIMD QKV split, Q/K RMSNorm and full NeoX RoPE.
+"""Ascend SIMD QKV split, Q/K RMSNorm and full NeoX RoPE.
 
 Adapted from vLLM-Ascend v0.30.0rc2, Apache-2.0:
 vllm_ascend/ops/triton/linearnorm/split_qkv_rmsnorm_rope.py.
@@ -19,6 +19,8 @@ from triton.language.extra.cann.extension import (
     get_element,
     insert_slice,
 )
+
+from vllm_gr.platforms.npu.soc import get_vector_core_count, needs_qkv_rsqrt_refinement
 
 
 @triton.jit
@@ -43,6 +45,7 @@ def _split_qkv_norm_rope(
     CORES: tl.constexpr,
     ROW_TILE: tl.constexpr,
     V_ROW_TILE: tl.constexpr,
+    REFINE_RSQRT: tl.constexpr,
 ):
     pid = tl.program_id(0)
     scalar_dtype: tl.constexpr = input_ptr.dtype.element_ty
@@ -87,7 +90,19 @@ def _split_qkv_norm_rope(
         # Reduce each head in FP32 using the original two-dimensional layout,
         # then round the weighted norm to model dtype before applying RoPE.
         qk_fp32 = qk.to(tl.float32)
-        inv_rms = 1.0 / tl.sqrt(tl.sum(qk_fp32 * qk_fp32, axis=1) / HEAD_DIM + EPS)
+        mean_eps = tl.sum(qk_fp32 * qk_fp32, axis=1) / HEAD_DIM + EPS
+        if REFINE_RSQRT:
+            # Match native Ascend 950 RMSNorm before rounding to the model dtype.
+            # Include the product's rounding error in the Newton correction.
+            estimate = tl.rsqrt(mean_eps)
+            product = mean_eps * estimate
+            product_error = tl.fma(-mean_eps, estimate, product)
+            one = tl.full((ROW_TILE * (Q_HEADS + KV_HEADS),), 1.0, tl.float32)
+            residual = tl.fma(-product, estimate, one)
+            residual = tl.fma(product_error, estimate, residual)
+            inv_rms = tl.fma(0.5 * estimate, residual, estimate)
+        else:
+            inv_rms = 1.0 / tl.sqrt(mean_eps)
         normalized = (qk_fp32 * inv_rms[:, None]).reshape(ROW_TILE, Q_HEADS + KV_HEADS, HEAD_DIM)
         q = extract_slice(
             normalized, offsets=(0, 0, 0), sizes=(ROW_TILE, Q_HEADS, HEAD_DIM), strides=(1, 1, 1)
@@ -169,9 +184,9 @@ def _split_qkv_norm_rope(
 
 
 @lru_cache(maxsize=None)
-def _vector_cores(device_index: int) -> int:
-    return int(
-        triton.runtime.driver.active.utils.get_device_properties(device_index)["num_vectorcore"]
+def _kernel_config(device_index: int) -> tuple[int, bool]:
+    return get_vector_core_count(device_index), needs_qkv_rsqrt_refinement(
+        torch.npu.get_soc_version()
     )
 
 
@@ -204,7 +219,7 @@ def fused_qkv_rmsnorm_rope(
     v = qkv.new_empty((tokens, kv_size))
     if tokens == 0:
         return q, k, v
-    cores = _vector_cores(
+    cores, refine_rsqrt = _kernel_config(
         qkv.device.index if qkv.device.index is not None else torch.npu.current_device()
     )
     q_heads, kv_heads = q_size // head_dim, kv_size // head_dim
@@ -234,5 +249,6 @@ def fused_qkv_rmsnorm_rope(
         cores,
         row_tile,
         v_row_tile,
+        refine_rsqrt,
     )
     return q, k, v

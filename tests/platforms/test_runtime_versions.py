@@ -25,12 +25,12 @@ def test_environment_checks_only_vllm_on_non_npu() -> None:
     with (
         mock.patch("vllm.platforms.current_platform", platform),
         mock.patch(
-            "vllm_gr.platforms.compat.check_vllm_runtime", return_value={"vllm": "0.36.0rc0"}
+            "vllm_gr.platforms.compat.check_vllm_runtime", return_value={"vllm": "0.36.0"}
         ) as check_versions,
         mock.patch("vllm_gr.platforms.npu.gr_platform.check_runtime") as check_ascend,
     ):
         assert get_current_gr_platform().check_environment() == {
-            "vllm": "0.36.0rc0",
+            "vllm": "0.36.0",
             "platform": "cuda",
         }
         assert isinstance(get_current_gr_platform(), CudaGRPlatform)
@@ -60,11 +60,11 @@ def test_environment_rejects_unknown_platform_without_cuda_fallback() -> None:
     ("versions", "check", "expected"),
     [
         (
-            {"vllm": "0.36.0rc0+empty"},
-            lambda: require_runtime_version("vllm", "0.36.0rc0"),
-            "0.36.0rc0+empty",
+            {"vllm": "0.36.0+empty"},
+            lambda: require_runtime_version("vllm", "0.36.0"),
+            "0.36.0+empty",
         ),
-        ({"vllm": "0.36.0rc0+cu130"}, check_vllm_runtime, {"vllm": "0.36.0rc0+cu130"}),
+        ({"vllm": "0.36.0+cu130"}, check_vllm_runtime, {"vllm": "0.36.0+cu130"}),
     ],
     ids=["native-npu-local-suffix", "core-local-suffix"],
 )
@@ -81,13 +81,13 @@ def test_supported_runtime_version_keeps_the_local_suffix(
 @pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.parametrize(  # type: ignore[misc]
     "installed",
-    ["0.34.0", "0.36.0rc1", "0.36+vendor", "0.36.0"],
-    ids=["older", "rc", "shortened", "ga"],
+    ["0.34.0", "0.36.0rc0+empty", "0.36.0rc1", "0.36.0rc2", "0.36+vendor", "0.36.1"],
+    ids=["older", "rc0-local", "rc1", "rc2", "shortened", "newer"],
 )
 def test_rejects_unsupported_vllm_versions(installed: str) -> None:
     with (
         mock.patch("vllm_gr.platforms.compat.metadata.version", return_value=installed),
-        pytest.raises(RuntimeError, match=r"required 0\.36\.0rc0"),
+        pytest.raises(RuntimeError, match=r"required 0\.36\.0\.$"),
     ):
         check_vllm_runtime()
 
@@ -114,7 +114,7 @@ def test_require_npu_accepts_external_platform_on_native_ascend() -> None:
 def test_check_env_cli_uses_shared_runtime_checks(capsys: pytest.CaptureFixture[str]) -> None:
     from vllm_gr.entrypoints.cli.check_env import CheckEnvSubcommand
 
-    versions = {"vllm": "0.36.0rc0+local"}
+    versions = {"vllm": "0.36.0+local"}
     platform = native_platform("CUDA", "cuda")
 
     def version(name: str) -> str:

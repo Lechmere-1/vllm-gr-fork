@@ -7,7 +7,7 @@ matrix to choose settings for your device.
 The [ModelRunner selection reference](../configuration/README.md#modelrunner-selection)
 describes the ModelRunner V2 that each platform uses for a Python integration or server.
 CPU packages support packaging and host checks only.
-CUDA, ROCm, and Ascend require vLLM 0.36.0rc0.
+CUDA, ROCm, and Ascend require vLLM 0.36.0.
 ROCm reuses the CUDA-placement Worker and ModelRunner V2 path, with a ROCm
 FlashAttention backend. The ROCm installation guide records the hardware that
 has been validated and the features that remain unvalidated.

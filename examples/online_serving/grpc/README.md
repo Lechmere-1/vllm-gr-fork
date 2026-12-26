@@ -46,7 +46,7 @@ The values below apply to that configuration. Library defaults can differ.
 
 ### Start the server
 
-CUDA on vLLM 0.36.0rc0 uses ModelRunner V2.
+CUDA on vLLM 0.36.0 uses ModelRunner V2.
 
 ```bash
 export ONEREC_SERVED_MODEL_NAME=onerec

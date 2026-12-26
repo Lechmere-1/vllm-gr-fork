@@ -8,6 +8,12 @@ from __future__ import annotations
 from typing import Any
 
 
+def _trace_ints(values: Any) -> list[int]:
+    # Packed Prefill passes device tensors. Snapshot the whole vector before
+    # RPC so the trace never contains scalar tensors or NumPy scalars.
+    return list(values.tolist() if hasattr(values, "tolist") else values)
+
+
 class NPUV2BeamTrace:
     """Observe the real GR frame, eager input metadata and graph replay counters."""
 
@@ -76,7 +82,7 @@ class NPUV2BeamTrace:
                     event["attention"] = {
                         "block_size": self.runtime.kv_cache.block_size,
                         "block_table": [list(row) for row in batch.block_tables],
-                        "slot_mapping": list(batch.slot_mapping),
+                        "slot_mapping": _trace_ints(batch.slot_mapping),
                     }
             return states, batch
 
@@ -109,8 +115,8 @@ class NPUV2BeamTrace:
             )
             if capture_inputs and event["kind"] == "prefill":
                 event.update(
-                    input_ids=list(input_ids),
-                    positions=list(positions),
+                    input_ids=_trace_ints(input_ids),
+                    positions=_trace_ints(positions),
                     input_ids_shape=[num_tokens],
                     positions_shape=[len(positions)],
                     prefill_layout=prefill_layout,

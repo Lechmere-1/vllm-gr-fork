@@ -88,7 +88,7 @@ def check_offline(
         (ready,) = llm.collective_rpc("get_gr_worker_readiness")
         expected_runner = ".CudaGRModelRunnerV2" if cuda else ".AscendModelRunner"
         assert ready["ready"] and ready["runner"].endswith(expected_runner), ready
-        assert ready["versions"]["vllm"].partition("+")[0] == "0.36.0rc0", ready
+        assert ready["versions"]["vllm"].partition("+")[0] == "0.36.0", ready
         if cuda:
             assert llm.llm_engine.vllm_config.cache_config.block_size == block_size
             print(f"READY: {ready['runner']}, block_size={block_size}", flush=True)
@@ -101,7 +101,7 @@ def check_offline(
             assert sampled.finished and len(sampled.outputs[0].token_ids) == 3
             print("ORDINARY ADD: generated 3 tokens", flush=True)
         else:
-            assert ready["versions"]["vllm"] == "0.36.0rc0+empty", ready
+            assert ready["versions"]["vllm"] == "0.36.0+empty", ready
             assert "vllm-ascend" not in ready["versions"], ready
             assert ready["worker_classes"][0] == "vllm_gr.platforms.npu.worker.AscendWorker", ready
             assert {item["backend"] for item in ready["attention_implementations"]} == {

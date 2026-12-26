@@ -6,7 +6,6 @@ ARG CUDA_BASE=nvidia/cuda:13.0.2-devel-ubuntu24.04
 FROM ${CUDA_BASE} AS cuda-deps
 
 ARG PYTHON_VERSION=3.12
-ARG VLLM_WHEEL=https://wheels.vllm.ai/86057816a993ee69884bd171e6dc5def9497b5ac/vllm-0.36.0rc0-cp311-abi3-manylinux_2_28_x86_64.whl#sha256=743da6043c5500f4833b239bca3b1dbed42ed4617b69c72778b6880d2eabde78
 
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
@@ -37,7 +36,7 @@ with Path("/tmp/gr-ci-extras.txt").open("w", encoding="utf-8") as out:
             print(requirement, file=out)
 PY
 # pip follows -r common.txt relative to cuda.txt. Resolve all constraints together.
-RUN python3 -m pip install --no-cache-dir "$VLLM_WHEEL" \
+RUN python3 -m pip install --no-cache-dir \
         -r requirements/cuda.txt -r /tmp/gr-ci-extras.txt \
     && flashinfer download-kernels
 

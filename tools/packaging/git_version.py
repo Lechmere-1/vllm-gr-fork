@@ -10,6 +10,10 @@ def checkout_version(repo: Path, base: str) -> str:
     if not (repo / ".git").exists():
         return base
 
+    # PEP 440 sorts X.devN before Xrc0.devN. Stay on the first GR candidate
+    # line until a GR tag advances it, even when vLLM is already final.
+    dev_base = base if "rc" in base else f"{base}rc0"
+
     def git(*args: str) -> str:
         return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
 
@@ -44,11 +48,11 @@ def checkout_version(repo: Path, base: str) -> str:
     else:
         node = "g" + parts[0]
         distance = git("rev-list", "--count", "HEAD")
-        next_release = base
+        next_release = dev_base
     # An upgrade can target a new release before its first tag.
     if tuple(map(int, base.partition("rc")[0].split("."))) > tuple(
         map(int, next_release.partition("rc")[0].split("."))
     ):
-        next_release = base
+        next_release = dev_base
     local = f"{node}.dirty" if dirty else node
     return f"{next_release}.dev{distance}+{local}"

@@ -197,10 +197,11 @@ def test_prefix_policy_auto_is_rejected_on_rocm() -> None:
 @pytest.mark.parametrize(
     ("installed", "accepted"),
     [
-        ("0.36.0rc0+rocm101", True),
-        ("0.36.0rc0", True),
-        ("0.36.0rc1", False),
-        ("0.36.0", False),
+        ("0.36.0+rocm101", True),
+        ("0.36+rocm101", False),
+        ("0.36.0", True),
+        ("0.36.0rc0", False),
+        ("0.36.0rc2+rocm101", False),
         ("0.34.0", False),
         ("0.30.0", False),
         ("0.34.1", False),

@@ -76,8 +76,11 @@ def test_layered_recipe_keeps_source_out_of_dependency_stage() -> None:
         if line.startswith("FROM "):
             assert line.replace("FROM ", "ARG CUDA_BASE=") in deps
             assert "FROM ${CUDA_BASE} AS cuda-deps" in deps
-        elif line.startswith("ARG VLLM_WHEEL="):
-            assert line in deps
+    for recipe in (original, candidate):
+        assert "VLLM_WHEEL" not in recipe
+    assert "VLLM_GR_TARGET_DEVICE=cuda" in original
+    assert ".[dev,grpc]" in original
+    assert "-r requirements/cuda.txt" in deps
     for source in ("vllm_gr/", "benchmarks/open_one_rec/"):
         assert f"COPY {source}" not in deps
         assert f"COPY {source}" in app
@@ -98,7 +101,7 @@ def installed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     (info / "METADATA").write_text(
         "Metadata-Version: 2.1\nName: vllm-gr\nVersion: 1\n"
         "Provides-Extra: dev\nProvides-Extra: grpc\n"
-        "Requires-Dist: vllm==0.36.0rc0\n"
+        "Requires-Dist: vllm==0.36.0\n"
         'Requires-Dist: pytest>=7; extra == "dev"\n'
         'Requires-Dist: grpcio<2; extra == "grpc"\n'
         'Requires-Dist: ignored; extra == "other"\n',
@@ -120,7 +123,7 @@ def installed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 def test_wheel_checks_active_requirements(
     installed: Path, monkeypatch: pytest.MonkeyPatch, name: str, version: str | None
 ) -> None:
-    versions = {"vllm": "0.36.0rc0", "pytest": "8", "grpcio": "1.84"}
+    versions = {"vllm": "0.36.0", "pytest": "8", "grpcio": "1.84"}
 
     def lookup(package: str) -> str:
         if package not in versions:
