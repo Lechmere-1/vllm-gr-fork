@@ -5,8 +5,28 @@
 import argparse
 import os
 from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import lru_cache
 from typing import Any
+
+
+# A synchronous worker can identify the offline entry point without changing
+# the serialized engine configuration or inferring it from the executor.
+_offline_pid: ContextVar[int | None] = ContextVar("gr_offline_pid", default=None)
+
+
+def building_offline_llm() -> bool:
+    return _offline_pid.get() == os.getpid()
+
+
+@contextmanager
+def offline_llm_construction() -> Iterator[None]:
+    token = _offline_pid.set(os.getpid())
+    try:
+        yield
+    finally:
+        _offline_pid.reset(token)
 
 
 def configure_model_runner_default() -> None:

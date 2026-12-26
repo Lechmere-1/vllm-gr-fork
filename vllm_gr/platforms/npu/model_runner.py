@@ -20,6 +20,7 @@ from .input_batch import (
     prepare_input_batch,
 )
 from .kv_cache import PagedKVCache
+from .offline_prefill import supports_offline_prefill
 
 if TYPE_CHECKING:
     from torch.nn import Module
@@ -147,6 +148,11 @@ class AscendModelRunner:
                 process_weights_after_loading(model, model_config, target_device)
                 gc.collect()
                 torch.npu.empty_cache()
+                self.offline_prefill = supports_offline_prefill(self.vllm_config)
+                if self.offline_prefill:
+                    from .ops.long_gemm import configure_projection
+
+                    configure_projection(model)
                 self.model = model.eval()
         finally:
             # Construction registers layers even if loading fails before self.model is set.

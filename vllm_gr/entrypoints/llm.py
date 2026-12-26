@@ -104,6 +104,7 @@ class GRLLM(LLM):
 
         from vllm_gr.config.parser import read_settings
         from vllm_gr.engine.startup import (
+            offline_llm_construction,
             prepare_engine_settings,
             resolve_native_settings,
         )
@@ -123,7 +124,8 @@ class GRLLM(LLM):
             document = read_settings(config) if config is not None else None
             values, _, _ = prepare_engine_settings(document, kwargs, gr)
         values.setdefault("model", model)
-        super().__init__(**values)
+        with offline_llm_construction():
+            super().__init__(**values)
 
         _install_renderer_eos_token_id_cache()
 

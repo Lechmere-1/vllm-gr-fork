@@ -451,6 +451,42 @@ def test_full_capture_runs_compiled_fragments_without_piecewise_replay(
     assert context.call_args.kwargs["skip_compiled"]
 
 
+def test_only_offline_tnd_capture_enables_prefill_kernels(
+    graph_module: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager = _multi_batch_graph_manager(graph_module)
+    runner = manager.runner
+    runner.vllm_config.compilation_config = SimpleNamespace()
+    npu = Mock()
+    npu.stream.return_value = nullcontext()
+    npu.graph.return_value = nullcontext()
+    monkeypatch.setattr(torch, "npu", npu, raising=False)
+    manager.capture_stream = Mock()
+    ids = torch.zeros(4)
+    prefill = graph_module.PrefillGraph("TND", 4, 1, ids, ids, ids, ids, ids, 4)
+    decode = SimpleNamespace(ids=ids, positions=ids)
+    flag = graph_module.use_offline_prefill
+    seen: list[bool] = []
+    runner._forward_hidden = lambda *a, **kw: seen.append(flag.get())
+    for enabled, layout, entry, expected in (
+        (False, "TND", prefill, False),
+        (True, "TND", prefill, True),
+        (True, "BSND", prefill, False),
+        (True, "TND", decode, False),
+    ):
+        seen.clear()
+        runner.offline_prefill = enabled
+        prefill.layout = layout
+        manager._capture(entry, None)
+        assert seen == [expected] * 3
+        assert not flag.get()
+
+    runner._forward_hidden = Mock(side_effect=RuntimeError("warmup failed"))
+    with pytest.raises(RuntimeError, match="warmup failed"):
+        manager._capture(prefill, None)
+    assert not flag.get()
+
+
 def test_piecewise_decode_positions_fit_short_context(
     graph_module: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -687,7 +723,9 @@ def test_native_startup_plan_reuses_only_a_completed_matching_budget(
     warm.model_runner.graph_reserved_bytes.assert_not_called()
     changed = boot()
     changed.model_runner.graph_manager.buckets = (8,)
-    for miss in (changed, boot(free=750)):
+    optimized = boot()
+    optimized.model_runner.graph_manager.runner.offline_prefill = True
+    for miss in (changed, boot(free=750), optimized):
         assert miss.determine_available_memory() == 510
         miss.model_runner.graph_reserved_bytes.assert_called_once()
 

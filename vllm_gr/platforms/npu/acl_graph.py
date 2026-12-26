@@ -19,6 +19,7 @@ from .attention import (
 )
 from .beam_runner import beam_capacity
 from .beam_state import PackedSuffixKV
+from .offline_prefill import use_offline_prefill
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheLayerConfig
@@ -316,7 +317,7 @@ class AscendGraphManager:
 
     def startup_plan_factors(self) -> dict[str, object]:
         """Include the resolved graph shapes used by the memory probe."""
-        return {
+        factors: dict[str, object] = {
             "decode_shapes": self.decode_shapes,
             "piecewise_shape": self.piecewise_shape,
             "bsnd_specs": self.bsnd_specs,
@@ -328,6 +329,10 @@ class AscendGraphManager:
             "extra_blocks": self.extra_blocks,
             "options": self.options,
         }
+        # The grouped projection may reserve a different graph workspace.
+        if getattr(self.runner, "offline_prefill", False):
+            factors["offline_prefill"] = "a2_tnd_v1"
+        return factors
 
     def _has_graph_resources(self) -> bool:
         return (
@@ -460,9 +465,17 @@ class AscendGraphManager:
             # Run the same optimized FX fragments for warmup and FULL capture.
             # No piecewise descriptor: the outer ACL graph owns replay, while
             # the compiler can still fuse QKV split, Q/K RMSNorm and RoPE.
-            return self.runner._forward_hidden(
-                entry.ids, entry.positions, metadata, use_compiled=True
+            token = use_offline_prefill.set(
+                isinstance(entry, PrefillGraph)
+                and entry.layout == "TND"
+                and getattr(self.runner, "offline_prefill", False)
             )
+            try:
+                return self.runner._forward_hidden(
+                    entry.ids, entry.positions, metadata, use_compiled=True
+                )
+            finally:
+                use_offline_prefill.reset(token)
 
         serving = torch.npu.current_stream()
         self.capture_stream.wait_stream(serving)
