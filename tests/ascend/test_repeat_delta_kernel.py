@@ -102,7 +102,9 @@ def test_deferred_fill_is_exact_and_published_once_after_fence() -> None:
     serving = torch.npu.current_stream(device)
     serving.synchronize()
     fill.publish()
+    fill.publish()
     assert store.fills == 1 and store.entries[key].shared == 1
+    assert store.nbytes == sum(entry.nbytes for entry in store.entries.values())
     for layer in cache.caches.values():
         layer[:, 4:].zero_()
     store.entries[key].restore(cache, key, 4)
