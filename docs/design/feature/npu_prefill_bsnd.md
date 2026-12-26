@@ -47,7 +47,8 @@ FIA reads the projected Q/K/V for this Prefill.
 | A prompt has computed tokens, or no BSND shape fits | Skip BSND and try the TND graph. |
 | A TND bucket fits the scheduled tokens, the padded KV length stays within the capture's KV bound, and the block table fits the capture | Replay the TND graph. |
 | The batch exceeds the captured request limit | Skip BSND and every TND bucket; both layouts share the graph manager's `max_batch` limit. |
-| A User-history KV Prefill reaches replay | Bypass BSND even on a cold miss and replay only a TND capture whose token bucket exactly matches the scheduled token count. |
+| A User-history KV Prefill is admitted | Bypass BSND. Admission requires exact TND captures for the scheduled token counts. Cold fills and ordinary `reuse` replay the exact bucket. |
+| A repeated User-history KV `populate` qualifies for suffix replay | The physical graph can be larger than the suffix. For example, an 8-token suffix can replay on a 64-row graph. Padding writes go to private scratch slots. |
 | A User-history KV Prefill finds no matching TND capture | Raise `UserKVGraphReplayRejected` before the eager fallback. |
 | An ordinary Prefill misses every bucket and its token count exceeds the largest effective TND bucket | Run the compiled model with ACL Graph replay disabled. |
 | Any other Prefill miss | Use eager Prefill. |

@@ -24,6 +24,7 @@ def _runner(events: list[str], beam: bool = True) -> SimpleNamespace:
     )
     return SimpleNamespace(
         _weights_valid=True,
+        _startup_repeat_routes=None,
         vllm_config=object(),
         model=object(),
         requests={},
@@ -77,7 +78,9 @@ def test_reload_requalifies_duplicate_prefill_before_serving(
     events: list[str] = []
     runner = _runner(events)
     shapes = {(1152, 128)}
-    runner.graph_manager = SimpleNamespace(repeat_shapes=shapes, close=shapes.clear)
+    runner.graph_manager = SimpleNamespace(
+        repeat_shapes=shapes, repeat_groups={}, close=shapes.clear
+    )
 
     def recapture() -> None:
         events.append("capture")
@@ -97,19 +100,30 @@ def test_reload_requalifies_duplicate_prefill_before_serving(
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
-    "before,after,compatible",
+    "before,captures,compatible",
     [
-        ((1088,), (1088, 1088), True),
-        ((1088, 1088), (1152, 1152), True),
-        ((1088, 1152), (1088, 1088), True),
-        ((1088, 1088), (1088, 1152), False),
+        ((1088,), ((1088, 1088),), True),
+        ((1088, 1088), ((1152, 1152),), True),
+        ((1088, 1152), ((1088, 1088),), True),
+        ((1088, 1088), ((1088, 1152),), False),
+        ((1088,), ((1088, 1088), (1088,)), True),
+        ((1088, 1152), ((1088, 1088), (1088, 1152)), True),
+        ((1088, 1088), ((1152, 1152), (1088, 1152)), False),
     ],
-    ids=["add-shape", "change-anchor", "merge-groups", "split-group"],
+    ids=[
+        "add-shape",
+        "change-anchor",
+        "merge-groups",
+        "split-group",
+        "remove-added-shape",
+        "restore-original-groups",
+        "lose-startup-route-after-reanchor",
+    ],
 )
 def test_reload_preserves_repeat_prefill_routes(
     monkeypatch: pytest.MonkeyPatch,
     before: tuple[int, ...],
-    after: tuple[int, ...],
+    captures: tuple[tuple[int, ...], ...],
     compatible: bool,
 ) -> None:
     from vllm.model_executor.model_loader.reload import inplace
@@ -121,6 +135,7 @@ def test_reload_preserves_repeat_prefill_routes(
     shapes = ((1088, 64), (1152, 128))
     groups = dict(zip(shapes[: len(before)], before, strict=True))
     qualified = set(groups)
+    remaining = iter(captures)
 
     def close() -> None:
         groups.clear()
@@ -129,7 +144,8 @@ def test_reload_preserves_repeat_prefill_routes(
     def recapture() -> None:
         events.append("capture")
         assert not groups and not qualified
-        groups.update(zip(shapes, after, strict=True))
+        after = next(remaining)
+        groups.update(zip(shapes[: len(after)], after, strict=True))
         qualified.update(groups)
 
     runner.graph_manager = SimpleNamespace(
@@ -137,13 +153,16 @@ def test_reload_preserves_repeat_prefill_routes(
     )
     runner.capture_startup_graphs = recapture
     monkeypatch.setattr(inplace, "reload_weights", lambda *args: events.append("reload"))
+    for _ in captures[:-1]:
+        AscendModelRunner.reload_weights(runner, weights_path="intermediate")
+        assert runner._weights_valid
     if compatible:
         AscendModelRunner.reload_weights(runner, weights_path="other")
     else:
         with pytest.raises(RuntimeError, match="repeat Prefill qualification"):
             AscendModelRunner.reload_weights(runner, weights_path="other")
     assert runner._weights_valid is compatible
-    assert events == ["drain", "reload", "refresh", "sync", "capture"]
+    assert events == ["drain", "reload", "refresh", "sync", "capture"] * len(captures)
 
 
 def test_native_reload_failure_leaves_runner_invalid_and_skips_projection(
