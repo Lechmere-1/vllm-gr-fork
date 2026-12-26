@@ -3,7 +3,7 @@
 # Prepare native vLLM with VLLM_TARGET_DEVICE=empty and the matching A2
 # CANN 9.3.0 runtime before installing GR. The Dockerfile installs the
 # compatible Triton-Ascend overlay separately from these Python requirements.
-vllm==0.36.0rc0
+vllm==0.36.0
 torch==2.14.0
 torch-npu==2.14.0
 packaging>=24.2

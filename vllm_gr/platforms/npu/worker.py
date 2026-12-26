@@ -204,13 +204,17 @@ class AscendWorker(WorkerBase):
         from vllm_gr.config.parser import ASCEND_KV_PLAN_KEY
 
         graph = runner.graph_manager
-        self.vllm_config.additional_config[ASCEND_KV_PLAN_KEY] = {
+        factors = {
             "backend": "native_ascend",
             "requested_memory_bytes": int(self.requested_memory),
             "suffix_bytes": suffix,
             "workspace_bytes": runner.postprocessing_memory_bytes(),
             "graph": graph.startup_plan_factors() if graph is not None else None,
         }
+        if runner.constraint_backend is not None:
+            # Include terminal output packing in the constrained activation peak.
+            factors["constraint_scorer_memory_policy"] = "shared_window_packing_v13"
+        self.vllm_config.additional_config[ASCEND_KV_PLAN_KEY] = factors
         maybe_apply_startup_plan(self)
         self._save_kv_plan = self.cache_config.kv_cache_memory_bytes is None
 

@@ -5,8 +5,10 @@
 
 The operator consumes raw logits and the compact three-level constraint-table
 representation used by OneRec.  It returns the top-k valid token ids and their
-log probabilities for every input row. Ascend normalizes over legal candidates
-for the current prefix. Other devices use the full logits window.
+log probabilities for every input row. The direct Ascend operator normalizes
+over the legal candidates for the current prefix. The Ascend Beam backend
+rescores the selected IDs over the shared logits window. Other devices use
+the full logits window directly.
 """
 
 from __future__ import annotations

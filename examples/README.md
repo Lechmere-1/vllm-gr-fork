@@ -83,7 +83,7 @@ Trie updates for running gRPC instances and check the version on each instance.
 
 ## ModelRunner
 
-The CUDA examples use ModelRunner V2 with vLLM 0.36.0rc0. See the
+The CUDA examples use ModelRunner V2 with vLLM 0.36.0. See the
 [configuration guide](../docs/configuration/README.md#modelrunner-selection)
 and [Prefill capture guide](../docs/design/feature/cuda_prefill_graph.md#configuration).
 The [Ascend guide](../docs/getting_started/installation/npu.md) covers the

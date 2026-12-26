@@ -183,6 +183,7 @@ def _run_onerec_gr_beam(
     )
     from vllm_gr.platforms.npu.candidates import AscendConstraintBackend
     from vllm_gr.platforms.npu.ops.beam_kernel import BeamAdvanceWorkspace
+    from vllm_gr.platforms.npu.ops.warmup import validate_constraint_activation
     from vllm_gr.platforms.npu.ops.xattention import is_available
     from vllm_gr.platforms.npu.worker import AscendWorker
     from vllm_gr.v1.beam.batch_contracts import (
@@ -367,6 +368,7 @@ def _run_onerec_gr_beam(
             prepare_backend=lambda runner, backend: prepare_constraint_backend(
                 runner, backend, stage_lm_head=stage_lm_head
             ),
+            validate_activation=validate_constraint_activation,
         )
         runner.constraint_backend = backend
         if online_reload_path is not None:
@@ -393,7 +395,7 @@ def _run_onerec_gr_beam(
             constrained = mode.startswith("multi-trie")
             opts = {"stage_lm_head": stage_lm_head} if constrained else {}
             runner.beam_execution = AscendBeamExecution(
-                runner, GRConfig(), opts, backend if constrained else None
+                runner, GRConfig.from_vllm_config(config), opts, backend if constrained else None
             )
             runner._gr_ready = True
             runner._gr_pending_stage_sample = False

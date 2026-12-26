@@ -11,7 +11,7 @@
 !tools/packaging/git_version.py
 !tools/packaging/apply_gr_cli_patch.py
 !tools/npu/build_xllm_binding.py
-!docs/cli/patches/vllm-0.36.0rc0-gr-cli.patch
+!docs/cli/patches/vllm-0.36.0-gr-cli.patch
 !requirements/
 !vllm_gr/
 !benchmarks/open_one_rec/

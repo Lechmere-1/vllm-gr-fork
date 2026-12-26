@@ -21,7 +21,7 @@ surface only.
 
 ### Enable GR dispatch
 
-Apply the [CLI dispatch patch](patches/vllm-0.36.0rc0-gr-cli.patch) to the
+Apply the [CLI dispatch patch](patches/vllm-0.36.0-gr-cli.patch) to the
 [supported vLLM installation](../getting_started/installation.md#runtime-compatibility).
 From the GR checkout, activate the target environment and run the installer.
 It selects the patch by the public vLLM version and accepts local build
@@ -47,7 +47,7 @@ shown as the editable project location. With the target set, check and apply
 the patch.
 
 ```bash
-gr_cli_patch="$gr_checkout/docs/cli/patches/vllm-0.36.0rc0-gr-cli.patch"
+gr_cli_patch="$gr_checkout/docs/cli/patches/vllm-0.36.0-gr-cli.patch"
 patch --dry-run --forward -d "$patch_target" -p1 < "$gr_cli_patch" &&
   patch --forward -d "$patch_target" -p1 < "$gr_cli_patch"
 ```

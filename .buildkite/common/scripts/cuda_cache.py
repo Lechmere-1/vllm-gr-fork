@@ -75,7 +75,7 @@ def base_image() -> str:
 
 
 def dependency_key(base_digest: str) -> str:
-    # The recipe pins the Python minor and the wheel URL including its SHA256.
+    # The recipe pins the Python minor. requirements/cuda.txt pins vLLM.
     inputs = [RECIPE, Path(f"{RECIPE}.dockerignore"), Path("pyproject.toml")]
     inputs.extend(sorted(p for p in Path("requirements").rglob("*") if p.is_file()))
     key = hashlib.sha256(f"{PLATFORM}\n{base_digest}\n".encode())

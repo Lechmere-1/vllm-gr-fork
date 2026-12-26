@@ -88,9 +88,11 @@ def patch_grpc_server(*, admin_host: str = "127.0.0.1", admin_port: int | None =
                 try:
                     return await stop(grace)
                 finally:
-                    if admin is not None:
-                        await admin.stop()
-                    await drain_before_deadline()
+                    try:
+                        if admin is not None:
+                            await admin.stop()
+                    finally:
+                        await drain_before_deadline()
 
             def stop_with_deadline(grace):
                 nonlocal shutdown_deadline

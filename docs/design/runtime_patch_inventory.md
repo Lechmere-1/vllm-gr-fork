@@ -11,7 +11,7 @@ process lifecycle.
 
 ## Activation and maintenance
 
-For vLLM 0.36.0rc0, native Ascend uses the empty-device build and the GR
+For vLLM 0.36.0, native Ascend uses the empty-device build and the GR
 platform plugin. `AscendGRPlatform.prepare_gr_engine` installs GR-PATCH-016
 and GR-PATCH-024. `AscendWorker.init_device` also ensures allocator cleanup
 is installed. GR-PATCH-026 runs only during native Ascend model construction.

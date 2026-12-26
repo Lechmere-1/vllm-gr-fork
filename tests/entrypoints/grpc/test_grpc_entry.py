@@ -1466,6 +1466,50 @@ def test_upstream_startup_keeps_health_reflection_stats_and_cleanup_order(
 
 
 @pytest.mark.l2  # type: ignore[misc]
+def test_admin_stop_failure_still_drains_beam_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm.entrypoints.launchers import grpc_server as upstream
+
+    from vllm_gr.entrypoints.beam_search.client import _start_async_cleanup
+    from vllm_gr.entrypoints.grpc import serve
+    from vllm_gr.entrypoints.serve import management
+
+    async def run() -> None:
+        server = SimpleNamespace(
+            start=AsyncMock(),
+            stop=AsyncMock(),
+            add_generic_rpc_handlers=Mock(),
+            add_registered_method_handlers=Mock(),
+        )
+        stopping = asyncio.Event()
+        error = RuntimeError("admin stop failed")
+
+        async def fail_stop() -> None:
+            stopping.set()
+            raise error
+
+        async def cleanup() -> None:
+            await stopping.wait()
+
+        admin = SimpleNamespace(start=AsyncMock(), stop=fail_stop)
+        monkeypatch.setattr(management, "AdminServer", Mock(return_value=admin))
+        with serve.patch_grpc_server(admin_port=8001):
+            servicer = BeamVllmEngineServicer(engine(), 0.0)
+            upstream.vllm_engine_pb2_grpc.add_VllmEngineServicer_to_server(servicer, server)
+            await server.start()
+            pending, _ = _start_async_cleanup(cleanup, "admin-stop-failure")
+            try:
+                with pytest.raises(RuntimeError) as exc:
+                    await server.stop(grace=5.0)
+                assert exc.value is error
+                assert pending.done() and not pending.cancelled()
+            finally:
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+@pytest.mark.l2  # type: ignore[misc]
 @pytest.mark.parametrize("force_stop", [False, True])  # type: ignore[misc]
 def test_upstream_shutdown_bounds_unacknowledged_beam_cleanup(
     monkeypatch: pytest.MonkeyPatch,

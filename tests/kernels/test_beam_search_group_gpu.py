@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 import torch
 
+from tests.helpers.beam_kv_reference import reorder_kv_reference
 from vllm_gr.ops.cuda.beam_kv_reorder import select_unshared_kv_fused
 from vllm_gr.ops.cuda.beam_selection import (
     allocate_beam_selection_scratch,
@@ -21,7 +22,6 @@ from vllm_gr.ops.onerec_decode import (
     _beam_search_group_torch,
     beam_search_group,
 )
-from vllm_gr.v1.beam.reorder import select_unshared_kv
 
 # pytest parametrization decorators are untyped under strict mypy.
 # mypy: disable-error-code="misc"
@@ -326,22 +326,8 @@ def test_group_parent_indices_drive_existing_select_unshared_kv_fused() -> None:
     shape = (1, beam_width, 1, max_steps, head_dim)
     key = torch.arange(torch.tensor(shape).prod(), dtype=torch.float32).reshape(shape).half().cuda()
     value = key + 1000
-    expected_key = key.clone()
-    expected_value = value.clone()
-    reference_aux_key = torch.empty(
-        (beam_width, 1, max_steps, head_dim),
-        dtype=torch.float16,
-        device="cuda",
-    )
-    reference_aux_value = torch.empty_like(reference_aux_key)
-    select_unshared_kv(
-        parent.reshape(-1),
-        0,
-        [expected_key],
-        [expected_value],
-        1,
-        aux_key_bufs=[reference_aux_key],
-        aux_value_bufs=[reference_aux_value],
+    expected_key, expected_value = reorder_kv_reference(
+        key, value, parent[0], slot=0, decode_step=1
     )
 
     aux_key = torch.empty(

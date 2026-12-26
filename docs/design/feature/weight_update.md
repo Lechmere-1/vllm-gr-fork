@@ -148,6 +148,8 @@ The device determines which version of that Trie it sees.
   projection for every Decode step.
   It releases that version after device work drains. Sessions starting
   Prefill after publication use the new table.
+  The [Ascend capacity check](../module/constraint_tables.md#reload-and-retention)
+  covers both the target and leased versions, including on rollback.
 
 Publishers must keep the contents of each version immutable and reserve
 `__initial__` for the initial table. A request for the already committed

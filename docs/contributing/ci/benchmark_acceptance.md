@@ -472,19 +472,25 @@ replays and zero Decode fallbacks. CUDA keeps its separate FULL Prefill check.
 
 #### Establish the first device reference
 
-Use a fresh output directory. The Ready job explicitly requests calibration
-until a reviewed Ascend profile is available.
+The Ready job explicitly requests calibration until a reviewed Ascend profile
+is available. Each local command creates a fresh output directory and
+prints its path. Both commands clear inherited model, revision, baseline
+and repeat overrides to use the pinned snapshot and default gate settings.
 
 ```bash
-VLLM_GR_TARGET_DEVICE=npu VLLM_PLUGINS=vllm_gr,vllm_gr_ascend \
-  V1_RECALL_NPU_CALIBRATE=1 V1_RECALL_OUTPUT_DIR=v1_recall_results_npu \
-  python -m pytest --run-slow --strict-test-levels -sv -m 'l4 and npu_test' \
-  tests/e2e/test_beam_search_recall_npu.py
+calibration_dir=$(mktemp -d) &&
+  printf 'Writing calibration results to %s\n' "$calibration_dir" &&
+  env -u V1_RECALL_BASELINE_FILE -u V1_RECALL_REPEATS \
+    -u VLLM_GR_TEST_MODEL -u V1_RECALL_MODEL_REVISION \
+    VLLM_GR_TARGET_DEVICE=npu VLLM_PLUGINS=vllm_gr,vllm_gr_ascend \
+    V1_RECALL_NPU_CALIBRATE=1 V1_RECALL_OUTPUT_DIR="$calibration_dir" \
+    python -m pytest --run-slow --strict-test-levels -sv -m 'l4 and npu_test' \
+    tests/e2e/test_beam_search_recall_npu.py
 ```
 
 Calibration runs all tasks three times in fresh processes, rejects invalid
 inputs, missing replay evidence and zero SID hits per task, and writes
-`b4_baseline_candidate.json`. This mode has no historical SID floor.
+`$calibration_dir/b4_baseline_candidate.json`. This mode has no historical SID floor.
 Review each task's measurements together with the commit, actual device,
 runner classes, input digests, group logs and Buildkite artifacts. Keep
 the raw evidence with the calibration provenance. Never substitute the
@@ -492,12 +498,30 @@ Video-100 thresholds or a CUDA model profile.
 
 Commit the reviewed candidate as `tests/baseline/beam_v1_recall_npu.json`
 and remove `V1_RECALL_NPU_CALIBRATE` from NPU Ready in the same change.
-Run the command again without that variable in a fresh output directory.
+
+#### Enforce the reviewed Ascend baseline
+
+Run the gate on the matching device with calibration disabled.
+
+```bash
+enforcement_dir=$(mktemp -d) &&
+  printf 'Writing enforcement results to %s\n' "$enforcement_dir" &&
+  env -u V1_RECALL_BASELINE_FILE -u V1_RECALL_REPEATS -u V1_RECALL_NPU_CALIBRATE \
+    -u VLLM_GR_TEST_MODEL -u V1_RECALL_MODEL_REVISION \
+    VLLM_GR_TARGET_DEVICE=npu VLLM_PLUGINS=vllm_gr,vllm_gr_ascend \
+    V1_RECALL_OUTPUT_DIR="$enforcement_dir" \
+    python -m pytest --run-slow --strict-test-levels -sv -m 'l4 and npu_test' \
+    tests/e2e/test_beam_search_recall_npu.py
+```
+
 The gate requires a baseline for the measured device. A first result
 below its task floor triggers two complete confirmation runs. Equality
-passes. Three misses on the same task fail. Inspect `b4_repeat_summary.json`
-and `b4_repeat_summary.md` for the decision. The job never updates the
+passes. Three misses on the same task fail. The job never updates the
 accepted file.
+
+Inspect `b4_repeat_summary.json` and `b4_repeat_summary.md` in
+`$enforcement_dir` for the decision. Check that `baseline_file` and
+`baseline_hardware` in the JSON match the reviewed file and device.
 
 ### OneRec Video-100
 
