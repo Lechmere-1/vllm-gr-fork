@@ -661,7 +661,7 @@ def test_worker_rejects_wrong_rank_and_soc(native: SimpleNamespace) -> None:
     with pytest.raises(ValueError, match="rank 0"):
         make_worker(native, rank=1).init_device()
     native.npu.get_soc_version.return_value = 250
-    with pytest.raises(RuntimeError, match="requires A2"):
+    with pytest.raises(RuntimeError, match="does not support SoC 250"):
         make_worker(native).init_device()
     native.distributed.init_distributed_environment.assert_not_called()
 
@@ -669,7 +669,6 @@ def test_worker_rejects_wrong_rank_and_soc(native: SimpleNamespace) -> None:
 def test_runtime_accepts_ascend_950_soc(native: SimpleNamespace) -> None:
     native.npu.get_soc_version.return_value = 260
     native.runtime.check_device()
-    assert not native.runtime.is_a2_soc(260)
 
 
 def test_worker_rejects_gloo_fallback(native: SimpleNamespace) -> None:

@@ -28,6 +28,7 @@ class VersionedConstraintTable:
         retention_seconds: float = 60,
         before_release: Callable[[], None] | None = None,
         before_publish: Callable[[Any], None] | None = None,
+        validate_activation: Callable[[tuple[Any, ...]], None] | None = None,
     ) -> None:
         if not math.isfinite(retention_seconds) or retention_seconds < 0:
             raise ValueError("Trie retention_seconds must be finite and non-negative")
@@ -38,6 +39,7 @@ class VersionedConstraintTable:
         self._loader = loader
         self._before_release = before_release
         self._before_publish = before_publish
+        self._validate_activation = validate_activation
         self._retired_at: dict[str, float] = {}
         self._leases: dict[str, int] = {}
         self._lock = RLock()
@@ -100,10 +102,21 @@ class VersionedConstraintTable:
         except Exception:
             candidate.close()
             raise
-        if version in self.tables:
+        retained_version = version in self.tables
+        if retained_version:
             candidate.close()
             candidate = self.tables[version]
         if version != self.version:
+            # Unlike one-time preparation, capacity depends on what is resident
+            # at each switch. Drop the duplicate before checking a rollback.
+            if self._validate_activation is not None:
+                leased = tuple(self.tables[v] for v in self._leases if v != version)
+                try:
+                    self._validate_activation((candidate, *leased))
+                except Exception:
+                    if not retained_version:
+                        candidate.close()
+                    raise
             self._retired_at[self.version] = time.monotonic()
             self.tables[version] = candidate
             self.version = version

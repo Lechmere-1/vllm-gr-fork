@@ -32,6 +32,7 @@ from vllm_gr.constraints.backend import (
 )
 from vllm_gr.constraints.layout.csr3 import csr3_table_set
 from vllm_gr.constraints.readiness import readiness_cases, run_device_readiness
+from vllm_gr.constraints.scoring import center_and_scale, score_selected_tokens
 from vllm_gr.constraints.table import CONSTRAINT_TABLE_TENSOR_NAMES, ConstraintTable
 
 if TYPE_CHECKING:
@@ -79,15 +80,7 @@ def select_unconstrained_candidates(
     divisors = torch.where(temperature == 0, torch.ones_like(temperature), temperature)
     scores = logits.float().masked_fill(~torch.isfinite(logits), -float("inf"))
     scores, ids = torch.sort(scores, dim=-1, descending=True, stable=True)
-    maximum = scores[:, :1]
-    maximum = torch.where(torch.isfinite(maximum), maximum, torch.zeros_like(maximum))
-    # Center before scaling small temperatures; scale first for large ones
-    # to avoid overflow from subtracting extreme mixed-sign logits.
-    large = divisors.clamp_min(1.0)
-    centered = scores / large - maximum / large
-    scores = torch.where(
-        centered == 0, torch.zeros_like(centered), centered / divisors.clamp_max(1.0)
-    )
+    scores = center_and_scale(scores, scores[:, :1], divisors, top_k=top_k)
     normalizer = torch.logsumexp(scores, dim=-1, keepdim=True)
     normalizer = torch.where(torch.isfinite(normalizer), normalizer, torch.zeros_like(normalizer))
     count = min(top_k, vocab_size)
@@ -262,8 +255,13 @@ class ConstraintStageVocabulary(StageVocabulary):
     trie_tables: tuple[tuple[torch.Tensor, ...], ...]
 
     def local_prefixes(self, prefixes: torch.Tensor, step: int) -> torch.Tensor:
-        local = torch.zeros_like(prefixes)
         padding = self.vocab_size - 1
+        if step and prefixes.device.type == "npu" and prefixes.is_contiguous():
+            from .ops.catalog_scoring import local_prefixes
+
+            return local_prefixes(prefixes, self.prefix_token_maps, padding, step)
+
+        local = torch.zeros_like(prefixes)
         for index in range(step):
             ids = prefixes[:, index].to(torch.int64)
             mapping = self.prefix_token_maps[index]
@@ -398,6 +396,7 @@ class AscendConstraintBackend:
             tuple(upload(array) for array in npu_trie_arrays(table, root))
             for root in range(table.metadata.trie_count)
         )
+        self._rank_temperature: torch.Tensor | None = upload(np.ones(1, dtype=np.float32))
 
         # The shared loader has no runner-specific plan options. Defer
         # compact-table preparation until the pre-publication runner hook.
@@ -463,7 +462,7 @@ class AscendConstraintBackend:
             device=self._device,
             dtype=self._dtype,
             max_rows=self.info.max_rows,
-            normalize_over_candidates=True,
+            normalize_over_candidates=False,
             stage_vocab=self._stage_vocab,
         )
 
@@ -500,7 +499,7 @@ class AscendConstraintBackend:
     def _invoke(
         self, logits: torch.Tensor, metadata: ConstraintMetadata, root: int
     ) -> ConstraintOutput:
-        if self._op is None:
+        if self._op is None or self._rank_temperature is None:
             raise RuntimeError("Ascend constraint backend is closed")
         tables = self._root_tables[root]
         stage_vocab = self._active_stage_vocab(logits)
@@ -509,18 +508,26 @@ class AscendConstraintBackend:
         if stage_vocab is not None:
             prefix = stage_vocab.local_prefixes(prefix, metadata.current_step)
             op_tables = stage_vocab.trie_tables[root]
-        # The xllm BF16 input path on Ascend 910B can return stale values.
-        op_logits = logits.float() if logits.dtype == torch.bfloat16 else logits
-        token_ids, logprobs = self._op(
-            op_logits,
+        # xLLM replaces any slot below -3e38 with the level's first ID.
+        # A positive temperature preserves order but can overflow in either
+        # direction. Rank with bounded FP32 keys and score the original logits.
+        if logits.device.type == "npu":
+            from .ops.catalog_scoring import ranking_logits
+
+            op_logits = ranking_logits(logits)
+        else:
+            op_logits = (logits.float() * 0.5).clamp_(-2.0e38, 2.0e38)
+        args = (
             prefix.unsqueeze(1),
             *op_tables,
-            metadata.temperatures,
+            self._rank_temperature,
             metadata.current_step,
             metadata.top_k,
             self.info.table_metadata.max_prefix1_degree,
             self.info.table_metadata.max_prefix2_degree,
         )
+        token_ids, logprobs = self._op(op_logits, *args)
+        del op_logits
         if logits.device.type == "npu":
             from .ops.catalog_mask import canonical_valid_mask
 
@@ -543,16 +550,47 @@ class AscendConstraintBackend:
             mask = (
                 torch.arange(metadata.top_k, device=logits.device)[None, :] < counts[:, None]
             ).contiguous()
-        output = build_constraint_output(
-            token_ids, logprobs, mask, logits=logits, top_k=metadata.top_k
-        )
-        if stage_vocab is not None:
-            return ConstraintOutput(
-                stage_vocab.global_tokens(output.token_ids, mask, metadata.current_step),
-                output.logprobs,
-                mask,
+        build_constraint_output(token_ids, logprobs, mask, logits=logits, top_k=metadata.top_k)
+        if logits.dtype == torch.float32:
+            # Halving preserves the entire negative tail but can tie subnormals.
+            # A second ordering preserves the upper range and ties only the tail.
+            # Both sorts put the same number of upper keys first, so splice by
+            # slot without a host readback or two live vocabulary-sized buffers.
+            cutoff = -(2.0**127)
+            upper_ids, upper_scores = self._op(
+                logits.clamp(cutoff, torch.finfo(torch.float32).max), *args
             )
-        return output
+            build_constraint_output(
+                upper_ids, upper_scores, mask, logits=logits, top_k=metadata.top_k
+            )
+            safe = token_ids.long().clamp_(0, logits.shape[1] - 1)
+            token_ids = torch.where(logits.gather(1, safe) > cutoff, upper_ids, token_ids)
+        # xLLM selects legal tokens but normalizes each prefix independently.
+        # Score local IDs over the shared, unpadded window before global remapping.
+        window = logits
+        if stage_vocab is not None:
+            stage_ids = stage_vocab.stage_token_ids[metadata.current_step]
+            window = window[:, : stage_ids.numel()]
+        scorer: Callable[[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]
+        scorer = score_selected_tokens
+        if logits.device.type == "npu":
+            from .ops.catalog_scoring import (
+                MAX_WINDOW,
+                score_compact_candidates,
+                score_wide_candidates,
+            )
+
+            if window.shape[1] > MAX_WINDOW and window.stride(1) == 1:
+                scorer = score_wide_candidates
+            elif stage_vocab is not None and 0 < window.shape[1] <= MAX_WINDOW:
+                token_ids, scores = score_compact_candidates(
+                    window, token_ids, mask, metadata.temperatures, stage_ids
+                )
+                return ConstraintOutput(token_ids, scores, mask)
+        scores = scorer(window, token_ids, mask, metadata.temperatures)
+        if stage_vocab is not None:
+            token_ids = stage_vocab.global_tokens(token_ids, mask, metadata.current_step)
+        return ConstraintOutput(token_ids, scores, mask)
 
     def _select_rows(
         self, logits: torch.Tensor, metadata: ConstraintMetadata, roots: tuple[int, ...]
@@ -651,6 +689,7 @@ class AscendConstraintBackend:
             self._stage_projection.close()
             self._stage_projection = None
         self._root_tables = ()
+        self._rank_temperature = None
         self._build_stage_vocab = None
         self._stage_vocab = None
         self._op = None

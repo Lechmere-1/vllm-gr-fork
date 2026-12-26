@@ -5,7 +5,7 @@
 import torch
 from vllm.triton_utils import tl, triton
 
-from .qkv_kernel import _vector_cores
+from vllm_gr.platforms.npu.soc import get_vector_core_count
 
 
 @triton.jit
@@ -47,7 +47,7 @@ def reorder_first_slot(storage: torch.Tensor, prefix: torch.Tensor) -> None:
     """Use the request-local cumulative counts from beam_search_group."""
     batch = storage.shape[2]
     planes = 2 * storage.shape[1]
-    cores = min(_vector_cores(storage.get_device()), planes * 8)
+    cores = min(get_vector_core_count(storage.get_device()), planes * 8)
     parents = torch.empty_like(prefix)
     _expand_groups[(batch * 8, 1, 1)](prefix, parents)
     _gather_first_slot[(cores, 1, 1)](storage.view(torch.int32), parents, batch, planes, cores)

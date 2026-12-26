@@ -49,6 +49,17 @@ class BeamState:
             self.valid_mask[:, :result_width],
         )
 
+    def pack(self, *, include_parents: bool, include_scores: bool) -> torch.Tensor:
+        """Pack terminal IDs and FP32 score bits into one exact integer payload."""
+        fields = [self.sequences.to(torch.int32)]
+        if include_parents:
+            assert self.parent_history is not None
+            fields.append(self.parent_history.to(torch.int32))
+        if include_scores:
+            fields.append(self.scores.view(torch.int32).unsqueeze(-1))
+        fields.append(self.valid_mask.to(torch.int32).unsqueeze(-1))
+        return torch.cat(fields, dim=-1)
+
 
 def advance_beams(
     previous: BeamState | None,
@@ -191,7 +202,7 @@ class PackedSuffixKV:
         """Specialize only the identity request layout owned by FULL graphs."""
         from vllm import envs
 
-        from .runtime import is_a2_soc
+        from .soc import is_a2_soc
 
         self.first_slot_layout = (
             not envs.VLLM_ENABLE_V1_MULTIPROCESSING

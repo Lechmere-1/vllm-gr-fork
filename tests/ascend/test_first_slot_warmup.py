@@ -30,7 +30,7 @@ def device(monkeypatch: pytest.MonkeyPatch) -> torch.device:
     pytest.importorskip("torch_npu")
     from vllm import envs
 
-    from vllm_gr.platforms.npu.runtime import is_a2_soc
+    from vllm_gr.platforms.npu.soc import is_a2_soc
 
     if not torch.npu.is_available() or not is_a2_soc(torch.npu.get_soc_version()):
         pytest.skip("Requires an Ascend A2 NPU")
