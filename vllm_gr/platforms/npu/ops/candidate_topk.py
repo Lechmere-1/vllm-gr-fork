@@ -39,20 +39,32 @@ def _mask_raw(
 @triton.jit
 def _scale(raw, max_raw, temp):
     temp = tl.where(temp == 0, 1.0, temp)
-    large = tl.maximum(temp, 1.0)
-    small = tl.minimum(temp, 1.0)
     max_raw = tl.where((max_raw == max_raw) & (tl.abs(max_raw) < float("inf")), max_raw, 0.0)
-    centered = raw / large - max_raw / large
-    return tl.where(centered == 0, 0.0, centered / small)
+    # Match center_and_scale for both the tiled denominator and selected logits.
+    factor = tl.where(temp > 1.0, 0.5, 1.0)
+    centered = raw * factor - max_raw * factor
+    return tl.where(centered == 0, 0.0, centered / (temp * factor))
 
 
 @triton.jit
+def _restore_finite_scores(score, raw, peak, temp):
+    # Match the FP32 overflow midpoint in constraints.scoring. Only selected
+    # values need correction since exp(-FLT_MAX) and exp(-inf) are both zero.
+    limit = temp * (2.0**127)
+    a, b = peak * 0.5, raw * -0.5
+    remainder = (limit - tl.maximum(a, b)) - tl.minimum(a, b)
+    recover = (score == -float("inf")) & (remainder > limit * (2.0**-25))
+    return tl.where(recover, -3.4028234663852886e38, score)
+
+
+# Trie groups change the row count and, for small groups, the launch grid.
+@triton.jit(do_not_specialize=["ROWS", "CORES"])
 def _normalizer_sum(
     logits,
     temperatures,
     selected_values,
     sums,
-    ROWS: tl.constexpr,
+    ROWS,
     VOCAB: tl.constexpr,
     STRIDE_R: tl.constexpr,
     STRIDE_V: tl.constexpr,
@@ -60,7 +72,8 @@ def _normalizer_sum(
     CANDIDATES: tl.constexpr,
     TILES: tl.constexpr,
     BLOCK: tl.constexpr,
-    CORES: tl.constexpr,
+    CORES,
+    IGNORE_NONFINITE: tl.constexpr = True,
 ):
     pid = tl.program_id(0)
     local = tl.arange(0, BLOCK)
@@ -68,10 +81,14 @@ def _normalizer_sum(
         row = task // TILES
         tile = task % TILES
         col = tile * BLOCK + local
-        raw = tl.load(
-            logits + row * STRIDE_R + col * STRIDE_V, mask=col < VOCAB, other=-float("inf")
-        ).to(tl.float32)
-        raw = tl.where((raw == raw) & (tl.abs(raw) < float("inf")), raw, -float("inf"))
+        base = row.to(tl.int64) * STRIDE_R
+        raw = tl.load(logits + base + col * STRIDE_V, mask=col < VOCAB, other=-float("inf")).to(
+            tl.float32
+        )
+        # Unconstrained selection drops non-finite values. A poisoned
+        # constraint window must instead propagate the beam error signal.
+        if IGNORE_NONFINITE:
+            raw = tl.where((raw == raw) & (tl.abs(raw) < float("inf")), raw, -float("inf"))
         temp = tl.load(temperatures + row * TEMP_STRIDE).to(tl.float32)
         max_raw = tl.load(selected_values + row * CANDIDATES)
         scaled = _scale(raw, max_raw, temp)
@@ -120,7 +137,7 @@ def _finalize(
         local_indices + (row * TILES + tile) * BLOCK + local_rank, mask=k < COUNT, other=0
     ).to(tl.int32)
     ids = ids + tile * BLOCK
-    scored = _scale(raw, max_raw, temp)
+    scored = _restore_finite_scores(_scale(raw, max_raw, temp), raw, max_raw, temp)
     valid = (k < COUNT) & (scored == scored) & (tl.abs(scored) < float("inf"))
     prob = tl.where(valid, scored - normalizer, -float("inf"))
     ids = tl.where(valid, ids, 0)

@@ -17,12 +17,13 @@ from vllm_gr.platforms.npu.beam_state import BeamState, advance_beams
 @pytest.mark.cpu_test  # type: ignore[misc]
 def test_fourth_token_scores_include_unselected_legal_siblings() -> None:
     catalog = SIDReference([[(1, 2, 3, token) for token in (6, 0, 4, 6)]], depth=4, vocab_size=8)
-    logits = torch.full((2, 8), 100.0)
+    logits = torch.zeros(2, 8)
+    logits[0, 1] = 4.0  # Illegal for this prefix, but still in the window.
     logits[0, [0, 4, 6]] = torch.tensor([0.0, 0.0, 2.0])
     out = catalog.select(logits, torch.tensor([2.0]), (0, 0), [(1, 2, 3), (1, 2, 7)], 2)
     assert out.token_ids[0].tolist() == [6, 0]
     assert out.valid_mask.tolist() == [[True, True], [False, False]]
-    expected = torch.tensor([1.0, 0.0]) - math.log(math.e + 2)
+    expected = torch.tensor([1.0, 0.0]) - math.log(math.exp(2) + math.e + 6)
     torch.testing.assert_close(out.logprobs[0], expected)
     assert torch.isneginf(out.logprobs[1]).all()
 
@@ -89,10 +90,16 @@ def test_fixed_depth_beam_survivors(batch: int, depth: int, target: str) -> None
             if state is None
             else [tuple(row) for row in state.sequences.reshape(rows, step).tolist()]
         )
+        # Give each live parent unit probability mass on its legal children
+        # to keep the ancestry test's prescribed branch probabilities.
+        row_roots = [root for root in roots for _ in range(input_width)]
+        logits = torch.full((rows, 12), -torch.inf)
+        for row, key in enumerate(zip(row_roots, prefixes, strict=True)):
+            logits[row, list(catalog.children.get(key, ()))] = 0
         candidates = catalog.select(
-            torch.zeros(rows, 12),
+            logits,
             torch.ones(1),
-            [root for root in roots for _ in range(input_width)],
+            row_roots,
             prefixes,
             prefill_k if step == 0 else decode_k,
         )

@@ -40,6 +40,7 @@ pytestmark = [
 
 BEAM_WIDTH = 128
 OFFLINE_PROMPTS = 100
+BENCHMARK_HOST = "127.0.0.1"
 ENDPOINT = "/v1/completions"
 BENCHMARK_MODULE = "benchmarks.open_one_rec"
 BASELINE_PATH = get_baseline_path("onerec_video_benchmark.json")
@@ -126,6 +127,8 @@ def server_command(model: str, port: int, gr_overrides: dict[str, Any]) -> list[
         json.dumps(gr_overrides),
         "--async-scheduling",
         "--no-enable-chunked-prefill",
+        "--host",
+        BENCHMARK_HOST,
         "--port",
         str(port),
         "--seed",
@@ -145,7 +148,7 @@ def wait_for_server(server: subprocess.Popen[bytes], port: int, timeout: int) ->
     deadline = time.monotonic() + timeout
     while (remaining := deadline - time.monotonic()) > 0:
         assert server.poll() is None, f"OneRec server exited with code {server.returncode}"
-        connection = HTTPConnection("127.0.0.1", port, timeout=min(2, remaining))
+        connection = HTTPConnection(BENCHMARK_HOST, port, timeout=min(2, remaining))
         try:
             connection.request("GET", "/v1/models")
             if connection.getresponse().status == 200:
@@ -309,6 +312,8 @@ def test_onerec_video_benchmark() -> None:
         "openai",
         "--endpoint",
         ENDPOINT,
+        "--host",
+        BENCHMARK_HOST,
         "--port",
         str(port),
         "--max-concurrency",

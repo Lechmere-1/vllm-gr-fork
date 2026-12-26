@@ -65,6 +65,7 @@ def boot(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Any:
         free: int = 900 * MIB,
         prefill: bool = True,
         block_size: int = 128,
+        constrained: bool = False,
     ) -> Any:
         config = VllmConfig(
             device_config=DeviceConfig(device="cpu"),
@@ -97,7 +98,12 @@ def boot(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Any:
         spec = AttentionSpec(
             block_size=block_size, num_kv_heads=1, head_size=128, dtype=torch.float16
         )
-        runner = Mock(vllm_config=config, device=torch.device("cpu"), kv_cache=None)
+        runner = Mock(
+            vllm_config=config,
+            device=torch.device("cpu"),
+            kv_cache=None,
+            constraint_backend=Mock() if constrained else None,
+        )
         runner.get_kv_cache_layer_configs.return_value = {
             "layer": FullAttentionManager.layer_config(spec)
         }
@@ -142,6 +148,84 @@ def test_completed_plan_reuses_final_budget(boot: Any, tmp_path: Path) -> None:
         warm.vllm_config.additional_config[ASCEND_KV_PLAN_KEY]["graph"]
         == graph.startup_plan_factors()
     )
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("constrained", "legacy_policy"),
+    [
+        (False, None),
+        (True, None),
+        (True, "shared_window_fp32_v1"),
+        (True, "shared_window_tiled_v2"),
+        (True, "shared_window_all_stages_v3"),
+        (True, "shared_window_all_stages_v4"),
+        (True, "shared_window_max_k_v5"),
+        (True, "shared_window_projection_v6"),
+        (True, "shared_window_full_head_v7"),
+        (True, "shared_window_prefill_v8"),
+        (True, "shared_window_prefill_v9"),
+        (True, "shared_window_routing_v10"),
+        (True, "shared_window_routing_v11"),
+        (True, "shared_window_terminal_v12"),
+    ],
+    ids=[
+        "unconstrained",
+        "prefix-only",
+        "dense",
+        "first-stage-only",
+        "single-root",
+        "scalar-k",
+        "padded-only",
+        "no-full-head",
+        "decode-sized-prefill",
+        "prefill-sized-decode",
+        "single-route",
+        "selection-without-sort",
+        "sort-without-terminal-selection",
+        "terminal-without-packing",
+    ],
+)
+def test_shared_window_scorer_only_invalidates_constrained_plans(
+    boot: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    constrained: bool,
+    legacy_policy: str | None,
+) -> None:
+    legacy = boot(constrained=constrained)
+    old_budget = legacy.determine_available_memory()
+    # Persist a budget from an earlier scoring or profiling policy.
+    factors = legacy.vllm_config.additional_config[ASCEND_KV_PLAN_KEY]
+    if legacy_policy is None:
+        factors.pop("constraint_scorer_memory_policy", None)
+    else:
+        factors["constraint_scorer_memory_policy"] = legacy_policy
+    legacy.compile_or_warm_up_model()
+    (legacy_plan,) = tmp_path.glob("startup_plan/*.json")
+    assert json.loads(legacy_plan.read_text())["kv_cache_memory_bytes"] == old_budget
+
+    profile = Mock(return_value=164 * MIB)
+    monkeypatch.setattr(worker, "profile_non_kv_memory", profile)
+    current = boot(constrained=constrained)
+    budget = current.determine_available_memory()
+    current_factors = current.vllm_config.additional_config[ASCEND_KV_PLAN_KEY]
+    if not constrained:
+        assert "constraint_scorer_memory_policy" not in current_factors
+        assert budget == old_budget
+        profile.assert_not_called()
+        return
+
+    assert current_factors["constraint_scorer_memory_policy"] == "shared_window_packing_v13"
+    assert budget == old_budget - 64 * MIB
+    profile.assert_called_once()
+    current.compile_or_warm_up_model()
+    assert len(list(tmp_path.glob("startup_plan/*.json"))) == 2
+
+    profile.reset_mock()
+    warm = boot(constrained=True)
+    assert warm.determine_available_memory() == budget
+    warm.model_runner.profile_run.assert_called_once()
+    profile.assert_not_called()
 
 
 @pytest.mark.parametrize("version", [6, 7])  # type: ignore[misc]
