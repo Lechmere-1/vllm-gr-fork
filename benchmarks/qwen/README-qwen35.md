@@ -266,3 +266,21 @@ A new history can require two additional Prefills. Reusing the same
 history and version can avoid them. Cross-shape reads may add unpacking
 latency. Compare population cost, read latency and resident bytes separately
 when deciding whether to enable this option.
+
+### OneLA for Beam Decode on Ascend
+
+Set `GR_QWEN3_5_ONELA=1` before creating the engine to share the GDN
+recurrent matrix across Beams. The default is off. Start with one
+Qwen3.5-0.8B Dense BF16 request on one NPU, three SID tokens, fixed
+Beam width 128 and 128 candidates per parent. Keep XAttention and
+native prefix caching off.
+
+After Prefill, the first Decode records each Beam's normalized key,
+update vector and log decay. The second Decode follows the selected
+parent and reconstructs its state inside the kernel. The last step
+does not write back a recurrent matrix.
+
+OneLA works with a full Prefill or with the user history option above.
+A history hit restores the saved prefix first. Decode shares the state
+after processing the current suffix. Beam updates live only for this
+request and leave the saved user history unchanged.

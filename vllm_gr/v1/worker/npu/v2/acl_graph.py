@@ -211,6 +211,7 @@ class StageGraph:
     graph: Any = None
     output: torch.Tensor | None = None
     pool: Any = None
+    onela: bool = False
 
 
 @dataclass(frozen=True)
@@ -269,6 +270,7 @@ class AscendGraphManager:
         self.stage_key: StageKey | None = None
         self.last_stage = -1
         self.stage_replays: dict[int, int] = {}
+        self.onela_replays: dict[int, int] = {}
         # A dependent Decode graph reads addresses produced by its predecessors.
         # Never reserve a paged suffix bank or dummy capture for these stages.
         if staged:
@@ -1049,6 +1051,8 @@ class AscendGraphManager:
 
         entry, first = self._run_stage_graph(ids, positions, plan, split=split, slot=slot)
         self.last_stage = step
+        if entry.onela:
+            self.onela_replays[step] = self.onela_replays.get(step, 0) + 1
         self.stage_replays[step] = self.stage_replays.get(step, 0) + 1
         if split:
             self.split_replays += 1
@@ -1086,6 +1090,7 @@ class AscendGraphManager:
                     entry.graph.prepare(plan.state)
                 self._capture(entry, plan)
                 entry.history = entry.graph.snapshot(plan.state) if split else plan.state.snapshot()
+                entry.onela = step > 0 and getattr(plan.state, "onela_active", False)
         entry = stages[step]
         if entry.parents is not None:
             if plan.parents is None or plan.parents.shape != entry.parents.shape:
@@ -1304,6 +1309,7 @@ class AscendGraphManager:
                 "stage_deferrals": self.stage_deferrals,
                 "stage_evictions": self.stage_evictions,
                 "stage_replays": dict(self.stage_replays),
+                "onela_replays": dict(self.onela_replays),
                 "stage_decode_mode": self.stage_key[-1] if self.stage_key else None,
                 "stage_startup_lengths": len(self._startup_routes),
                 "stage_startup_seconds": self._startup_seconds,

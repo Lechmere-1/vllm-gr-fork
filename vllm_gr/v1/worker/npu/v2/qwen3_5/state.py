@@ -29,6 +29,8 @@ from .user_cache import (
 from .weights import GDNWeights
 
 if TYPE_CHECKING:
+    from vllm_gr.ops.npu.qwen35_onela import Transition
+
     from .decoder import BeamDecoder
 
 
@@ -48,7 +50,14 @@ class HybridState:
         self.mask = None
         self.prefix_kv: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
         self.suffix_kv: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
-        self.gdn: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+        self.gdn: dict[str, tuple[torch.Tensor, torch.Tensor | Transition]] = {}
+        self.onela_enabled = (
+            os.getenv("GR_QWEN3_5_ONELA") == "1"
+            and self.layout == DENSE_08
+            and tp is None
+            and getattr(getattr(config, "model_config", None), "dtype", None) == torch.bfloat16
+        )
+        self.onela_active = False
         self.prefill_tokens: int | None = None
         self.parents: torch.Tensor | None = None
         self.seen: set[str] = set()
@@ -102,6 +111,8 @@ class HybridState:
             if length != self.prefill_tokens or self.parents is None:
                 raise RuntimeError("Decode requires matching Prefill and parent indices")
             self.total_rows = view.input_width
+        # Keep the graph's execution mode fixed across all layers and both Decode steps.
+        self.onela_active = self.onela_enabled and not self.xattention and view.beam_width == 128
         self.use_xattention = not self.prefill and self.xattention
         self.seen.clear()
         self._configure_rows()
@@ -371,6 +382,8 @@ class HybridState:
                 ids = ids.narrow(0, self.start, self.rows)
             # Decode reuses Prefill addresses, so key all stages by the Decode mode.
             mode = "xattention" if self.xattention else "reference"
+            if self.onela_active:
+                mode = "onela"
             adaptive = self.layout == DENSE_08 and self.tp is None and not self.xattention
             bucket = (
                 adaptive

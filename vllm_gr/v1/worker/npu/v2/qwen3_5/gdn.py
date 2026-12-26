@@ -121,6 +121,11 @@ def forward(self, st, hidden_states, output=None):
     elif st.prefill:
         conv = hidden_states.new_zeros((1, 3, layout.conv_dim))
         state = hidden_states.new_zeros((1, layout.v_heads, 128, 128), dtype=self.kv_cache[1].dtype)
+    elif st.onela_active:
+        # Convolution updates a private window in place. The prompt matrix
+        # and D1 transition remain read-only even with repeated parents.
+        window, state = st.gdn[name]
+        conv = select_parents(window, st.all_parents)
     else:
         conv, state = _decode_history(st, name)
     if st.prefill:
@@ -182,6 +187,19 @@ def forward(self, st, hidden_states, output=None):
         if st.capture_length:
             _checkpoint(st, name, qkv, q, k, v, g, beta, state)
         state = h.transpose(-1, -2).contiguous().to(state.dtype)
+    elif st.onela_active:
+        from vllm_gr.ops.npu.qwen35_onela import delta_decode
+
+        o, state = delta_decode(
+            l2norm_fwd(q).squeeze(0),
+            l2norm_fwd(k).squeeze(0),
+            v.squeeze(0),
+            g.squeeze(0),
+            beta.squeeze(0),
+            state,
+            st.all_parents,
+            step=st.step,
+        )
     else:
         o = recurrent_gated_delta_rule(
             l2norm_fwd(q).squeeze(0),
