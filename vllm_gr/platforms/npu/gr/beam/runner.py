@@ -39,6 +39,7 @@ from vllm_gr.v1.beam.dispatch import (
 from vllm_gr.v1.beam.execution_batch import BeamBatchExecutionView
 from vllm_gr.v1.worker.model_runner_contracts import UserKVGraphReplayRejected
 
+from .base import BeamStageState, BeamStep
 from .candidates import select_sid_stage_candidates, select_unconstrained_candidates
 from .projection import StageProjection, StageVocabulary
 
@@ -162,6 +163,7 @@ class AscendBeamExecution:
             raise ValueError(
                 "sid_token_ids must be provided exactly when gr.sid_stage_vocab is enabled"
             )
+        self.history: BeamStageState | None = None
         self.runner = runner
         self.output_handler = output_handler
         self.gr_config = gr_config
@@ -347,6 +349,8 @@ class AscendBeamExecution:
 
     def suffix_memory_bytes(self):
         """Budget the reachable simultaneous suffix buffers."""
+        if getattr(self.runner, "model_spec", None) is not None:
+            return 0
         steps = self._suffix_history_steps(startup=True)
 
         def gathered(batch, width, history):
@@ -357,6 +361,8 @@ class AscendBeamExecution:
 
     def suffix_memory_budget(self) -> SuffixMemoryBudget:
         """Pin live suffix buffers while reserving the next session's peak."""
+        if getattr(self.runner, "model_spec", None) is not None:
+            return SuffixMemoryBudget(None, None, {}, 0)
         bank, scratch = self.suffix, self._suffix_scratch
         live = scratch.nbytes if scratch is not None else 0
         graph = getattr(self.runner, "graph_manager", None)
@@ -406,6 +412,9 @@ class AscendBeamExecution:
                     self._active_version, self._active_backend = self.constraint_backend.acquire()
                 self.trie_ids = tuple(item.trie_id for item in metadata.session_init.items)
                 self._prepare_session_inputs(metadata, view)
+            if getattr(self.runner, "model_spec", None) is not None:
+                logits, use_xllm = self._hybrid_logits(frame, metadata, view), False
+            elif metadata.kind is GRStageKind.PREFILL:
                 plan = metadata.user_kv_plan
                 result = self.runner.execute_step(
                     frame,
@@ -435,6 +444,23 @@ class AscendBeamExecution:
         except BaseException:
             self._failed = True
             raise
+
+    def _hybrid_logits(self, frame, metadata, view):
+        from ..qwen3_5.execution import execute_hybrid_step
+
+        decode_inputs = None
+        if metadata.kind is GRStageKind.DECODE:
+            if self.beams is None or self.beams.width != view.input_width:
+                raise RuntimeError("GR Decode has no matching previous device state")
+            assert metadata.decode_step is not None
+            decode_inputs = (
+                self.beams.latest_token_ids.reshape(-1).contiguous(),
+                self._decode_positions[metadata.decode_step],
+            )
+        step = BeamStep(metadata, view, self._active_backend is not None, decode_inputs)
+        return execute_hybrid_step(
+            self.runner, frame, step, logits_projection=self._projection(metadata.stage_index)
+        )
 
     def _prepare_session_inputs(self, metadata, view):
         params = metadata.beam_params
@@ -672,7 +698,9 @@ class AscendBeamExecution:
         output = self.output_handler.logical_output(view.request_ids)
         if metadata.is_last_stage:
             return self._terminal(metadata, view, output)
-        if metadata.kind is GRStageKind.DECODE:
+        if self.history is not None:
+            self.history.set_parents(self.beams.latest_token_ids, decision.parent_indices)
+        elif metadata.kind is GRStageKind.DECODE:
             assert metadata.decode_step is not None
             self._reorder_suffix(view, decision, metadata.decode_step)
         return self.output_handler.attach_stage_receipt(output, metadata)
@@ -748,7 +776,12 @@ class AscendBeamExecution:
         if self._terminal_pending is not output:
             raise RuntimeError("GR terminal output no longer owns its session")
         try:
-            self._release_after_fence()
+            terminal = output.completed_terminal
+            self._release_after_fence(
+                publish_history=(
+                    terminal is not None and terminal.failure is None and not output.discard_history
+                )
+            )
         finally:
             self._terminal_pending = None
 
@@ -757,12 +790,13 @@ class AscendBeamExecution:
         # constraint-version resources. A failed fence never reports release.
         terminal = self._terminal_pending
         if terminal is not None:
+            terminal.discard_history = True
             terminal.get_output()
             return
         self.runner.synchronize()
         self._release_after_fence()
 
-    def _release_after_fence(self):
+    def _release_after_fence(self, *, publish_history=False):
         self._terminal_source = None
         for rid in self.request_ids:
             self.runner.requests.pop(rid, None)
@@ -785,7 +819,14 @@ class AscendBeamExecution:
         self._active_backend = None
         if version is not None:
             assert self.constraint_backend is not None
-            self.constraint_backend.release(version)
+            try:
+                self.constraint_backend.release(version)
+            except BaseException:
+                if self.history is not None:
+                    self.history.finish_user_history(success=False)
+                raise
+        if self.history is not None:
+            self.history.finish_user_history(success=publish_history)
 
     def retire(self, frame):
         metadata = getattr(frame, GR_RETIRE_OUTPUT_ATTR)
@@ -800,6 +841,7 @@ class AscendBeamExecution:
                     raise ValueError("Retirement does not own the active session")
                 if terminal.metadata.owner_generation != metadata.owner_generation:
                     raise ValueError("Retirement owner generation changed")
+                terminal.discard_history = True
                 terminal.get_output()
             elif self.session is not None:
                 if self.session.session_id != metadata.session_id:
@@ -822,6 +864,7 @@ class AscendBeamExecution:
     def close(self):
         if self.session is not None or self._terminal_pending is not None:
             self._release()
+        self.history = None
         self._terminal_host_buffer = None
         self._terminal_copy_stream = None
         if self.projection is not None:

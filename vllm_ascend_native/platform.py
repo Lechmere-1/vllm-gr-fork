@@ -20,6 +20,17 @@ if TYPE_CHECKING:
 WORKER_CLS = "vllm_ascend_native.worker.worker.AscendWorker"
 
 
+def managed_attention_head_size(config: VllmConfig | None) -> int | None:
+    """Only a worker integration owning the entire attention history can opt in."""
+    if config is None:
+        return None
+    # Executors may retain the native platform imported before worker startup.
+    from vllm.platforms import current_platform
+
+    resolve = getattr(current_platform, "get_managed_attention_head_size", None)
+    return resolve(config) if callable(resolve) else None
+
+
 def require_single_rank(config: ParallelConfig) -> None:
     if (
         config.tensor_parallel_size != 1
@@ -145,6 +156,12 @@ class AscendPlatform(Platform):
                 if not eager and compilation.mode == CompilationMode.VLLM_COMPILE
                 else CUDAGraphMode.NONE
             )
+
+    @classmethod
+    def update_block_size_for_backend(cls, vllm_config: VllmConfig) -> None:
+        # An adapter-owned history has no Mamba and paged KV blocks to align.
+        if managed_attention_head_size(vllm_config) is None:
+            super().update_block_size_for_backend(vllm_config)
 
     @classmethod
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
