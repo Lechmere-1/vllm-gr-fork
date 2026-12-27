@@ -88,7 +88,7 @@ def test_session_record_matches_the_unrecorded_validation_path() -> None:
         UserKVPrefillPlan("populate", 0),
         UserKVPrefillPlan("reuse", 0),
         UserKVPrefillPlan("reuse", 4),
-        UserKVPrefillPlan("populate", 4),
+        UserKVPrefillPlan("populate", 4, (1, 6, 0)),
     ],
 )
 def test_decode_stage_validates_against_the_stage_zero_record(
@@ -107,7 +107,9 @@ def test_decode_stage_validates_against_the_stage_zero_record(
         validate_dispatch_step(dispatch(replace(decode, user_kv_plan=changed)), session)
     if plan is not None:
         alternative = UserKVPrefillPlan(
-            "reuse" if plan.operation == "populate" else "populate", plan.cached_tokens
+            "reuse" if plan.operation == "populate" else "populate",
+            plan.cached_tokens,
+            (1, 6, 0) if plan.operation == "reuse" and plan.cached_tokens else None,
         )
         with pytest.raises(ValueError, match="logical Beam batch identity changed"):
             validate_dispatch_step(dispatch(replace(decode, user_kv_plan=alternative)), session)
@@ -117,6 +119,41 @@ def test_decode_stage_validates_against_the_stage_zero_record(
 def test_prefill_plan_requires_a_valid_cached_extent(cached_tokens: Any) -> None:
     with pytest.raises(ValueError, match="cached tokens"):
         UserKVPrefillPlan("populate", cached_tokens)
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "source",
+    [
+        None,
+        (0, 6, 0),
+        (-1, 6, 0),
+        (1, 3, 0),
+        (True, 6, 0),
+        (1, 6.0, 0),
+        (1, 6, -1),
+        (1, 6, True),
+        (1, 6),
+        [1, 6, 0],
+        "1:6",
+    ],
+)
+def test_repeat_source_rejects_invalid_identity(source: Any) -> None:
+    with pytest.raises(ValueError, match="repeat source"):
+        UserKVPrefillPlan("populate", 4, source)
+
+
+def test_only_repeat_populates_bind_a_source_to_the_session() -> None:
+    plan = UserKVPrefillPlan("populate", 4, (1, 6, 0))
+    first = replace(metadata(), user_kv_plan=plan)
+    session = validate_dispatch_session(dispatch(first, count=3))
+    for source in ((2, 6, 0), (1, 7, 0), (1, 6, 1)):
+        changed = replace(metadata(1), user_kv_plan=replace(plan, repeat_source=source))
+        with pytest.raises(ValueError, match="logical Beam batch identity changed"):
+            validate_dispatch(dispatch(changed), previous=first, session=session)
+    with pytest.raises(ValueError, match="repeat source"):
+        replace(plan, operation="reuse")
+    with pytest.raises(ValueError, match="repeat source"):
+        replace(plan, cached_tokens=0)
 
 
 def test_step_rejects_a_record_from_another_logical_batch() -> None:

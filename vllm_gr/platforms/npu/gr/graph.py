@@ -18,11 +18,30 @@ from .options import beam_capacity
 from .runtime import use_offline_beam_kernels
 
 
+def _repeat_deltas(budget, offset, shapes):
+    from ..repeat_delta import RepeatDeltas
+
+    pages = 0
+    if budget:
+        # Only qualified candidate pairs with a common prefix can need a
+        # correction. Single lengths reuse their original history directly.
+        full_lengths: dict[int, set[int]] = {}
+        for full, query in shapes:
+            full_lengths.setdefault(full - query, set()).add(full)
+        pages = max(
+            (prefix // 128 for prefix, sizes in full_lengths.items() if len(sizes) > 1),
+            default=0,
+        )
+    return RepeatDeltas(budget, offset, pages)
+
+
 def build_graph_manager(runner, gr, options, *, constrained=False):
     config = runner.vllm_config
     deployment = gr.deployment
     table = runtime_constraint_table(gr)
+    delta_budget = gr.user_kv.repeat_delta_budget_mib * 1024**2
     settings = GraphSettings(
+        make_repeat_deltas=lambda offset, shapes: _repeat_deltas(delta_budget, offset, shapes),
         max_batch=beam_capacity(gr, config.scheduler_config)[0],
         batch_sizes=deployment.beam_batch_sizes,
         prefill_kv_bound=deployment.prefill_kv_bound,

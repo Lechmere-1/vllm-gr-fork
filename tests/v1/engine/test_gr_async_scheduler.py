@@ -5,6 +5,8 @@
 import asyncio
 from collections import deque
 from contextlib import nullcontext
+from functools import partial
+from queue import Queue
 from types import MethodType, SimpleNamespace
 from typing import Any, cast
 from unittest.mock import Mock, call
@@ -1777,6 +1779,220 @@ def test_user_kv_cold_fallback_evicts_only_the_other_idle_history(
         warm_blocks, cached_tokens, _ = manager.get_computed_blocks(native)
         assert cached_tokens == 4
         assert [block.block_id for block in warm_blocks.blocks[0]] == original_ids
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize(
+    "outcome", ["success", "abort", "publish_failed", "rpc_failed", "over_budget"]
+)
+def test_user_kv_correction_waits_for_scheduler_acceptance(
+    outcome: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vllm.model_executor.model_loader.reload import inplace
+
+    from vllm_ascend_native.worker.model_runner import AscendModelRunner
+    from vllm_gr.platforms.npu.gr import output as gr_output
+    from vllm_gr.platforms.npu.gr.beam.runner import AscendBeamExecution
+    from vllm_gr.platforms.npu.repeat_delta import RepeatDeltas
+    from vllm_gr.v1.beam.batch_contracts import (
+        BeamBatchOutput,
+        BeamOutputSequence,
+        BeamRequestOutput,
+    )
+
+    # A 4-token populate followed by a 3-token populate crosses graph groups.
+    pool = BlockPool(num_gpu_blocks=8, enable_caching=True, hash_block_size=2)
+    history, tail = pool.get_new_blocks(2)
+    owned_blocks = (history, tail)
+    manager = SimpleNamespace(
+        block_pool=pool,
+        get_blocks=lambda _: KVCacheBlocks((owned_blocks,)),
+        max_model_len=32,
+        enable_caching=True,
+    )
+    groups = {(4, 2): 4, (3, 1): 3}
+    policy = AscendUserKVGraphPolicy(
+        {1: 3, 2: 4, 3: 3, 4: 4}, frozenset({4}), frozenset(groups), groups, delta_enabled=True
+    )
+    cache = UserKVCache(manager, UserKVConfig(True, "test", 1, 1), 2, policy)
+    ref = UserKVRef("a", "v1", 2, history_token_digest([1, 2]), "populate").to_wire()
+    original = make_batch_request(prompt_token_ids=[1, 2, 3, 4]).items[0].request
+    cold = cache.admit(original, ref, 4)
+    cache.plan_prefill(cold, 4)
+    cache.stage(cold, original.request_id, (history.block_id, tail.block_id))
+    assert cache.publish(cold)
+    cache.release(cold)
+
+    scheduler = _scheduler()
+    scheduler.block_size = scheduler.cache_config.block_size = 2
+    scheduler.kv_cache_manager = manager
+    scheduler._gr_user_kv_cache = cache
+    # Keep a real LRU entry that the proposed fill would have to evict.
+    store = RepeatDeltas(200, 0, 1)
+    resident = SimpleNamespace(nbytes=80, shared=0)
+    replacement = SimpleNamespace(nbytes=160, shared=0)
+    store.publish("resident", resident)
+    expected = store.status()
+    execution = AscendBeamExecution(
+        SimpleNamespace(), SimpleNamespace(beam_sid_stage_vocab=False), {}, output_handler=gr_output
+    )
+    scheduler._gr_settle_correction = Mock(side_effect=execution.settle_correction)
+    batch = make_batch_request(max_tokens=2)
+    batch.items[0].request.sampling_params.extra_args = {USER_KV_EXTRA_ARG: ref}
+    session = _add_scheduled_session(scheduler, batch)
+    sid = session.session_id
+    cache.plan_prefill(session.user_kv, 3)
+
+    def finish_requests(_ids, status):
+        finished = scheduler.requests.pop(sid)
+        pool.free_blocks(owned_blocks)
+        _sync_gr_sessions_after_native_finish(scheduler, [finished], status)
+
+    scheduler.finish_requests = finish_requests
+    sequence = BeamOutputSequence((1, 2), -1.0, (0, 0), "length", None)
+    terminal = BeamBatchResult(
+        batch.protocol_version,
+        sid,
+        BeamBatchOutput((BeamRequestOutput(0, sid, (sequence,)),)),
+        None,
+    )
+
+    def run_stages(owner):
+        request = scheduler.requests[sid]
+        request.client_index = 0
+        request.is_finished = lambda: False
+        for stage in range(2):
+            request.num_computed_tokens = request.num_prompt_tokens + stage
+            frame = _scheduler_output()
+            sent = attach_gr_stage_metadata(scheduler, frame, owner)
+            assert sent is not None
+            if owner is session:
+                assert sent.user_kv_plan is not None
+                assert sent.user_kv_plan.repeat_source == (1, 4, 0)
+            setattr(frame, GR_STAGE_OUTPUT_ATTR, {sid: sent})
+            pending = False
+            if owner is session and sent.is_last_stage:
+                entry = None if outcome == "over_budget" else replacement
+                execution.pending_fill = SimpleNamespace(store=store, key="new", entry=entry)
+                execution._terminal_pending = SimpleNamespace(metadata=sent, terminal_success=True)
+                pending = execution._complete_terminal(execution._terminal_pending)
+                if outcome == "over_budget":
+                    assert not pending
+                    execution.assert_drained()
+                    expected["bypasses"] += 1
+                else:
+                    assert pending
+                assert store.status() == expected
+            receipt = GRWorkerResult(
+                session_id=sid,
+                dispatch_id=sent.dispatch_id,
+                stage_index=stage,
+                produced_token_count=1,
+                device_state=sent.output_device_state,
+                finished=sent.is_last_stage,
+                terminal_result=terminal if sent.is_last_stage else None,
+                resources_released=sent.is_last_stage,
+                owner_generation=owner.owner_generation,
+                correction_pending=pending,
+            )
+            output = SimpleNamespace(**{GR_WORKER_RESULT_ATTR: {sid: receipt}})
+            if sent.is_last_stage and outcome == "abort":
+                # The Worker has completed its copy, but the receipt is still in flight.
+                abort_gr_session(scheduler, sid)
+                assert session.status is GRSessionStatus.ABORTED and history.ref_cnt == 2
+            if owner is session:
+                scheduler._gr_settle_correction.assert_not_called()
+            update_gr_from_output(scheduler, owner, frame, output)
+        return frame, sent, output
+
+    frame, sent, output = run_stages(session)
+    if outcome != "abort":
+        scheduler._gr_settle_correction.assert_not_called()
+        if outcome == "publish_failed":
+            cache.epoch += 1
+        result: dict[int, Any] = {}
+        if outcome == "rpc_failed":
+            from vllm_gr.v1.engine.core_proc import GREngineCoreProc
+            from vllm_gr.v1.engine.user_kv_init import _settle_correction
+
+            executor = SimpleNamespace(
+                collective_rpc=Mock(side_effect=RuntimeError("control RPC failed")),
+                check_health=Mock(),
+            )
+            scheduler._gr_settle_correction.side_effect = partial(_settle_correction, executor)
+
+            def step(owner, outputs):
+                _finalize_ready_gr_session(scheduler, outputs, owner)
+                return outputs, True
+
+            proc = object.__new__(GREngineCoreProc)
+            proc.scheduler = scheduler
+            proc.output_queue = Queue()
+            proc.post_step = Mock()
+
+            def deliver(owner, outputs):
+                proc.step_fn = partial(step, owner, outputs)
+                assert proc._process_engine_step()
+                client, delivered = proc.output_queue.get_nowait()
+                assert client == 0 and proc.output_queue.empty()
+                (response,) = delivered.outputs
+                assert response.kv_transfer_params["gr_batch_result"] == terminal
+
+            deliver(session, result)
+            executor.check_health.assert_called_once_with()
+            assert scheduler._gr_owner is None and sid not in scheduler._gr_v1_sessions
+            # No intervening Beam request to discard the undelivered acknowledgement.
+            native_reload = Mock()
+            monkeypatch.setattr(inplace, "reload_weights", native_reload)
+            runner = SimpleNamespace(
+                _weights_valid=True,
+                _startup_repeat_routes=None,
+                beam_execution=execution,
+                graph_manager=None,
+                model=object(),
+                vllm_config=object(),
+                requests={},
+                synchronize=Mock(),
+                capture_startup_graphs=Mock(),
+            )
+            assert execution._unconfirmed is not None
+            AscendModelRunner.reload_weights(cast(Any, runner))
+            native_reload.assert_called_once()
+            assert runner._weights_valid and execution._unconfirmed is None
+            # Even a late success for this exact dispatch cannot publish stale data.
+            execution.settle_correction(sid, session.owner_generation, sent.dispatch_id, True)
+            execution.assert_drained()
+            assert (history.ref_cnt, tail.ref_cnt) == (1, 0)
+
+            # Reuse the same request ID with a new owner and fresh native blocks.
+            owned_blocks = tuple(pool.get_new_blocks(2))
+            scheduler.requests[sid] = _scheduler().requests[sid]
+            following = _add_scheduled_session(scheduler, make_batch_request(max_tokens=2))
+            assert following.owner_generation > session.owner_generation
+            run_stages(following)
+            deliver(following, {})
+            assert following.resource_status is GRResourceStatus.CLOSED
+            assert all(block.ref_cnt == 0 for block in owned_blocks)
+        else:
+            _finalize_ready_gr_session(scheduler, result, session)
+        failure = result[0].outputs[0].kv_transfer_params["gr_batch_result"].failure
+        assert (failure is not None) == (outcome == "publish_failed")
+
+    # Replaying a late receipt must never commit twice or undo an abort.
+    update_gr_from_output(scheduler, session, frame, output)
+    if outcome == "over_budget":
+        scheduler._gr_settle_correction.assert_not_called()
+    else:
+        scheduler._gr_settle_correction.assert_called_once_with(
+            sid, session.owner_generation, sent.dispatch_id, outcome in ("success", "rpc_failed")
+        )
+    if outcome == "success":
+        assert store.entries == {"new": replacement}
+        assert (store.fills, store.evictions, store.nbytes) == (2, 1, 160)
+    else:
+        assert store.status() == expected and store.entries == {"resident": resident}
+    assert session.resource_status is GRResourceStatus.CLOSED
+    assert (history.ref_cnt, tail.ref_cnt) == (1, 0)
 
 
 @pytest.mark.l1

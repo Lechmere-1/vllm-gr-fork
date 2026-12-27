@@ -3,7 +3,7 @@
 """Device contracts for raw-word history corrections."""
 
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -75,9 +75,34 @@ def test_history_delta_rejects_invalid_source() -> None:
     assert encode(cache, key, 3, layer[:, 3].nbytes - 1) is None
 
 
+def test_only_deferred_device_allocation_oom_bypasses_encoding() -> None:
+    pytest.importorskip("torch_npu")
+    from vllm_gr.platforms.npu.ops.repeat_delta_kernel import _encode_tiles
+
+    layout = SimpleNamespace(
+        ids=torch.zeros(1, device="npu"), blocks=(0,), tiles_per_page=1, run=Mock()
+    )
+    lengths = torch.tensor([512], dtype=torch.int32).numpy()
+    staging = torch.empty(2, dtype=torch.int32, pin_memory=True)
+    # Older torch-npu allocators raise a plain RuntimeError for the offsets.
+    oom = RuntimeError("NPU out of memory. Tried to allocate 512 bytes")
+    with patch.object(torch, "empty", side_effect=[staging, oom]):
+        assert _encode_tiles(layout, lengths, 4096, deferred=True) is None
+    with patch.object(torch, "empty", side_effect=[staging, oom]):
+        with pytest.raises(RuntimeError, match="NPU out of memory"):
+            _encode_tiles(layout, lengths, 4096)
+    with patch.object(torch, "empty", side_effect=[staging, RuntimeError("bad device")]):
+        with pytest.raises(RuntimeError, match="bad device"):
+            _encode_tiles(layout, lengths, 4096, deferred=True)
+    layout.run.assert_not_called()
+    layout.run.side_effect = torch.OutOfMemoryError("kernel launch")
+    with pytest.raises(torch.OutOfMemoryError, match="kernel launch"):
+        _encode_tiles(layout, lengths, 4096, deferred=True)
+
+
 def test_deferred_fill_is_exact_and_published_once_after_fence() -> None:
     pytest.importorskip("torch_npu")
-    from vllm_gr.platforms.npu.repeat_delta import RepeatDeltas, _Key
+    from vllm_gr.platforms.npu.repeat_delta import RepeatDeltas, _allocation_bytes, _Key
 
     device = torch.device("npu")
     cache = SimpleNamespace(device=device, num_blocks=3, block_size=128, caches={})
@@ -88,7 +113,10 @@ def test_deferred_fill_is_exact_and_published_once_after_fence() -> None:
     key = _Key(1, 300, 400, (2, 0))
     gen = torch.Generator().manual_seed(1901)
     refs = []
+    reserved = store.activation_reserve_bytes(cache)
     fill = store.stage(cache, key)
+    staging = (fill.counts, fill.layout.ids, fill.layout.ptrs)
+    assert reserved >= store.budget + sum(_allocation_bytes(t.nbytes) for t in staging)
     for layer in cache.caches.values():
         raw = torch.randint(-100, 101, (2, 2, 128, 1, 128), dtype=torch.int16, generator=gen)
         layer[:, :3].zero_()

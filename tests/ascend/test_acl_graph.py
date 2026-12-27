@@ -694,6 +694,68 @@ def test_cached_prefill_excludes_single_request_user_kv(graph_module: Any) -> No
     assert manager.misses == 1
 
 
+def test_correction_pages_follow_cached_prefill_scratch(graph_module: Any) -> None:
+    manager = _multi_batch_graph_manager(
+        graph_module,
+        prefill=True,
+        max_rows=256,
+        prefill_token_buckets=[8, 16, 136, 144, 256],
+        npu_bsnd_capture_specs="",
+        npu_cached_prefill_specs=["2x384+105"],
+        user_kv=dict(
+            enabled=True,
+            namespace="test",
+            max_users=1,
+            max_blocks=8,
+            repeat_prefill_shapes=[[136, 8], [144, 16]],
+            repeat_delta_budget_mib=64,
+        ),
+    )
+    # BNSD needs four pages per row, exceeding the six TND scratch pages.
+    assert manager.repeat_deltas.page_offset == 8
+    assert manager.repeat_deltas.pages == 1
+    assert manager.extra_blocks == 9
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "shapes,max_blocks,pages",
+    [
+        ([[8320, 128]], 68, 0),
+        ([[1088, 64], [1152, 128], [8320, 128]], 68, 8),
+        # A second length only counts if both its captures are available.
+        ([[1088, 64], [1152, 128], [8320, 128], [8448, 256]], 68, 8),
+        ([[1088, 64], [1152, 128], [8320, 128], [8256, 64]], 68, 64),
+        # The user cache must be able to hold the entire resident prefix.
+        ([[1088, 64], [1152, 128], [8256, 64], [8320, 128]], 8, 8),
+        ([[8256, 64], [8320, 128]], 8, 0),
+        ([[8256, 64], [8320, 128]], 63, 0),
+        ([[8256, 64], [8320, 128]], 64, 64),
+    ],
+)
+def test_correction_pages_require_paired_prefixes(
+    graph_module: Any, shapes: list[list[int]], max_blocks: int, pages: int
+) -> None:
+    manager = _multi_batch_graph_manager(
+        graph_module,
+        prefill=True,
+        max_context=8704,
+        max_rows=8704,
+        prefill_token_buckets=[64, 128, 1088, 1152, 8256, 8320, 8448],
+        npu_bsnd_capture_specs="",
+        user_kv=dict(
+            enabled=True,
+            namespace="test",
+            max_users=1,
+            max_blocks=max_blocks,
+            repeat_prefill_shapes=shapes,
+            repeat_delta_budget_mib=64,
+        ),
+    )
+    assert manager.repeat_deltas.pages == pages
+    assert manager.extra_blocks == manager.repeat_deltas.page_offset + pages
+    assert manager.startup_plan_factors()["repeat_delta_budget"] == (64 << 20 if pages else 0)
+
+
 def _repeat_boundary_manager(
     graph_module: Any, *, max_context: int, max_blocks: int, **settings: Any
 ) -> Any:
@@ -710,28 +772,29 @@ def _repeat_boundary_manager(
             max_users=1,
             max_blocks=max_blocks,
             repeat_prefill_shapes=[[1088, 64], [1152, 128], [8256, 64], [8320, 128]],
+            repeat_delta_budget_mib=64,
         ),
         **settings,
     )
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
-    "dtype,table_enabled,max_context,count",
+    "dtype,table_enabled,max_context,pages",
     [
-        (torch.bfloat16, False, 8320, 3),
-        (torch.bfloat16, False, 8321, 4),
-        (torch.bfloat16, True, 8322, 3),
-        (torch.bfloat16, True, 8323, 4),
+        (torch.bfloat16, False, 8320, 8),
+        (torch.bfloat16, False, 8321, 64),
+        (torch.bfloat16, True, 8322, 8),
+        (torch.bfloat16, True, 8323, 64),
         (torch.float16, False, 8704, 0),
     ],
 )
-def test_repeat_capture_reserves_generation(
+def test_repeat_pages_and_capture_reserve_generation(
     graph_module: Any,
     tmp_path: Path,
     dtype: torch.dtype,
     table_enabled: bool,
     max_context: int,
-    count: int,
+    pages: int,
 ) -> None:
     from tests.helpers.gr_config import fixed_beam_mapping
 
@@ -744,8 +807,13 @@ def test_repeat_capture_reserves_generation(
         prefill_kv_bound=8320,
         **settings["gr"],
     )
-    expected = [(1088, 64), (1152, 128), (8256, 64), (8320, 128)]
-    assert manager.startup_plan_factors()["repeat_prefill_shapes"] == expected[:count]
+    assert manager.repeat_deltas.pages == pages
+    assert manager.extra_blocks == manager.repeat_deltas.page_offset + pages
+    # A lone usable length still has a repeat route but needs no correction.
+    expected = [(1088, 64), (1152, 128), (8256, 64)] if pages else []
+    if pages == 64:
+        expected.append((8320, 128))
+    assert manager.startup_plan_factors()["repeat_prefill_shapes"] == expected
 
 
 def test_repeat_capture_charges_only_the_uncached_query(graph_module: Any) -> None:
@@ -765,10 +833,12 @@ def test_repeat_capture_charges_only_the_uncached_query(graph_module: Any) -> No
                 max_users=1,
                 max_blocks=1,
                 repeat_prefill_shapes=[[192, 64], [384, 256]],
+                repeat_delta_budget_mib=64,
             ),
         )
         expected = [(192, 64), (384, 256)] if budget == 256 else [(192, 64)]
         assert manager.startup_plan_factors()["repeat_prefill_shapes"] == expected
+        assert manager.repeat_deltas.pages == int(budget == 256)
 
 
 @pytest.mark.parametrize("lost", [8320, 1152])  # type: ignore[misc]
@@ -782,6 +852,7 @@ def test_reload_checks_only_resident_prefixes(
     manager = _repeat_boundary_manager(graph_module, max_context=8704, max_blocks=8)
     manager.decode_shapes = ()
     runner = manager.runner
+    runner.kv_cache.device = runner.device
     runner.graph_manager = manager
     runner.capture_startup_graphs = lambda: AscendModelRunner.capture_startup_graphs(runner)
     runner._startup_repeat_routes = None

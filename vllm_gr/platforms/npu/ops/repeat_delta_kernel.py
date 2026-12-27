@@ -10,15 +10,13 @@ Offsets and payload sizes are in 16-bit words. Only tile sizes reach the host.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-
 import numpy as np
 import torch
 import triton
 import triton.language as tl
 from triton.language.extra.cann.extension import sort
 
-from ..repeat_delta import _can_index_correction, _packed_bytes
+from ..repeat_delta import Packed, _can_index_correction, _packed_bytes
 
 _T = 2048
 
@@ -125,23 +123,6 @@ def _code(
                 tl.store(dstptr, src.to(tl.int16))
 
 
-@dataclass(frozen=True)
-class Packed:
-    offsets: torch.Tensor
-    payload: torch.Tensor
-    shared: int
-
-    @property
-    def nbytes(self) -> int:
-        return _packed_bytes(self.offsets.nbytes, self.payload.nbytes)
-
-    def restore(self, cache, key, first):
-        layout = _Layout(cache, key.blocks[self.shared :], first + self.shared)
-        if layout.tiles + 1 != self.offsets.numel():
-            raise ValueError("History correction shape changed")
-        layout.run(2, self.offsets, self.payload)
-
-
 class _Layout:
     """Keep references to every storage used by this launch."""
 
@@ -173,19 +154,13 @@ class _Layout:
         )
         self.ids = torch.tensor(blocks, dtype=torch.int32, device=layer.device)
 
-    def run(self, mode, offsets, payload, *, active=None, shared=0):
+    def run(self, mode, offsets, payload, *, active_table=None, shared=0):
         ids = self.ids
         count = self.tiles
         if mode == 1:
-            count = len(active)
-            if not count:
-                return
-            table = torch.empty(
-                count + len(self.blocks) - shared, dtype=torch.int32, device="cpu", pin_memory=True
-            )
-            table.numpy()[:count] = active
-            table.numpy()[count:] = self.blocks[shared:]
-            ids = table.to(ids.device, non_blocking=True)
+            # The table ends with one block ID per non-shared page.
+            ids = active_table
+            count = ids.numel() - (len(self.blocks) - shared)
         _code[(count,)](
             self.ptrs,
             ids,
@@ -238,7 +213,8 @@ def warmup(cache, first):
     dummy = torch.empty(16, dtype=torch.int16, device=cache.device)
     layout.run(0, offsets, dummy)
     offsets.zero_()
-    layout.run(1, offsets, dummy, active=[0])
+    table = torch.tensor([0, *blocks], dtype=torch.int32, device=cache.device)
+    layout.run(1, offsets, dummy, active_table=table)
     layout.run(2, offsets, dummy)
 
 
@@ -250,7 +226,7 @@ def encode(cache, key, first, budget: int) -> Packed | None:
     return _encode_tiles(layout, sizes.cpu().numpy(), budget)
 
 
-def _encode_tiles(layout, lengths, budget):
+def _encode_tiles(layout, lengths, budget, *, deferred=False):
     device = layout.ids.device
     pages = lengths.reshape(-1, layout.tiles_per_page)
     changed = pages.any(axis=1)
@@ -263,9 +239,31 @@ def _encode_tiles(layout, lengths, budget):
     words = max(16, int(starts[-1]))
     if _packed_bytes(starts.nbytes, words * 2) > budget:
         return None
-    offsets = staging.to(device, non_blocking=True)
-    payload = torch.empty(words, dtype=torch.int16, device=device)
-    layout.run(1, offsets, payload, active=np.flatnonzero(lengths), shared=shared)
+    active = np.flatnonzero(lengths)
+    # A Trie reload can consume headroom after Prefill. Only the optional
+    # deferred allocations may bypass the fill. Keep copies and kernels outside.
+    try:
+        offsets = torch.empty(starts.size, dtype=torch.int32, device=device)
+        payload = torch.empty(words, dtype=torch.int16, device=device)
+        if active.size:
+            indices = torch.empty(
+                active.size + len(pages) - shared, dtype=torch.int32, device=device
+            )
+    except RuntimeError as exc:
+        # Some torch-npu releases report allocator OOM as a plain RuntimeError.
+        if not deferred or not (
+            isinstance(exc, torch.OutOfMemoryError)
+            or str(exc).startswith("NPU out of memory. Tried to allocate ")
+        ):
+            raise
+        return None
+    offsets.copy_(staging, non_blocking=True)
+    if active.size:
+        table = torch.empty(indices.numel(), dtype=torch.int32, device="cpu", pin_memory=True)
+        table.numpy()[: active.size] = active
+        table.numpy()[active.size :] = layout.blocks[shared:]
+        indices.copy_(table, non_blocking=True)
+        layout.run(1, offsets, payload, active_table=indices, shared=shared)
     return Packed(offsets, payload, shared)
 
 
@@ -295,7 +293,7 @@ class PendingFill:
         if self.submitted:
             return
         self.ready.synchronize()
-        self.entry = _encode_tiles(self.layout, self.host.numpy(), self.budget)
+        self.entry = _encode_tiles(self.layout, self.host.numpy(), self.budget, deferred=True)
         self.submitted = True
 
     def publish(self):

@@ -656,6 +656,72 @@ def _prepare_cpu_runner(runner: Any) -> None:
     runner._mask = lambda: None
 
 
+@pytest.mark.parametrize("pages", [234, 235])  # type: ignore[misc]
+@pytest.mark.parametrize("device", ["npu", "cpu"])  # type: ignore[misc]
+def test_runner_prefill_at_correction_index_limit(
+    native: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, pages: int, device: str
+) -> None:
+    from unittest.mock import Mock
+
+    from vllm_ascend_native.graph.manager import RepeatRoute
+    from vllm_ascend_native.graph.user_kv import AscendUserKVPrefill
+    from vllm_gr.platforms.npu.repeat_delta import RepeatDeltas
+    from vllm_gr.user_kv import UserKVPrefillPlan
+
+    cached = pages * 128
+    full = cached + 1
+    request = native.Request("r", [7] * full, native.SamplingParams(max_tokens=3), None)
+    request.num_computed_tokens = cached
+    frame = native.SchedulerOutput.make_empty()
+    frame.scheduled_new_reqs = [
+        native.NewRequestData.from_request(
+            request, (list(range(pages + 1)),), request.prefill_token_ids
+        )
+    ]
+    frame.num_scheduled_tokens = {"r": 1}
+    frame.total_num_scheduled_tokens = 1
+
+    runner = native.AscendModelRunner(SimpleNamespace(), torch.device("cpu"))
+    _prepare_cpu_runner(runner)
+    layer = torch.empty((2, 2 * pages + 2, 128, 8, 128), dtype=torch.bfloat16, device="meta")
+    runner.kv_cache.caches = dict.fromkeys(range(28), layer)
+    runner.kv_cache.num_blocks = pages + 1
+    runner.kv_cache.device = SimpleNamespace(type=device)
+    store = RepeatDeltas(budget=64 << 20, page_offset=1, pages=pages)
+    stage, remember = Mock(), Mock()
+    monkeypatch.setattr(store, "stage", stage)
+    monkeypatch.setattr(store, "remember", remember)
+    runner.graph_manager = SimpleNamespace(
+        repeat_routes={(full, 1): RepeatRoute(full, 1), (full + 1, 2): RepeatRoute(full + 1, 2)},
+        repeat_deltas=store,
+    )
+    runner.beam_execution = SimpleNamespace(pending_fill=None)
+    runner._forward = Mock(return_value=torch.zeros(1, 8))
+    plan = UserKVPrefillPlan("populate", cached, (1, full + 1, 0))
+    runner.execute_step(
+        frame,
+        decode_token_ids={},
+        user_kv_prefill=AscendUserKVPrefill(
+            plan.cached_tokens, full, plan.repeat, plan.repeat_source
+        ),
+    )
+
+    runner._forward.assert_called_once()
+    tokens, _, indices, metadata = runner._forward.call_args.args
+    assert len(tokens) == full and indices == (cached,)
+    assert runner._forward.call_args.kwargs["device_logits_indices"].tolist() == [cached]
+    assert metadata.query_start_loc == (0, full)
+    assert runner._forward.call_args.kwargs["user_kv_prefill"] == AscendUserKVPrefill(
+        0, full, repeat=False
+    )
+    assert plan.repeat_source == (1, full + 1, 0)
+    assert metadata.block_table.tolist() == [list(range(pages + 2, 2 * pages + 2)) + [pages]]
+    assert stage.call_count == int(pages == 234 and device == "npu")
+    assert stage.return_value.start.call_count == stage.call_count
+    assert remember.call_count == int(pages == 234 and device == "cpu")
+    assert store.bypasses == int(pages == 235)
+
+
 def _lease_test_runner(v: Any, wrapper: Any) -> Any:
     runner = v.AscendModelRunner(SimpleNamespace(), torch.device("cpu"))
     _prepare_cpu_runner(runner)

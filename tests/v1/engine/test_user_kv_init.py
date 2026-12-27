@@ -342,3 +342,17 @@ def test_offline_reload_clears_managed_cache_before_writing(
         executor.collective_rpc.assert_called_with(
             "reload_weights", None, (), {"weights_path": "B"}
         )
+
+
+@pytest.mark.parametrize("failed", [True, False])
+def test_correction_rpc_propagates_executor_failure(failed: bool) -> None:
+    from vllm_gr.v1.engine.user_kv_init import _settle_correction
+
+    executor = SimpleNamespace(
+        is_failed=failed,
+        collective_rpc=Mock(side_effect=RuntimeError("executor failed")),
+        check_health=Mock(side_effect=RuntimeError("health check failed")),
+    )
+    with pytest.raises(RuntimeError, match="executor failed" if failed else "health check failed"):
+        _settle_correction(executor, "batch", 2, 3, True)
+    assert executor.check_health.call_count == int(not failed)

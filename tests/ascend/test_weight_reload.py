@@ -16,7 +16,7 @@ pytestmark = [pytest.mark.l1, pytest.mark.cpu_test]
 def _runner(events: list[str], beam: bool = True) -> SimpleNamespace:
     beam_execution = (
         SimpleNamespace(
-            assert_drained=lambda: events.append("drain"),
+            prepare_weight_reload=lambda: events.append("drain"),
             refresh_projection_weights=lambda: events.append("refresh"),
         )
         if beam
@@ -78,7 +78,11 @@ def test_reload_requalifies_duplicate_prefill_before_serving(
     events: list[str] = []
     runner = _runner(events)
     shapes = {(1152, 128): 1152}
-    runner.graph_manager = SimpleNamespace(repeat_groups=shapes, close=shapes.clear)
+    runner.graph_manager = SimpleNamespace(
+        repeat_groups=shapes,
+        repeat_deltas=SimpleNamespace(pages=0),
+        close=shapes.clear,
+    )
 
     def recapture() -> None:
         events.append("capture")
@@ -98,15 +102,19 @@ def test_reload_requalifies_duplicate_prefill_before_serving(
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
-    "before,captures,compatible",
+    "before,captures,compatible,delta_pages",
     [
-        ((1088,), ((1088, 1088),), True),
-        ((1088, 1088), ((1152, 1152),), True),
-        ((1088, 1152), ((1088, 1088),), True),
-        ((1088, 1088), ((1088, 1152),), False),
-        ((1088,), ((1088, 1088), (1088,)), True),
-        ((1088, 1152), ((1088, 1088), (1088, 1152)), True),
-        ((1088, 1088), ((1152, 1152), (1088, 1152)), False),
+        ((1088,), ((1088, 1088),), True, 0),
+        ((1088, 1088), ((1152, 1152),), True, 0),
+        ((1088, 1152), ((1088, 1088),), True, 0),
+        ((1088, 1088), ((1088, 1152),), False, 0),
+        ((1088,), ((1088, 1088), (1088,)), True, 0),
+        ((1088, 1152), ((1088, 1088), (1088, 1152)), True, 0),
+        ((1088, 1088), ((1152, 1152), (1088, 1152)), False, 0),
+        ((1088, 1088), ((1088, 1152),), True, 8),
+        ((1088, 1088), ((1152, 1152), (1088, 1152)), True, 8),
+        ((1088, 1088), ((1088,),), False, 0),
+        ((1088, 1088), ((1088,),), False, 8),
     ],
     ids=[
         "add-shape",
@@ -116,6 +124,10 @@ def test_reload_requalifies_duplicate_prefill_before_serving(
         "remove-added-shape",
         "restore-original-groups",
         "lose-startup-route-after-reanchor",
+        "split-group-with-corrections",
+        "split-after-reanchor-with-corrections",
+        "lose-startup-shape",
+        "lose-startup-shape-with-corrections",
     ],
 )
 def test_reload_preserves_repeat_prefill_routes(
@@ -123,6 +135,7 @@ def test_reload_preserves_repeat_prefill_routes(
     before: tuple[int, ...],
     captures: tuple[tuple[int, ...], ...],
     compatible: bool,
+    delta_pages: int,
 ) -> None:
     from vllm.model_executor.model_loader.reload import inplace
 
@@ -143,7 +156,11 @@ def test_reload_preserves_repeat_prefill_routes(
         after = next(remaining)
         groups.update(zip(shapes[: len(after)], after, strict=True))
 
-    runner.graph_manager = SimpleNamespace(repeat_groups=groups, close=close)
+    runner.graph_manager = SimpleNamespace(
+        repeat_groups=groups,
+        repeat_deltas=SimpleNamespace(pages=delta_pages),
+        close=close,
+    )
     runner.capture_startup_graphs = recapture
     monkeypatch.setattr(inplace, "reload_weights", lambda *args: events.append("reload"))
     for _ in captures[:-1]:
@@ -216,7 +233,7 @@ def test_active_beam_rejected_before_weight_invalidation(monkeypatch: pytest.Mon
         events.append("drain")
         raise RuntimeError("active Beam session")
 
-    runner.beam_execution.assert_drained = fail
+    runner.beam_execution.prepare_weight_reload = fail
     monkeypatch.setattr(inplace, "reload_weights", lambda *args: events.append("reload"))
     with pytest.raises(RuntimeError, match="active Beam session"):
         AscendModelRunner.reload_weights(runner, weights_path="checkpoint-b")

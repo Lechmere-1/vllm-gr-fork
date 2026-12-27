@@ -18,8 +18,16 @@ class BeamOutputHandler(Protocol):
     def rejected_output(self, request_ids, metadata, reason: str | None): ...
     def retire_output(self, metadata): ...
     def format_terminal(self, payload, metadata, request_ids, steps): ...
+    def terminal_succeeded(self, terminal) -> bool: ...
     def attach_stage_receipt(
-        self, output, metadata, terminal=None, *, resources_released=False, rejected=False
+        self,
+        output,
+        metadata,
+        terminal=None,
+        *,
+        resources_released=False,
+        rejected=False,
+        correction_pending=False,
     ): ...
 
 
@@ -40,6 +48,7 @@ class AscendAsyncBeamOutput(AsyncModelRunnerOutput):
         output_handler: BeamOutputHandler,
     ):
         self.owner = owner
+        self.terminal_success = False
         self._output_handler = output_handler
         self.metadata = metadata
         self.request_ids = request_ids
@@ -76,12 +85,17 @@ class AscendAsyncBeamOutput(AsyncModelRunnerOutput):
                     terminal = self._output_handler.format_terminal(
                         self._payload, self.metadata, self.request_ids, self.steps
                     )
+                    self.terminal_success = self._output_handler.terminal_succeeded(terminal)
                 finally:
                     # The copy event fences serving-stream work and D2H. Even
                     # a host conversion failure can release the device owner.
-                    self.owner._complete_terminal(self)
+                    correction_pending = self.owner._complete_terminal(self)
                 self._output = self._output_handler.attach_stage_receipt(
-                    self._model_output, self.metadata, terminal, resources_released=True
+                    self._model_output,
+                    self.metadata,
+                    terminal,
+                    resources_released=True,
+                    correction_pending=correction_pending,
                 )
                 return self._output
             except BaseException as error:

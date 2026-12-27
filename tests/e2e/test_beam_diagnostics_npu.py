@@ -222,12 +222,36 @@ def test_forward_probe_observes_real_arguments_and_restores(
     json.dumps(events, allow_nan=False)
 
 
+def _user_kv_frame(computed: int, full: int, plan: Any) -> SimpleNamespace:
+    from vllm_gr.v1.beam.dispatch import GR_STAGE_OUTPUT_ATTR
+
+    metadata = SimpleNamespace(
+        session_id="batch",
+        session_init=None,
+        owner_generation=1,
+        dispatch_id=0,
+        stage_index=0,
+        kind="prefill",
+        decode_step=None,
+        produces_output=True,
+        request_ids=("r0",),
+        num_prompt_tokens_by_request=(full,),
+        num_prompt_tokens=full,
+        beam_params=SimpleNamespace(beam_width=2, dynamic_beam_widths=None),
+        output_options=SimpleNamespace(num_return_sequences=2),
+        user_kv_plan=plan,
+    )
+    return SimpleNamespace(
+        scheduled_new_reqs=[SimpleNamespace(num_computed_tokens=computed)],
+        **{GR_STAGE_OUTPUT_ATTR: {"batch": metadata}},
+    )
+
+
 @pytest.mark.cpu_test
 @pytest.mark.l1
 @pytest.mark.parametrize("cached", [None, 0, 128])
 def test_user_kv_trace_distinguishes_native_hit_miss_and_repeat(cached: int | None) -> None:
     from vllm_gr.user_kv import UserKVPrefillPlan
-    from vllm_gr.v1.beam.dispatch import GR_STAGE_OUTPUT_ATTR
 
     # The native prefix hit and repeated populate schedule the same suffix.
     computed = 0 if cached == 0 else 128
@@ -239,37 +263,25 @@ def test_user_kv_trace_distinguishes_native_hit_miss_and_repeat(cached: int | No
         if cached == 128:
             graph.replays["repeat"] = 1  # Created on the first repeat replay.
 
-    attention = SimpleNamespace(query_start_loc=(0, query), seq_lens=(136,))
+    attention = SimpleNamespace(
+        query_start_loc=(0, query),
+        seq_lens=(136,),
+        block_table=torch.tensor([[1, 2]]),
+        slot_mapping=torch.arange(128 + computed, 128 + 136),
+    )
     runtime = SimpleNamespace(
         graph_manager=graph,
         _forward=forward,
         prepare_inputs=None,
+        kv_cache=SimpleNamespace(block_size=128),
         vllm_config=SimpleNamespace(model_config=SimpleNamespace(enforce_eager=False)),
     )
     runtime.beam_execution = SimpleNamespace(
         execute=lambda _: runtime._forward(range(query), range(computed, 136), (), attention)
     )
-    plan = None if cached is None else UserKVPrefillPlan("populate", cached)
-    metadata = SimpleNamespace(
-        session_id="batch",
-        session_init=None,
-        owner_generation=1,
-        dispatch_id=0,
-        stage_index=0,
-        kind="prefill",
-        decode_step=None,
-        produces_output=True,
-        request_ids=("r0",),
-        num_prompt_tokens_by_request=(136,),
-        num_prompt_tokens=136,
-        beam_params=SimpleNamespace(beam_width=2, dynamic_beam_widths=None),
-        output_options=SimpleNamespace(num_return_sequences=2),
-        user_kv_plan=plan,
-    )
-    frame = SimpleNamespace(
-        scheduled_new_reqs=[SimpleNamespace(num_computed_tokens=computed)],
-        **{GR_STAGE_OUTPUT_ATTR: {"batch": metadata}},
-    )
+    source = (1, 136, 0) if cached == 128 else None
+    plan = None if cached is None else UserKVPrefillPlan("populate", cached, source)
+    frame = _user_kv_frame(computed, 136, plan)
     probe = NPUV2BeamTrace(runtime, capture_user_kv=True)
     try:
         runtime.beam_execution.execute(frame)
@@ -279,6 +291,70 @@ def test_user_kv_trace_distinguishes_native_hit_miss_and_repeat(cached: int | No
     assert event["user_kv_managed"] is (cached is not None)
     assert event["user_kv_cached_tokens"] == cached
     assert event["gr_prefill_replay_delta"] == {str(query): 1}
+
+
+@pytest.mark.cpu_test
+@pytest.mark.l1
+def test_user_kv_trace_tracks_cross_group_fill_and_hit() -> None:
+    from vllm_ascend_native.worker.input_batch import EagerInputBatch
+    from vllm_gr.platforms.npu.repeat_delta import RepeatDeltas
+    from vllm_gr.user_kv import UserKVPrefillPlan
+
+    # The scheduler always requests the suffix on the original pages.
+    source = (1, 1088, 0)
+    frame = _user_kv_frame(1024, 1152, UserKVPrefillPlan("populate", 1024, source))
+    request = SimpleNamespace(req_id="r0", prefill_token_ids=tuple(range(1152)))
+    scheduled = EagerInputBatch(
+        req_ids=("r0",),
+        token_ids=request.prefill_token_ids[1024:],
+        positions=tuple(range(1024, 1152)),
+        query_start_loc=(0, 128),
+        seq_lens=(1152,),
+        block_tables=(tuple(range(1, 10)),),
+        slot_mapping=tuple(range(9 * 128, 10 * 128)),
+        logits_indices=(127,),
+    )
+    layer = torch.zeros((2, 28, 128, 1, 2), dtype=torch.bfloat16)
+    cache = SimpleNamespace(num_blocks=19, block_size=128, device=layer.device, caches={0: layer})
+    deltas = RepeatDeltas(budget=4096, page_offset=1, pages=8)
+    runtime = SimpleNamespace(
+        graph_manager=None,
+        kv_cache=cache,
+        prepare_inputs=lambda: ({}, scheduled),
+        _forward=lambda tokens, positions, indices, metadata: metadata,
+        vllm_config=SimpleNamespace(model_config=SimpleNamespace(enforce_eager=False)),
+    )
+
+    def execute(_: Any) -> Any:
+        _, original = runtime.prepare_inputs()
+        batch, _, key = deltas.prepare(cache, original, request, source, 1152, 1024)
+        metadata = SimpleNamespace(
+            query_start_loc=batch.query_start_loc,
+            seq_lens=batch.seq_lens,
+            block_table=torch.tensor(batch.block_tables),
+            slot_mapping=torch.tensor(batch.slot_mapping),
+        )
+        result = runtime._forward(batch.token_ids, batch.positions, batch.logits_indices, metadata)
+        if key is not None:
+            # A different first page forces the hit to restore private pages too.
+            layer[:, 20].view(torch.int16).fill_(1)
+            deltas.remember(cache, key)
+        return result
+
+    runtime.beam_execution = SimpleNamespace(execute=execute)
+    probe = NPUV2BeamTrace(runtime, capture_user_kv=True)
+    try:
+        forwards = [runtime.beam_execution.execute(frame) for _ in range(2)]
+    finally:
+        events = probe.finish()
+    assert deltas.fills == deltas.hits == 1
+    for event, forward, rows in zip(events, forwards, (1152, 128), strict=True):
+        attention = event["attention"]
+        assert len(attention["slot_mapping"]) == event["rows"] == rows
+        assert attention["slot_mapping"] == forward.slot_mapping.tolist()
+        assert attention["block_table"] == forward.block_table.tolist()
+        assert attention["block_table"][0][0] == 20
+    json.dumps(events, allow_nan=False)
 
 
 @pytest.mark.cpu_test

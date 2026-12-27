@@ -23,12 +23,27 @@ class UserKVPrefillPlan:
 
     operation: Literal["populate", "reuse"]
     cached_tokens: int
+    # The immutable source identity survives page recycling and resets.
+    # (history serial, original prompt length, directory epoch)
+    repeat_source: tuple[int, int, int] | None = None
 
     def __post_init__(self) -> None:
         if self.operation not in ("populate", "reuse"):
             raise ValueError("Invalid user KV operation")
         if type(self.cached_tokens) is not int or self.cached_tokens < 0:
             raise ValueError("Expected a nonnegative integer for user KV cached tokens")
+        source = self.repeat_source
+        if self.repeat != (source is not None):
+            raise ValueError("Inconsistent user KV repeat source")
+        if source is not None and (
+            type(source) is not tuple
+            or len(source) != 3
+            or any(type(value) is not int for value in source)
+            or source[0] <= 0
+            or source[1] < self.cached_tokens
+            or source[2] < 0
+        ):
+            raise ValueError("Invalid user KV repeat source")
 
     @property
     def repeat(self) -> bool:

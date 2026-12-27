@@ -49,8 +49,18 @@ def retire_output(metadata):
     return output
 
 
+def terminal_succeeded(terminal):
+    return terminal.failure is None
+
+
 def attach_stage_receipt(
-    output, metadata, terminal=None, *, resources_released=False, rejected=False
+    output,
+    metadata,
+    terminal=None,
+    *,
+    resources_released=False,
+    rejected=False,
+    correction_pending=False,
 ):
     receipt = GRWorkerResult(
         metadata.session_id,
@@ -62,6 +72,7 @@ def attach_stage_receipt(
         terminal,
         resources_released,
         metadata.owner_generation,
+        correction_pending=correction_pending,
     )
     setattr(output, GR_WORKER_RESULT_ATTR, {metadata.session_id: receipt})
     return output

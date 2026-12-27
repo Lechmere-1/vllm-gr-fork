@@ -24,12 +24,15 @@ class AscendUserKVGraphPolicy:
 
     # (full, query) -> representative full length for this exact cached prefix.
     repeat_groups: Mapping[tuple[int, int], int] = field(default_factory=dict)
+    delta_enabled: bool = False
 
     def supports_repeat_prefill(self, prompt_length: int, query: int, source_length: int) -> bool:
         target = (prompt_length, query)
         if target not in self.repeat_shapes or self.prefill_bounds.get(query, 0) < prompt_length:
             return False
-        return supports_repeat_source(self.repeat_groups, prompt_length, query, source_length)
+        return supports_repeat_source(
+            self.repeat_groups, prompt_length, query, source_length, self.delta_enabled
+        )
 
     def validate_decode_width(self, width: int) -> None:
         if width not in self.decode_widths:
@@ -99,4 +102,7 @@ def load_ascend_user_kv_graph_policy(executor: Executor) -> AscendUserKVGraphPol
         for (p, q), anchor in groups.items()
     ):
         raise ValueError(invalid_report)
-    return AscendUserKVGraphPolicy(bounds, widths, repeat_shapes, groups)
+    delta_enabled = stats.get("user_kv_delta_enabled", False)
+    if type(delta_enabled) is not bool:
+        raise ValueError(invalid_report)
+    return AscendUserKVGraphPolicy(bounds, widths, repeat_shapes, groups, delta_enabled)

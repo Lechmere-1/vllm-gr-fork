@@ -33,6 +33,14 @@ def _packed_bytes(offsets: int, payload: int) -> int:
     return _allocation_bytes(offsets) + _allocation_bytes(payload)
 
 
+def _pending_bytes(tile_bytes: int, pages: int, layers: int) -> int:
+    # PendingFill holds the int32 counts, page IDs and layer pointers from
+    # before Prefill through Beam selection. Its host copy uses pinned CPU RAM.
+    return (
+        _allocation_bytes(tile_bytes) + _allocation_bytes(pages * 4) + _allocation_bytes(layers * 8)
+    )
+
+
 def _can_index_correction(cache, blocks, first, *, scratch=False) -> bool:
     """Reject invalid pages even when the codec cannot index this history."""
     layer = next(iter(cache.caches.values()))
@@ -91,11 +99,38 @@ class _Delta:
     parts: tuple[_Words, ...]
     nbytes: int
 
+    @property
+    def storage_bytes(self) -> int:
+        return self.nbytes
+
     def restore(self, cache, key, first):
         chunks = _chunks(cache, key, first, self.shared)
         for part, (original, work) in zip(self.parts, chunks, strict=True):
             for dst, restored in zip(work, part.apply(original).unbind(), strict=True):
                 dst.copy_(restored)
+
+
+@dataclass(frozen=True)
+class Packed:
+    offsets: torch.Tensor
+    payload: torch.Tensor
+    shared: int
+
+    @property
+    def nbytes(self) -> int:
+        return _packed_bytes(self.offsets.nbytes, self.payload.nbytes)
+
+    @property
+    def storage_bytes(self) -> int:
+        return self.offsets.nbytes + self.payload.nbytes
+
+    def restore(self, cache, key, first):
+        from .ops.repeat_delta_kernel import _Layout
+
+        layout = _Layout(cache, key.blocks[self.shared :], first + self.shared)
+        if layout.tiles + 1 != self.offsets.numel():
+            raise ValueError("History correction shape changed")
+        layout.run(2, self.offsets, self.payload)
 
 
 class _Correction(Protocol):
@@ -104,6 +139,9 @@ class _Correction(Protocol):
 
     @property
     def nbytes(self) -> int: ...
+
+    @property
+    def storage_bytes(self) -> int: ...
 
     def restore(self, cache, key, first) -> None: ...
 
@@ -154,13 +192,21 @@ class RepeatDeltas:
         # latter includes a copy of the page IDs after the active tiles.
         tile_bytes = history // 1024
         staging = (
-            _allocation_bytes(tile_bytes)
+            _pending_bytes(tile_bytes, self.pages, layers)
             + _allocation_bytes(tile_bytes + self.pages * 4)
-            + _allocation_bytes(self.pages * 4)
-            + 2 * _allocation_bytes(layers * 8)
+            + _allocation_bytes(layers * 8)
             + 4096
         )
         return self.budget + min(self.budget, history) + staging
+
+    def activation_reserve_bytes(self, cache) -> int:
+        # The LRU charge includes allocator tails a split block may not use.
+        # Only live tensor bytes are guaranteed to be occupied before eviction.
+        resident = sum(entry.storage_bytes for entry in self.entries.values())
+        layer = next(iter(cache.caches.values()))
+        layers = len(cache.caches)
+        history = layer[:, : self.pages].nbytes * layers
+        return self.budget - resident + _pending_bytes(history // 1024, self.pages, layers)
 
     def precompile(self, device, layers, span):
         from .ops.repeat_delta_kernel import precompile

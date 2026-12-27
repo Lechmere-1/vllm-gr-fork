@@ -86,7 +86,17 @@ def validate_constraint_activation(runner, backends) -> None:
     # Pin credited buffers through the fence. Temporary forward, reorder and
     # terminal allocations have different lifetimes and must not be added.
     budget = runner.beam_execution.suffix_memory_budget()
+    # Keep room for cache growth and the next cross-group miss through
+    # every probe, even when the LRU is full and no fill is in flight.
+    deltas = getattr(getattr(runner, "graph_manager", None), "repeat_deltas", None)
+    reserve = None
     try:
+        if deltas is not None and deltas.pages:
+            reserve = torch.empty(
+                deltas.activation_reserve_bytes(runner.kv_cache),
+                dtype=torch.uint8,
+                device=runner.device,
+            )
         for backend in backends:
             runner.profile_constraint_prefill(backend)
             _profile_constraint_selection(runner, backend, include_full_head=False, budget=budget)
@@ -95,7 +105,7 @@ def validate_constraint_activation(runner, backends) -> None:
         runner.profile_constraint_decode(budget)
         runner.synchronize()
     finally:
-        del budget
+        del reserve, budget
 
 
 def _stage_shapes(gr, scheduler, backend, step, k):

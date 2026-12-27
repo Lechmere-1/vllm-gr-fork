@@ -477,7 +477,7 @@ def test_reload_checks_eager_prefill_before_publishing(
     runner._weights_valid = True
     runner._causal_mask = torch.empty(0)
     runner.synchronize = Mock()
-    runner.graph_manager = Mock()
+    runner.graph_manager = Mock(repeat_deltas=None)
     runner.beam_execution = SimpleNamespace(
         session=object(), gr_config=GRConfig(beam_max_width=4), suffix_memory_budget=Mock()
     )
@@ -544,7 +544,7 @@ def test_reload_checks_eager_decode_before_publishing(
     monkeypatch.setattr(warmup, "_profile_constraint_selection", Mock())
     paged = torch.full((2, 2, 128, 1, 128), 2.0, dtype=torch.bfloat16)
     runner.kv_cache = SimpleNamespace(caches={"a": paged, "b": paged}, block_size=128)
-    runner.graph_manager = Mock()
+    runner.graph_manager = Mock(repeat_deltas=None)
     live = torch.ones(8192, dtype=torch.uint8)
     runner.graph_manager.decode_bank.side_effect = lambda b, w, h: live if w == 128 else None
     shapes = {

@@ -39,6 +39,7 @@ class _History:
     ref: UserKVRef
     blocks: tuple[KVCacheBlock, ...]
     prompt_length: int
+    serial: int
 
 
 @dataclass(slots=True)
@@ -83,6 +84,8 @@ class UserKVCache:
         # of repeat qualification always means a full populate.
         self._supports_repeat = getattr(graph_policy, "supports_repeat_prefill", None)
         self.epoch = 0
+        # Page IDs can be recycled. Never rewind this counter, even on reset.
+        self._history_serial = 0
         self._entries: OrderedDict[_UserKey, _History] = OrderedDict()
         self._resident_blocks = 0
 
@@ -150,7 +153,10 @@ class UserKVCache:
         state.prompt_length = prompt_length
         state.source = source if computed else None
         state.fallback_history = fallback_history
-        state.plan = UserKVPrefillPlan(state.ref.operation, computed)
+        repeat_source = None
+        if state.source is not None and state.ref.operation == "populate":
+            repeat_source = (state.source.serial, state.source.prompt_length, self.epoch)
+        state.plan = UserKVPrefillPlan(state.ref.operation, computed, repeat_source)
         return state.plan
 
     def computed_blocks(self, state: UserKVSessionState) -> tuple[KVCacheBlocks, int, int]:
@@ -178,7 +184,8 @@ class UserKVCache:
         ):
             raise ValueError("user_kv Prefill receipt does not match the live history pages")
         self.manager.block_pool.touch(blocks)
-        state.pending = _History(state.ref, blocks, state.prompt_length)
+        self._history_serial += 1
+        state.pending = _History(state.ref, blocks, state.prompt_length, self._history_serial)
 
     @staticmethod
     def _idle(history: _History) -> bool:
@@ -264,6 +271,7 @@ class UserKVCache:
         self._release_pending(state)
         state.source = None
         state.fallback_history = None
+        state.plan = None
 
     def reset(self, reset_native: Callable[[], bool]) -> bool:
         """Release directory pins for an idle native reset and commit on success."""

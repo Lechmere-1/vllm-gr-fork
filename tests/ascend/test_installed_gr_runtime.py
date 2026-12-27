@@ -327,11 +327,32 @@ def test_repeat_reload_requires_a_qualified_hit() -> None:
             _repeat_reload_queries(groups, 1024)
 
 
+def _cross_group_queries(queries: list[int], groups: dict[int, int]) -> tuple[int, int]:
+    qualified = [q for q in queries if q in groups]
+    for source in qualified:
+        for target in qualified:
+            if groups[source] != groups[target]:
+                return source, target
+    raise AssertionError(f"Need two qualified repeat groups for {queries}, got {groups}")
+
+
+@pytest.mark.cpu_test  # type: ignore[misc]
+@pytest.mark.l1  # type: ignore[misc]
+def test_cross_group_queries_use_qualified_shapes() -> None:
+    queries = [64, 96, 128, 256]
+    assert _cross_group_queries(queries, {96: 1120, 128: 1152}) == (96, 128)
+    assert _cross_group_queries(queries, {64: 1088, 96: 1088, 128: 1152}) == (64, 128)
+    for groups in ({}, {96: 1120}, {96: 1120, 128: 1120}):
+        with pytest.raises(AssertionError, match="two qualified repeat groups"):
+            _cross_group_queries(queries, groups)
+
+
 @pytest.mark.npu_test  # type: ignore[misc]
 @pytest.mark.model_test  # type: ignore[misc]
 @pytest.mark.l3  # type: ignore[misc]
+@pytest.mark.parametrize("cross_group", [False, True], ids=["repeat", "correction"])  # type: ignore[misc]
 def test_onerec_repeat_prefill_across_reload(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, cross_group: bool
 ) -> None:
     """Changing real history embeddings must invalidate all borrowed pages."""
     model = os.environ.get("ONEREC_MODEL")
@@ -372,6 +393,7 @@ def test_onerec_repeat_prefill_across_reload(
 
     history = list(range(1, 1025))
     digest = history_token_digest(history)
+    queries = [64, 96, 128, 256] if cross_group else [64, 128]
     params = BeamSearchParams(beam_width=4, max_tokens=3, temperature=0.0, ignore_eos=True)
     with GRLLM(
         model=model,
@@ -385,6 +407,7 @@ def test_onerec_repeat_prefill_across_reload(
         enable_chunked_prefill=False,
         enable_prefix_caching=True,
         block_size=128,
+        gpu_memory_utilization=0.5,
         kv_cache_memory_bytes=4 * 1024**3,
         gr={
             "beam_only": True,
@@ -397,7 +420,7 @@ def test_onerec_repeat_prefill_across_reload(
             "decode_graph_batch_size": 1,
             "prefill_graph_enabled": True,
             "npu_bsnd_capture_specs": "",
-            "prefill_token_buckets": [64, 128, 1088, 1120, 1152],
+            "prefill_token_buckets": [*queries, 1088, 1120, 1152] + ([1280] if cross_group else []),
             "constraint_mode": "none",
             "sid_stage_vocab": True,
             "user_kv": {
@@ -405,7 +428,8 @@ def test_onerec_repeat_prefill_across_reload(
                 "namespace": "reload",
                 "max_users": 1,
                 "max_blocks": 16,
-                "repeat_prefill_shapes": [[1088, 64], [1152, 128]],
+                "repeat_prefill_shapes": [[len(history) + q, q] for q in queries],
+                "repeat_delta_budget_mib": 192 if cross_group else 0,
             },
         },
     ) as llm:
@@ -414,12 +438,17 @@ def test_onerec_repeat_prefill_across_reload(
         def stats() -> Any:
             return llm.collective_rpc("get_gr_beam_graph_runtime_stats")[0]
 
-        # The scheduler keeps the startup policy even if reload discovers new matches.
         groups = stats()["user_kv_repeat_groups"]
-        source, target = _repeat_reload_queries(groups, len(history))
+        if cross_group:
+            anchors = {q: anchor for full, q, anchor in groups if full - q == len(history)}
+            source, target = _cross_group_queries(queries, anchors)
+        else:
+            source, target = _repeat_reload_queries(groups, len(history))
         print(f"Repeat Prefill startup {groups=}, {source=}, {target=}")
 
-        def populate(uid: str, query: int, repeat: bool) -> list[tuple[tuple[int, ...], float]]:
+        def populate(
+            uid: str, query: int, repeat: bool, *, calibration: bool = False
+        ) -> list[tuple[tuple[int, ...], float]]:
             before = stats()
             tokens = [*history, *range(2000, 2000 + query - 1), begin]
             ref = UserKVRef(uid, "v1", len(history), digest, "populate")
@@ -443,10 +472,38 @@ def test_onerec_repeat_prefill_across_reload(
             )
             expected = (len(history) if repeat else 0, len(tokens))
             assert [tuple(item) for item in trace] == [expected], details
-            assert deltas == {"repeat": int(repeat), "TND": 1, "decode": 2}, details
+            assert deltas == {"repeat": int(repeat and not calibration), "TND": 1, "decode": 2}, (
+                details
+            )
             assert before["misses"] == after["misses"], details
             assert len(outputs) == 1 and len(outputs[0].sequences) == 4
             return [(tuple(s.token_ids), s.cumulative_logprob) for s in outputs[0].sequences]
+
+        if cross_group:
+
+            def exercise() -> list[tuple[tuple[int, ...], float]]:
+                populate("same", source, False)
+                before = stats()["user_kv_delta"]
+                first = populate("same", target, True, calibration=True)
+                filled = stats()["user_kv_delta"]
+                assert filled["fills"] == before["fills"] + 1
+                assert filled["hits"] == before["hits"]
+                assert populate("same", target, True) == first
+                restored = stats()["user_kv_delta"]
+                assert restored["hits"] == filled["hits"] + 1
+                assert restored["fills"] == filled["fills"]
+                return first
+
+            reference = populate("cold-A", target, False)
+            assert llm.reset_prefix_cache()
+            assert exercise() == reference
+            # Reload must invalidate the correction even for the same UID and version.
+            llm.collective_rpc("reload_weights", kwargs={"weights_path": str(checkpoint)})
+            rebuilt = exercise()
+            assert rebuilt != reference
+            assert llm.reset_prefix_cache()
+            assert populate("cold-B", target, False) == rebuilt
+            return
 
         reference = populate("cold-A", target, False)
         assert llm.reset_prefix_cache()
@@ -464,7 +521,7 @@ def test_onerec_repeat_prefill_across_reload(
         # (96) nor a fallback to a different group may silently replace it.
         other = 128 if source == 64 else 64
         shared = source != target
-        for queries, hits in (
+        for sequence, hits in (
             ((96, source, source, other, other), (False,) * 5),
             (
                 (source, 96, source, other, other, source),
@@ -472,7 +529,7 @@ def test_onerec_repeat_prefill_across_reload(
             ),
         ):
             assert llm.reset_prefix_cache()
-            for query, hit in zip(queries, hits, strict=True):
+            for query, hit in zip(sequence, hits, strict=True):
                 result = populate("mixed", query, hit)
                 if query == target:
                     assert result == first

@@ -25,6 +25,7 @@ def _manager(m: Any, device: torch.device, blocks: int, protected: bool) -> Any:
     manager.buckets, manager.bsnd_specs = (512,), ()
     manager.prefill, manager.replays, manager.misses = {}, {"TND": 0}, 0
     manager.repeat_routes = {}
+    manager.repeat_deltas = Mock()
     manager.options = {}
     manager.update_stream = None
     return manager

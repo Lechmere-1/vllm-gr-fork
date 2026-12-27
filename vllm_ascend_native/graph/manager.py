@@ -8,7 +8,7 @@ import logging
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -62,6 +62,7 @@ class GraphSettings:
     user_kv_max_blocks: int
     prefix_caching: bool
     piecewise_supported: Callable[[], bool]
+    make_repeat_deltas: Callable[[int, tuple[tuple[int, int], ...]], Any]
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,6 +145,8 @@ class AscendGraphManager(PrefillGraphMixin, DecodeGraphMixin):
         self.decode = {}
         self.prefill = {}
         self.repeat_shapes = self._repeat_prefill_shapes(config)
+        self.repeat_deltas = settings.make_repeat_deltas(self.extra_blocks, self.repeat_shapes)
+        self.extra_blocks += self.repeat_deltas.pages
         self.repeat_routes: dict[tuple[int, int], RepeatRoute] = {}
         self.pool = None
         self.capture_stream = None
@@ -316,6 +319,7 @@ class AscendGraphManager(PrefillGraphMixin, DecodeGraphMixin):
             "bsnd_specs": self.bsnd_specs,
             "cached_prefill_specs": self.cached_specs,
             "repeat_prefill_shapes": sorted(self.repeat_shapes),
+            "repeat_delta_budget": self.repeat_deltas.budget if self.repeat_deltas.pages else 0,
             "tnd_buckets": self.buckets,
             "max_batch": self.max_batch,
             "max_kvlen": self.max_kvlen,
@@ -362,6 +366,7 @@ class AscendGraphManager(PrefillGraphMixin, DecodeGraphMixin):
         )
         # Decode-only profiling needs a dummy page, but persistent KV does not.
         scratch = self.extra_blocks * group.page_size_bytes
+        scratch += self.repeat_deltas.reserved_bytes(first.spec.page_size_bytes, len(configs))
         layers = self.runner.vllm_config.compilation_config.static_forward_context
         # Keep temporary bindings alive until close() has synchronized the device.
         restore = self._profile_cache_restore = ExitStack()
@@ -401,6 +406,7 @@ class AscendGraphManager(PrefillGraphMixin, DecodeGraphMixin):
             raise RuntimeError("Ascend graph capture requires persistent KV")
         with _cleanup_on_graph_error(self.close):
             self._capture_graphs(startup_routes=startup_routes)
+            self.repeat_deltas.warmup(self.runner.kv_cache)
         self.captured = True
         return bool(self.decode or self.prefill or self.piecewise)
 
@@ -538,7 +544,7 @@ class AscendGraphManager(PrefillGraphMixin, DecodeGraphMixin):
         serving = torch.npu.current_stream()
         self.capture_stream.wait_stream(serving)
         with torch.npu.stream(self.capture_stream):
-            self._warm_capture(forward)
+            self.repeat_deltas.warm_with_model(self.runner.kv_cache, self._warm_capture, forward)
             self.capture_stream.synchronize()
             entry.graph = torch.npu.NPUGraph()
             super_kernel = self.options.get("enable_super_kernel", False)
@@ -666,6 +672,8 @@ class AscendGraphManager(PrefillGraphMixin, DecodeGraphMixin):
                 if layout == "BNSD" and entry.ready
             ),
             "user_kv_repeat_shapes": sorted(self.repeat_routes),
+            "user_kv_delta": self.repeat_deltas.status(),
+            "user_kv_delta_enabled": bool(self.repeat_deltas.pages),
             "user_kv_repeat_buckets": sorted(
                 (full, query, route.rows) for (full, query), route in self.repeat_routes.items()
             ),
@@ -719,6 +727,7 @@ class AscendGraphManager(PrefillGraphMixin, DecodeGraphMixin):
             self.decode.clear()
             self.prefill.clear()
             self.repeat_routes.clear()
+            self.repeat_deltas.clear()
             self.pool = self.capture_stream = self.update_stream = None
             self.captured = False
             self._static_kernel_initialized = False

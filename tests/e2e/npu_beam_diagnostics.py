@@ -99,12 +99,6 @@ class NPUV2BeamTrace:
             states, batch = prepare(*args, **kwargs)
             if capture_inputs and event is not None and event["kind"] == "prefill":
                 event["input_request_ids"] = list(batch.req_ids)
-                if capture_user_kv:
-                    event["attention"] = {
-                        "block_size": self.runtime.kv_cache.block_size,
-                        "block_table": [list(row) for row in batch.block_tables],
-                        "slot_mapping": _trace_ints(batch.slot_mapping),
-                    }
             return states, batch
 
         def observe_forward(
@@ -144,10 +138,17 @@ class NPUV2BeamTrace:
                     positions_shape=[len(positions)],
                     prefill_layout=prefill_layout,
                 )
-                event.setdefault("attention", {}).update(
-                    query_start_loc=list(metadata.query_start_loc),
-                    seq_lens=list(metadata.seq_lens),
-                )
+                event["attention"] = {
+                    "query_start_loc": list(metadata.query_start_loc),
+                    "seq_lens": list(metadata.seq_lens),
+                }
+                if capture_user_kv:
+                    # Cross-group replay can replace both the query and its pages after prepare.
+                    event["attention"].update(
+                        block_size=self.runtime.kv_cache.block_size,
+                        block_table=metadata.block_table.tolist(),
+                        slot_mapping=_trace_ints(metadata.slot_mapping),
+                    )
             if capture_user_kv:
                 event["beam_acl_replays"] = after.get("decode", 0) - before.get("decode", 0)
             return result

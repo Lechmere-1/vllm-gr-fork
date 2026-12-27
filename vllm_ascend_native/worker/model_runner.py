@@ -83,7 +83,11 @@ class ConstraintProvider(Protocol):
 class BeamSession(Protocol):
     @property
     def session(self) -> object | None: ...
-    def assert_drained(self) -> None: ...
+
+    pending_fill: Any
+
+    def prepare_weight_reload(self) -> None: ...
+    def settle_correction(self, session_id, generation, dispatch_id, success) -> None: ...
     def refresh_projection_weights(self) -> None: ...
     def suffix_memory_bytes(self) -> int: ...
     def close(self) -> None: ...
@@ -314,7 +318,7 @@ class AscendModelRunner:
         if not self._weights_valid:
             raise RuntimeError("Model weights are invalid; a complete model load is required")
         if self.beam_execution is not None:
-            self.beam_execution.assert_drained()
+            self.beam_execution.prepare_weight_reload()
         self._weights_valid = False
         graphs = self.graph_manager
         signature = None
@@ -358,12 +362,19 @@ class AscendModelRunner:
                     close_on_error = False
                 self.capture_startup_graphs()
                 close_on_error = True
-                # Keeping each member compatible with its startup anchor
-                # preserves all pairs even when groups merge or re-anchor.
+                # Recheck startup routes with the same correction availability
+                # as admission. A group split may still support every route.
                 groups = getattr(self.graph_manager, "repeat_groups", {})
                 if any(
-                    (full, query) not in groups
-                    or not supports_repeat_source(groups, full, query, anchor)
+                    self.graph_manager is None
+                    or (full, query) not in groups
+                    or not supports_repeat_source(
+                        groups,
+                        full,
+                        query,
+                        anchor,
+                        delta_enabled=bool(self.graph_manager.repeat_deltas.pages),
+                    )
                     for full, query, anchor in self._startup_repeat_routes
                 ):
                     raise RuntimeError("Reloaded weights failed repeat Prefill qualification")
@@ -625,11 +636,57 @@ class AscendModelRunner:
         if not batch.req_ids:
             self.requests = states
             return EagerStepOutput((), None)
+        original_rows = batch.block_tables
+        private = ()
+        pending_delta = None
+        fill = None
+        if user_kv_prefill is not None and user_kv_prefill.repeat_source is not None:
+            cached = user_kv_prefill.cached_tokens
+            full = user_kv_prefill.prompt_tokens
+            repeat_source = user_kv_prefill.repeat_source
+            source = repeat_source[1]
+            if source != full:
+                graphs = self.graph_manager
+                if graphs is None:
+                    raise self._replay_error("Missing repeat graph manager")
+                group = graphs.repeat_routes.get((full, full - cached))
+                origin = graphs.repeat_routes.get((source, source - cached))
+                if group is None or origin is None:
+                    raise self._replay_error("Unqualified repeat history shape")
+                if origin.anchor != group.anchor:
+                    if len(scheduler_output.scheduled_new_reqs) != 1:
+                        raise self._replay_error("A correction requires one new request")
+                    deltas = graphs.repeat_deltas
+                    batch, private, pending_delta = deltas.prepare(
+                        cache,
+                        batch,
+                        scheduler_output.scheduled_new_reqs[0],
+                        repeat_source,
+                        group.anchor,
+                        cached,
+                    )
+                    # A single-request miss replaces the suffix with a full
+                    # Prefill. Upload the last-token index of the new batch.
+                    logits_indices = batch.logits_indices
+                    # Both a hit and an unencodable history have no pending
+                    # fill. Only a hit runs the suffix graph.
+                    if batch.query_start_loc[-1] == full:
+                        user_kv_prefill = AscendUserKVPrefill(0, full, repeat=False)
+                    if (
+                        pending_delta is not None
+                        and cache.device.type == "npu"
+                        and self.beam_execution is not None
+                    ):
+                        fill = deltas.stage(cache, pending_delta)
+                        self.beam_execution.pending_fill = fill
         tokens, positions, indices, slots, block_table = self._upload_batch(batch, logits_indices)
         if prepare_prefix_table is not None:
             # The native Prefill table maps the same complete prompt pages
             # that the following Beam Decode consumes.
-            prepare_prefix_table(batch.req_ids, batch.block_tables, block_table)
+            if private:
+                prepare_prefix_table(batch.req_ids, original_rows, block_table, private)
+            else:
+                prepare_prefix_table(batch.req_ids, original_rows, block_table)
         metadata = AscendMetadataBuilder.build_native(
             batch.query_start_loc, batch.seq_lens, block_table, slots, self._mask()
         )
@@ -644,6 +701,10 @@ class AscendModelRunner:
             logits_projection=logits_projection,
             user_kv_prefill=user_kv_prefill,
         )
+        if fill is not None:
+            fill.start()
+        elif pending_delta is not None:
+            deltas.remember(cache, pending_delta)
         self.requests = states
         return EagerStepOutput(req_ids, logits)
 

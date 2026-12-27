@@ -4,14 +4,18 @@
 
 from __future__ import annotations
 
+import weakref
 from dataclasses import replace
 from types import SimpleNamespace
+from typing import Any
+from unittest.mock import Mock
 
 import pytest
 import torch
 
 from vllm_ascend_native.worker.input_batch import EagerInputBatch
 from vllm_gr.platforms.npu.repeat_delta import (
+    Packed,
     RepeatDeltas,
     _Delta,
     _Key,
@@ -240,3 +244,168 @@ def test_disabled_corrections_do_not_compile_or_require_cache() -> None:
     store = RepeatDeltas(0, 0, 0)
     store.warm_with_model(None, lambda cb: cb(), lambda: calls.append("model"))
     assert calls == ["model"] and not store.compiled
+
+
+def _switch_trie(
+    monkeypatch: pytest.MonkeyPatch,
+    store: RepeatDeltas,
+    cache: SimpleNamespace,
+    *,
+    insufficient: int,
+    available: int,
+    workspace: int = 112 << 20,
+) -> tuple[SimpleNamespace, Any]:
+    from vllm_gr.constraints.versioned_table import VersionedConstraintTable
+    from vllm_gr.platforms.npu.gr.beam import warmup
+
+    info = SimpleNamespace(table_metadata=SimpleNamespace(trie_count=1))
+    old = SimpleNamespace(info=info, close=Mock())
+    holds: list[weakref.ReferenceType[torch.Tensor]] = []
+    empty = torch.empty
+
+    def allocate(size: int, **kwargs: Any) -> torch.Tensor:
+        tensor = empty(size, **kwargs)
+        if kwargs.get("dtype") == torch.uint8:
+            holds.append(weakref.ref(tensor))
+        return tensor
+
+    def probe(*args: Any, **kwargs: Any) -> None:
+        held = sum(t.nbytes for ref in holds if (t := ref()) is not None)
+        if held + workspace > runner.free:
+            raise torch.OutOfMemoryError("large workspace")
+
+    def synchronize() -> None:
+        # The unused budget must remain reserved until all probes finish.
+        reserve = holds[-1]()
+        assert reserve is not None
+        runner.reserved = reserve.nbytes
+
+    runner = SimpleNamespace(
+        free=insufficient,
+        kv_cache=cache,
+        beam_execution=SimpleNamespace(suffix_memory_budget=lambda: None, pending_fill=None),
+        graph_manager=SimpleNamespace(repeat_deltas=store),
+        device=torch.device("cpu"),
+        profile_constraint_prefill=probe,
+        profile_constraint_decode=probe,
+        synchronize=Mock(side_effect=synchronize),
+    )
+    tables = VersionedConstraintTable(
+        old,
+        loader=lambda _: SimpleNamespace(info=info, close=Mock()),
+        retention_seconds=60,
+        validate_activation=lambda backends: warmup.validate_constraint_activation(
+            runner, backends
+        ),
+    )
+    version, _ = tables.acquire()
+    monkeypatch.setattr(torch, "empty", allocate)
+    monkeypatch.setattr(warmup, "_profile_constraint_selection", probe)
+    with pytest.raises(torch.OutOfMemoryError, match="large workspace"):
+        tables.reload("too-large", "v2")
+    assert tables.current is old
+    assert holds and holds[-1]() is None
+
+    runner.free = available
+    tables.reload("fits", "v3")
+    runner.synchronize.assert_called_once_with()
+    assert holds[-1]() is None
+    tables.release(version)
+    assert tables.get(version) is old
+    old.close.assert_not_called()
+    return runner, tables
+
+
+def test_trie_reload_reserves_remaining_correction_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = RepeatDeltas(96, 1, 1)
+    store.publish(_Key(1, 144, 256, (1,)), _Delta(0, (), 12))
+    # Three minimum-sized staging allocations plus 84 bytes of LRU growth.
+    staging = 3 * 512
+    runner, tables = _switch_trie(
+        monkeypatch,
+        store,
+        _cache(),
+        insufficient=staging + 112,
+        available=staging + 180,
+        workspace=96,
+    )
+    store.publish(_Key(2, 144, 256, (2,)), _Delta(0, (), 84))
+    assert store.nbytes == 96 and store.fills == 2
+    runner.free -= 84
+    runner.profile_constraint_prefill(tables.current)
+    tables.close()
+
+
+def _eight_page_cache() -> SimpleNamespace:
+    layer = torch.empty((2, 18, 128, 8, 128), dtype=torch.bfloat16, device="meta")
+    return SimpleNamespace(num_blocks=9, block_size=128, caches=dict.fromkeys(range(28), layer))
+
+
+def _packed(payload_bytes: int) -> Packed:
+    # Eight pages with 28 layers and two planes of 128 x 8 x 128 words.
+    return Packed(
+        torch.empty(28672 + 1, device="meta", dtype=torch.int32),
+        torch.empty(payload_bytes // 2, device="meta", dtype=torch.int16),
+        0,
+    )
+
+
+def test_trie_reload_credits_only_split_block_storage(monkeypatch: pytest.MonkeyPatch) -> None:
+    mib = 1 << 20
+    store = RepeatDeltas(32 * mib, 1, 8)
+    key = _Key(0, 1152, 1025, tuple(range(8)))
+    for serial in range(10):
+        store.publish(replace(key, serial=serial), _packed(2 * mib))
+    # The allocator split each payload block. All ten 1 MiB tail allowances
+    # count towards eviction, but none of them will be freed on replacement.
+    offsets = 115200  # 28,673 int32 values after padding and rounding.
+    live = 10 * (2 * mib + 512 + offsets)
+    assert store.nbytes == live + 10 * mib
+    runner, tables = _switch_trie(
+        monkeypatch, store, _eight_page_cache(), insufficient=114 * mib, available=124 * mib
+    )
+    replacement = replace(key, serial=10)
+    store.publish(replacement, _packed(28 * mib))
+    assert list(store.entries) == [replacement] and store.evictions == 10
+    runner.free += live - (28 * mib + 512 + offsets)
+    runner.profile_constraint_prefill(tables.current)
+    tables.close()
+
+
+def test_trie_reload_reserves_next_cross_group_miss(monkeypatch: pytest.MonkeyPatch) -> None:
+    mib = 1 << 20
+    cache = _eight_page_cache()
+    store = RepeatDeltas(mib, 1, 8)
+    store.epoch = 0
+    # Offsets and payload fill the entire LRU after separate A2 padding.
+    entry = _packed(mib - 115200 - 32)
+    store.publish(_Key(1, 1152, 1025, tuple(range(8))), entry)
+    assert store.nbytes == store.budget
+    runner, tables = _switch_trie(
+        monkeypatch,
+        store,
+        cache,
+        insufficient=112 * mib + (64 << 10),
+        available=112 * mib + (128 << 10),
+    )
+    assert runner.beam_execution.pending_fill is None
+    batch = replace(
+        _BATCH,
+        positions=(1024,),
+        seq_lens=(1025,),
+        block_tables=(tuple(range(9)),),
+        slot_mapping=(1024,),
+    )
+    request = SimpleNamespace(req_id="r", prefill_token_ids=(9,) * 1025)
+    cold, _, key = store.prepare(cache, batch, request, (2, 1152, 0), 1025, 1024)
+    assert key is not None and cold.query_start_loc == (0, 1025)
+    assert store.nbytes == store.budget and len(tables.tables) == 2
+    # Simulate the live NPU PendingFill allocations before the full forward.
+    # Counts use one int32 per 2048 words. IDs and pointers each use one bin.
+    tiles = len(key.blocks) * len(cache.caches) * 2 * (128 * 8 * 128 // 2048)
+    assert tiles == 28672
+    staging = tiles * 4 + 512 + 2 * 512
+    assert runner.reserved >= staging + store.budget - entry.storage_bytes
+    runner.free -= staging
+    runner.profile_constraint_prefill(tables.current)
+    tables.close()

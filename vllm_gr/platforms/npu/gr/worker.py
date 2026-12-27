@@ -121,5 +121,10 @@ class AscendGRWorker(AscendWorker):
         maybe_apply_startup_plan(self)
         self._save_kv_plan = self.cache_config.kv_cache_memory_bytes is None
 
+    def settle_gr_correction(self, session_id, generation, dispatch_id, success):
+        execution = self._require_runner().beam_execution
+        if execution is not None:
+            execution.settle_correction(session_id, generation, dispatch_id, success)
+
     def get_gr_beam_graph_runtime_stats(self):
         return self._require_runner().gr_graph_status()
