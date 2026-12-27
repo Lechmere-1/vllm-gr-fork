@@ -1601,7 +1601,7 @@ def test_user_kv_full_history_pressure_retries_once_or_releases_owner(
     if failure_message is None:
         assert failed.num_scheduled_tokens == {owner.session_id: 4}
         stage = getattr(failed, GR_STAGE_OUTPUT_ATTR)[owner.session_id]
-        assert stage.user_kv_managed and stage.user_kv_cached_tokens == 0
+        assert stage.user_kv_plan is not None and stage.user_kv_plan.cached_tokens == 0
         receipt = GRWorkerResult(
             session_id=owner.session_id,
             dispatch_id=stage.dispatch_id,

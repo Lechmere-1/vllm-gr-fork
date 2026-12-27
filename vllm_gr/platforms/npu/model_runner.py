@@ -19,6 +19,7 @@ from .input_batch import (
     prepare_input_batch,
 )
 from .kv_cache import PagedKVCache
+from .user_kv import AscendUserKVPrefill, supports_repeat_source
 
 if TYPE_CHECKING:
     from torch.nn import Module
@@ -85,6 +86,7 @@ class AscendModelRunner:
         self.beam_workspace: BeamAdvanceWorkspace | None = None
         self.constraint_backend: ConstraintBackend | VersionedConstraintTable | None = None
         self.graph_manager: AscendGraphManager | None = None
+        self._startup_repeat_routes: tuple[tuple[int, int, int], ...] | None = None
         self._weights_valid = False
         self._registered_layers: dict[str, Any] = {}
         self._gr_ready = False
@@ -251,7 +253,7 @@ class AscendModelRunner:
     def capture_startup_graphs(self):
         if self.graph_manager is None:
             return False
-        return self.graph_manager.capture_startup()
+        return self.graph_manager.capture_startup(startup_routes=self._startup_repeat_routes)
 
     def initialize_postprocessing_workspace(
         self, gr, candidate_vocab_size: int | None, *, batch: int, rows: int
@@ -313,14 +315,27 @@ class AscendModelRunner:
         self._weights_valid = False
         graphs = self.graph_manager
         signature = None
+        # The scheduler reads the startup policy once. Snapshot it before the
+        # first reload retires the captures, even if no routes qualified.
+        qualified = getattr(graphs, "repeat_groups", {})
+        if self._startup_repeat_routes is None:
+            self._startup_repeat_routes = tuple(
+                (full, query, anchor) for (full, query), anchor in qualified.items()
+            )
         if graphs is not None:
             options = getattr(graphs, "options", {})
-            if not (options.get("enable_static_kernel") or options.get("enable_super_kernel")):
+            # Projection plans are qualified against real weights at capture.
+            if not (
+                qualified
+                or options.get("enable_static_kernel")
+                or options.get("enable_super_kernel")
+            ):
                 signature = _weight_storage_signature(self.model)
             if signature is None:
                 graphs.close()
             else:
                 self.synchronize()
+        close_on_error = signature is not None
         # Native reload keeps model parameter storage stable. Compiled FX
         # fragments receive live weights (never frozen), so their structural
         # cache remains valid; GR projections and prompt KV are refreshed
@@ -337,10 +352,24 @@ class AscendModelRunner:
                 if signature is not None:
                     assert graphs is not None
                     graphs.close()
+                    close_on_error = False
                 self.capture_startup_graphs()
-        except BaseException:
-            if graphs is not None and signature is not None:
-                graphs.close()
+                close_on_error = True
+                # Keeping each member compatible with its startup anchor
+                # preserves all pairs even when groups merge or re-anchor.
+                groups = getattr(self.graph_manager, "repeat_groups", {})
+                if any(
+                    (full, query) not in groups
+                    or not supports_repeat_source(groups, full, query, anchor)
+                    for full, query, anchor in self._startup_repeat_routes
+                ):
+                    raise RuntimeError("Reloaded weights failed repeat Prefill qualification")
+        except BaseException as error:
+            if graphs is not None and close_on_error:
+                try:
+                    graphs.close()
+                except BaseException as cleanup_error:
+                    error.add_note(f"Ascend GR graph cleanup also failed: {cleanup_error!r}")
             raise
         self._weights_valid = True
 
@@ -555,7 +584,7 @@ class AscendModelRunner:
         *,
         logits_projection=None,
         device_logits_indices: torch.Tensor | None = None,
-        user_kv_prefill_tokens=None,
+        user_kv_prefill=None,
         require_full_decode=False,
         profiling=False,
     ) -> torch.Tensor:
@@ -593,11 +622,11 @@ class AscendModelRunner:
                     input_ids,
                     position_ids,
                     metadata,
-                    user_kv_prefill_tokens=user_kv_prefill_tokens,
+                    user_kv_prefill=user_kv_prefill,
                     require_full_decode=require_full_decode,
                 )
             if hidden is None:
-                if user_kv_prefill_tokens is not None:
+                if user_kv_prefill is not None:
                     raise UserKVGraphReplayRejected(
                         "user_kv requires a live exact TND Prefill graph"
                     )
@@ -624,7 +653,7 @@ class AscendModelRunner:
         logits_projection=None,
         output_request_ids: tuple[str, ...] | None = None,
         prepare_prefix_table=None,
-        user_kv_prefill: tuple[int, int] | None = None,
+        user_kv_prefill: AscendUserKVPrefill | None = None,
     ) -> EagerStepOutput:
         """Execute the full native logical frame and return one logits row/request.
 
@@ -653,9 +682,9 @@ class AscendModelRunner:
             req_ids = output_request_ids
         if batch.req_ids and not self._weights_valid:
             raise RuntimeError("Model weights are invalid; a complete model load is required")
-        user_kv_prefill_tokens = None
         if user_kv_prefill is not None:
-            cached_tokens, prompt_tokens = user_kv_prefill
+            cached_tokens = user_kv_prefill.plan.cached_tokens
+            prompt_tokens = user_kv_prefill.prompt_tokens
             if (
                 not 0 <= cached_tokens < prompt_tokens
                 or cached_tokens % cache.block_size
@@ -665,7 +694,6 @@ class AscendModelRunner:
                 raise UserKVGraphReplayRejected(
                     "user_kv TND Prefill geometry changed before replay"
                 )
-            user_kv_prefill_tokens = prompt_tokens
         cache.apply_scheduler_updates(scheduler_output)
         if not batch.req_ids:
             self.requests = states
@@ -687,7 +715,7 @@ class AscendModelRunner:
             metadata,
             device_logits_indices=indices,
             logits_projection=logits_projection,
-            user_kv_prefill_tokens=user_kv_prefill_tokens,
+            user_kv_prefill=user_kv_prefill,
         )
         self.requests = states
         return EagerStepOutput(req_ids, logits)

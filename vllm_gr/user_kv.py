@@ -17,6 +17,28 @@ __all__ = ["UserKVRef", "history_token_digest"]
 USER_KV_EXTRA_ARG = "user_kv"
 
 
+@dataclass(frozen=True, slots=True)
+class UserKVPrefillPlan:
+    """Logical decision for one managed Beam session. Page ownership stays in the cache."""
+
+    operation: Literal["populate", "reuse"]
+    cached_tokens: int
+
+    def __post_init__(self) -> None:
+        if self.operation not in ("populate", "reuse"):
+            raise ValueError("Invalid user KV operation")
+        if type(self.cached_tokens) is not int or self.cached_tokens < 0:
+            raise ValueError("Expected a nonnegative integer for user KV cached tokens")
+
+    @property
+    def repeat(self) -> bool:
+        return self.operation == "populate" and self.cached_tokens > 0
+
+    @property
+    def needs_staging(self) -> bool:
+        return self.operation == "populate" and self.cached_tokens == 0
+
+
 def history_token_digest(token_ids: Iterable[int]) -> str:
     """Hash the actual history as a sequence of little-endian int64 tokens."""
     encoded = array("q", token_ids)

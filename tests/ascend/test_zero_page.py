@@ -24,6 +24,7 @@ def _manager(m: Any, device: torch.device, blocks: int, protected: bool) -> Any:
     manager.max_batch, manager.cols, manager.max_kvlen = 2, 4, 512
     manager.buckets, manager.bsnd_specs = (512,), ()
     manager.prefill, manager.replays, manager.misses = {}, {"TND": 0}, 0
+    manager.repeat_routes = {}
     manager.options = {}
     manager.update_stream = None
     return manager

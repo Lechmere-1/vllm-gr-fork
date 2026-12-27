@@ -224,6 +224,65 @@ def test_forward_probe_observes_real_arguments_and_restores(
 
 @pytest.mark.cpu_test
 @pytest.mark.l1
+@pytest.mark.parametrize("cached", [None, 0, 128])
+def test_user_kv_trace_distinguishes_native_hit_miss_and_repeat(cached: int | None) -> None:
+    from vllm_gr.user_kv import UserKVPrefillPlan
+    from vllm_gr.v1.beam.dispatch import GR_STAGE_OUTPUT_ATTR
+
+    # The native prefix hit and repeated populate schedule the same suffix.
+    computed = 0 if cached == 0 else 128
+    query = 136 - computed
+    graph = SimpleNamespace(replays={"TND": 0}, last_prefill_replay=("TND", query))
+
+    def forward(*args: Any) -> None:
+        graph.replays["TND"] += 1
+        if cached == 128:
+            graph.replays["repeat"] = 1  # Created on the first repeat replay.
+
+    attention = SimpleNamespace(query_start_loc=(0, query), seq_lens=(136,))
+    runtime = SimpleNamespace(
+        graph_manager=graph,
+        _forward=forward,
+        prepare_inputs=None,
+        vllm_config=SimpleNamespace(model_config=SimpleNamespace(enforce_eager=False)),
+    )
+    runtime.beam_execution = SimpleNamespace(
+        execute=lambda _: runtime._forward(range(query), range(computed, 136), (), attention)
+    )
+    plan = None if cached is None else UserKVPrefillPlan("populate", cached)
+    metadata = SimpleNamespace(
+        session_id="batch",
+        session_init=None,
+        owner_generation=1,
+        dispatch_id=0,
+        stage_index=0,
+        kind="prefill",
+        decode_step=None,
+        produces_output=True,
+        request_ids=("r0",),
+        num_prompt_tokens_by_request=(136,),
+        num_prompt_tokens=136,
+        beam_params=SimpleNamespace(beam_width=2, dynamic_beam_widths=None),
+        output_options=SimpleNamespace(num_return_sequences=2),
+        user_kv_plan=plan,
+    )
+    frame = SimpleNamespace(
+        scheduled_new_reqs=[SimpleNamespace(num_computed_tokens=computed)],
+        **{GR_STAGE_OUTPUT_ATTR: {"batch": metadata}},
+    )
+    probe = NPUV2BeamTrace(runtime, capture_user_kv=True)
+    try:
+        runtime.beam_execution.execute(frame)
+    finally:
+        (event,) = probe.finish()
+    assert event["computed_tokens"] == computed
+    assert event["user_kv_managed"] is (cached is not None)
+    assert event["user_kv_cached_tokens"] == cached
+    assert event["gr_prefill_replay_delta"] == {str(query): 1}
+
+
+@pytest.mark.cpu_test
+@pytest.mark.l1
 def test_score_trace_snapshots_valid_beams_before_decode() -> None:
     import torch
 

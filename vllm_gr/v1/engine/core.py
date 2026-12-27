@@ -25,6 +25,7 @@ from vllm_gr.v1.beam.batch_contracts import (
     BeamBatchRequest,
     GRAdmissionError,
 )
+from vllm_gr.v1.core.user_kv_cache import get_user_kv_cache
 from vllm_gr.v1.engine import hot_update
 from vllm_gr.v1.engine.prompt_hash_memo import preprocess_gr_prompt
 
@@ -150,6 +151,17 @@ class GREngineCore(EngineCore):
             _release_partial_core(self)
             raise
         self._gr_core_ready = True
+
+    def collective_rpc(self, method, timeout=None, args=(), kwargs=None):
+        # Offline weight reload bypasses the managed pause/clear lifecycle.
+        # Requalifying graphs cannot make history written by old weights valid.
+        if (
+            method == "reload_weights"
+            and get_user_kv_cache(self.scheduler) is not None
+            and not self.reset_prefix_cache()
+        ):
+            raise RuntimeError("Cannot reload weights while user KV or native prefixes are busy")
+        return super().collective_rpc(method, timeout, args, kwargs)
 
     def _initialize_kv_caches(self, vllm_config):
         kv_cache_config = super()._initialize_kv_caches(vllm_config)

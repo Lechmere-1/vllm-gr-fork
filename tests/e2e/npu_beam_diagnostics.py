@@ -69,8 +69,9 @@ class NPUV2BeamTrace:
             if capture_user_kv and view.kind == "prefill":
                 (scheduled,) = frame.scheduled_new_reqs
                 event["computed_tokens"] = scheduled.num_computed_tokens
-                event["user_kv_managed"] = metadata.user_kv_managed
-                event["user_kv_cached_tokens"] = metadata.user_kv_cached_tokens
+                plan = metadata.user_kv_plan
+                event["user_kv_managed"] = plan is not None
+                event["user_kv_cached_tokens"] = plan.cached_tokens if plan is not None else None
             if capture_scores and view.stage_index:
                 # Snapshot the preceding decision before Decode reuses its buffers.
                 # Host reads synchronize, so keep them out of normal graph tests.
@@ -115,7 +116,7 @@ class NPUV2BeamTrace:
             before = dict(graph.replays) if graph is not None else {}
             result = forward(input_ids, positions, indices, metadata, **kwargs)
             after = graph.replays if graph is not None else {}
-            changed = [mode for mode in after if after[mode] != before[mode]]
+            changed = [mode for mode in after if after[mode] != before.get(mode, 0)]
             num_tokens = len(input_ids)
             replay = {}
             padded = num_tokens

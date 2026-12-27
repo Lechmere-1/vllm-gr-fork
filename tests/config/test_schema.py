@@ -9,6 +9,7 @@ import subprocess
 import sys
 from collections.abc import Callable
 from dataclasses import FrozenInstanceError, dataclass, field
+from types import SimpleNamespace
 
 import pytest
 
@@ -19,6 +20,7 @@ from vllm_gr.config import (
     validation,
 )
 from vllm_gr.config.models import UserKVConfig
+from vllm_gr.config.parser import resolve_startup_config
 from vllm_gr.config.schema import ConfigFieldSpec, config_default, config_fields
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
@@ -103,6 +105,59 @@ def test_user_kv_mapping_accepts_declared_settings_and_rejects_unknown_keys() ->
     assert validation.validate_user_kv({}) == UserKVConfig()
     with pytest.raises(ValueError, match="mapping of user KV settings"):
         validation.validate_user_kv({**settings, "max_pages": 4})
+
+
+def test_repeat_prefill_shapes_round_trip_and_override() -> None:
+    settings = {"enabled": True, "namespace": "test", "max_users": 2, "max_blocks": 16}
+    assert (
+        resolve_startup_config({"gr": {"user_kv": settings}})[0].user_kv.repeat_prefill_shapes == ()
+    )
+    shapes = [[1152, 128], [1280, 256]]
+    document = {"gr": {"user_kv": {**settings, "repeat_prefill_shapes": shapes}}}
+    config, _, _ = resolve_startup_config(document)
+    cleared, _, _ = resolve_startup_config(document, {"user_kv": {"repeat_prefill_shapes": []}})
+    assert cleared.user_kv == UserKVConfig(True, "test", 2, 16)
+
+    shapes[0][1] = 16
+    assert config.user_kv.repeat_prefill_shapes == ((1152, 128), (1280, 256))
+    driver = SimpleNamespace(additional_config={})
+    config.write_to_vllm_config(driver)
+    snapshot = driver.additional_config
+    assert snapshot["vllm_gr"]["gr"]["user_kv"]["repeat_prefill_shapes"] == [
+        [1152, 128],
+        [1280, 256],
+    ]
+    worker = SimpleNamespace(additional_config=snapshot)
+    assert GRConfig.from_vllm_config(worker).user_kv == config.user_kv
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "shapes",
+    [
+        None,
+        "256,128",
+        [256, 128],
+        [[256]],
+        [[256, 128, 1]],
+        [[256, True]],
+        [[256.0, 128]],
+        [[256, "128"]],
+        [[256, 0]],
+        [[256, -1]],
+        [[256, 256]],
+        [[256, 512]],
+        [[256, 128], (256, 128)],
+    ],
+)
+def test_invalid_repeat_prefill_shapes(shapes: object) -> None:
+    settings = {"enabled": True, "namespace": "test", "max_users": 2, "max_blocks": 16}
+    with pytest.raises(ValueError, match="repeat_prefill_shapes"):
+        validation.validate_user_kv({**settings, "repeat_prefill_shapes": shapes})
+
+
+def test_repeat_prefill_shapes_require_enabled_user_kv() -> None:
+    with pytest.raises(ValueError, match="requires gr.user_kv.enabled"):
+        validation.validate_user_kv({"repeat_prefill_shapes": [[256, 128]]})
 
 
 def test_config_import_keeps_device_runtime_unloaded() -> None:

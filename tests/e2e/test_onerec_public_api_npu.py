@@ -243,7 +243,7 @@ class OneRecNPUGraphTestWorkerExtension:
         original = graph._replay_prefill
 
         def reject(*args: Any, **kwargs: Any) -> Any:
-            if kwargs.get("user_kv_prefill_tokens") is None:
+            if kwargs.get("user_kv_prefill") is None:
                 return original(*args, **kwargs)
             patcher.stop()
             return None

@@ -5,8 +5,10 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
+
+from vllm_gr.user_kv import UserKVPrefillPlan
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -14,9 +16,36 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True, slots=True)
+class AscendUserKVPrefill:
+    plan: UserKVPrefillPlan
+    prompt_tokens: int
+
+
+def supports_repeat_source(
+    groups: Mapping[tuple[int, int], int], prompt_length: int, query: int, source_length: int
+) -> bool:
+    """Check source compatibility for an already qualified target shape."""
+    if source_length == prompt_length:
+        return True
+    prefix = prompt_length - query
+    group = groups.get((prompt_length, query))
+    return group is not None and group == groups.get((source_length, source_length - prefix))
+
+
+@dataclass(frozen=True, slots=True)
 class AscendUserKVGraphPolicy:
     prefill_bounds: Mapping[int, int]
     decode_widths: frozenset[int]
+    repeat_shapes: frozenset[tuple[int, int]] = frozenset()
+
+    # (full, query) -> representative full length for this exact cached prefix.
+    repeat_groups: Mapping[tuple[int, int], int] = field(default_factory=dict)
+
+    def supports_repeat_prefill(self, prompt_length: int, query: int, source_length: int) -> bool:
+        target = (prompt_length, query)
+        if target not in self.repeat_shapes or self.prefill_bounds.get(query, 0) < prompt_length:
+            return False
+        return supports_repeat_source(self.repeat_groups, prompt_length, query, source_length)
 
     def validate_decode_width(self, width: int) -> None:
         if width not in self.decode_widths:
@@ -57,6 +86,12 @@ def load_ascend_user_kv_graph_policy(executor: Executor) -> AscendUserKVGraphPol
             if batch == 1
         }
         widths = frozenset(width for batch, width in stats.get("decode_shapes", ()) if batch == 1)
+        repeat_shapes = frozenset((p, q) for p, q in stats.get("user_kv_repeat_shapes", ()))
+        groups = {}
+        for p, q, anchor in stats.get("user_kv_repeat_groups", ()):
+            if (p, q) in groups or any(type(x) is not int for x in (p, q, anchor)):
+                raise ValueError(invalid_report)
+            groups[p, q] = anchor
     except (KeyError, TypeError, ValueError) as error:
         raise ValueError(invalid_report) from error
     if any(
@@ -66,4 +101,18 @@ def load_ascend_user_kv_graph_policy(executor: Executor) -> AscendUserKVGraphPol
         raise ValueError(invalid_report)
     if not bounds or not widths:
         raise ValueError("gr.user_kv requires B=1 TND Prefill and xllm Beam FULL captures")
-    return AscendUserKVGraphPolicy(bounds, widths)
+    if any(
+        type(p) is not int
+        or type(q) is not int
+        or not 0 < q < p
+        or p not in bounds
+        or bounds.get(q, 0) < p
+        for p, q in repeat_shapes
+    ):
+        raise ValueError(invalid_report)
+    if any(
+        (p, q) not in repeat_shapes or groups.get((anchor, anchor - (p - q))) != anchor
+        for (p, q), anchor in groups.items()
+    ):
+        raise ValueError(invalid_report)
+    return AscendUserKVGraphPolicy(bounds, widths, repeat_shapes, groups)

@@ -9,7 +9,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
@@ -23,6 +23,25 @@ def graph_module() -> Any:
     from vllm_gr.platforms.npu import acl_graph
 
     return acl_graph
+
+
+def test_repeat_prefill_rejects_revisited_graph_without_plans(
+    graph_module: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vllm_gr.platforms.npu import repeat_prefill
+
+    manager = graph_module.AscendGraphManager.__new__(graph_module.AscendGraphManager)
+    manager.runner = SimpleNamespace(
+        kv_cache=SimpleNamespace(block_size=128),
+        vllm_config=SimpleNamespace(model_config=SimpleNamespace(dtype=torch.bfloat16)),
+    )
+    manager.buckets = (64, 192)
+    manager.max_kvlen = 256
+    manager.prefill = {("repeat", 64, 192): SimpleNamespace(repeat_planned=False)}
+    qualify = Mock()
+    monkeypatch.setattr(repeat_prefill, "qualify_repeat_graph", qualify)
+    assert manager._capture_repeat(192, 64, [], None) is None
+    qualify.assert_not_called()
 
 
 def test_tnd_and_bsnd_planning(graph_module: Any) -> None:
@@ -229,6 +248,9 @@ def test_tnd_update_reuses_only_the_last_successful_binding(
 
 
 def test_managed_prefill_requires_exact_tnd_without_padding(graph_module: Any) -> None:
+    from vllm_gr.platforms.npu.user_kv import AscendUserKVPrefill
+    from vllm_gr.user_kv import UserKVPrefillPlan
+
     m = graph_module
     manager = m.AscendGraphManager.__new__(m.AscendGraphManager)
     manager.replays = {"TND": 0, "BSND": 0}
@@ -256,7 +278,7 @@ def test_managed_prefill_requires_exact_tnd_without_padding(graph_module: Any) -
             torch.arange(query),
             torch.arange(prompt - query, prompt),
             metadata,
-            user_kv_prefill_tokens=prompt,
+            user_kv_prefill=AscendUserKVPrefill(UserKVPrefillPlan("reuse", 128), prompt),
         )
         if query == 5:
             assert result is None  # A larger padded capture is not a managed replay.
@@ -265,6 +287,39 @@ def test_managed_prefill_requires_exact_tnd_without_padding(graph_module: Any) -
     assert updates[0][:2] == ([8], [136])
     assert updates[0][2].tolist() == [[1, 2, 0, 0]]
     assert manager.replays == {"TND": 1, "BSND": 0}
+
+    # A repeated populate must never fall through to the normal reuse graph.
+    manager.repeat_routes = {}
+    repeated = AscendUserKVPrefill(UserKVPrefillPlan("populate", 128), 136)
+    args = (torch.arange(8), torch.arange(128, 136), metadata)
+    repeat = _prefill_entry(m, "TND")
+    repeat.update = lambda *_: None
+    manager.prefill["repeat", 8, 136] = repeat
+    assert manager._replay_prefill(*args, user_kv_prefill=repeated) is None
+    manager.repeat_routes[136, 8] = m.RepeatRoute(136, 8)
+    assert manager._replay_prefill(*args, user_kv_prefill=repeated) is not None
+    assert len(updates) == 1
+    assert manager.replays == {"TND": 2, "BSND": 0, "repeat": 1}
+
+    # A shorter qualified repeat reuses the same graph. Only real rows go
+    # to live KV and the model returns no hidden rows for padding.
+    manager.repeat_routes[133, 5] = m.RepeatRoute(136, 8)
+    metadata = m.AscendAttentionMetadata(
+        (0, 5),
+        (133,),
+        torch.tensor([[1, 2]], dtype=torch.int32),
+        torch.arange(256, 261, dtype=torch.int32),
+    )
+    result = manager._replay_prefill(
+        torch.arange(5),
+        torch.arange(128, 133),
+        metadata,
+        user_kv_prefill=AscendUserKVPrefill(repeated.plan, 133),
+    )
+    assert result[:, 0].tolist() == list(range(5))
+    assert repeat.slots[:5].tolist() == list(range(256, 261))
+    assert torch.equal(repeat.slots[5:], repeat.scratch_slots[:3])
+    assert manager.replays["repeat"] == 2
 
 
 @pytest.mark.parametrize("updating", [False, True])  # type: ignore[misc]
@@ -541,6 +596,9 @@ def test_cached_prefill_status_distinguishes_equal_totals(graph_module: Any) -> 
 
 
 def test_cached_prefill_requires_exact_rows_and_refreshes_live_pages(graph_module: Any) -> None:
+    from vllm_gr.platforms.npu.user_kv import AscendUserKVPrefill
+    from vllm_gr.user_kv import UserKVPrefillPlan
+
     m = graph_module
     manager = _multi_batch_graph_manager(
         m,
@@ -584,7 +642,8 @@ def test_cached_prefill_requires_exact_rows_and_refreshes_live_pages(graph_modul
     assert replay((0, 3, 5), (131, 386)) is None
     assert replay((0, 2, 5), (258, 387)) is None
     assert replay((0, 2, 5), (2, 3)) is None
-    assert replay(*shape, user_kv_prefill_tokens=387) is None
+    managed = AscendUserKVPrefill(UserKVPrefillPlan("reuse", 384), 387)
+    assert replay(*shape, user_kv_prefill=managed) is None
     table[1, -1] = 4
     slots[2:] -= 256
     ids.add_(12)
@@ -597,6 +656,9 @@ def test_cached_prefill_requires_exact_rows_and_refreshes_live_pages(graph_modul
 
 
 def test_cached_prefill_excludes_single_request_user_kv(graph_module: Any) -> None:
+    from vllm_gr.platforms.npu.user_kv import AscendUserKVPrefill
+    from vllm_gr.user_kv import UserKVPrefillPlan
+
     manager = _multi_batch_graph_manager(
         graph_module,
         prefill=True,
@@ -624,9 +686,307 @@ def test_cached_prefill_excludes_single_request_user_kv(graph_module: Any) -> No
     metadata = graph_module.AscendAttentionMetadata((0, 105), (1001,), table, positions.int(), mask)
 
     assert manager.replay(ids, positions, metadata) is entry.output
-    assert manager.replay(ids, positions, metadata, user_kv_prefill_tokens=1001) is None
+    managed = AscendUserKVPrefill(UserKVPrefillPlan("reuse", 896), 1001)
+    assert manager.replay(ids, positions, metadata, user_kv_prefill=managed) is None
     assert entry.graph.replay.call_count == manager.replays["BNSD"] == 1
     assert manager.misses == 1
+
+
+def _repeat_boundary_manager(
+    graph_module: Any, *, max_context: int, max_blocks: int, **settings: Any
+) -> Any:
+    return _multi_batch_graph_manager(
+        graph_module,
+        prefill=True,
+        max_context=max_context,
+        max_rows=max_context,
+        prefill_token_buckets=[64, 128, 1088, 1152, 8256, 8320],
+        npu_bsnd_capture_specs="",
+        user_kv=dict(
+            enabled=True,
+            namespace="test",
+            max_users=1,
+            max_blocks=max_blocks,
+            repeat_prefill_shapes=[[1088, 64], [1152, 128], [8256, 64], [8320, 128]],
+        ),
+        **settings,
+    )
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "dtype,table_enabled,max_context,count",
+    [
+        (torch.bfloat16, False, 8320, 3),
+        (torch.bfloat16, False, 8321, 4),
+        (torch.bfloat16, True, 8322, 3),
+        (torch.bfloat16, True, 8323, 4),
+        (torch.float16, False, 8704, 0),
+    ],
+)
+def test_repeat_capture_reserves_generation(
+    graph_module: Any,
+    tmp_path: Path,
+    dtype: torch.dtype,
+    table_enabled: bool,
+    max_context: int,
+    count: int,
+) -> None:
+    from tests.helpers.gr_config import fixed_beam_mapping
+
+    settings = fixed_beam_mapping(str(tmp_path / "table.safetensors"), enabled=table_enabled)
+    manager = _repeat_boundary_manager(
+        graph_module,
+        max_context=max_context,
+        max_blocks=64,
+        dtype=dtype,
+        prefill_kv_bound=8320,
+        **settings["gr"],
+    )
+    expected = [(1088, 64), (1152, 128), (8256, 64), (8320, 128)]
+    assert manager.startup_plan_factors()["repeat_prefill_shapes"] == expected[:count]
+
+
+def test_repeat_capture_charges_only_the_uncached_query(graph_module: Any) -> None:
+    # The 192-token prompt can populate the prefix under either budget.
+    # With a hit, the 384-token prompt needs just 256 scheduled tokens.
+    for budget in (255, 256):
+        manager = _multi_batch_graph_manager(
+            graph_module,
+            prefill=True,
+            max_rows=512,
+            max_scheduled=budget,
+            prefill_token_buckets=[64, 192, 256, 384],
+            npu_bsnd_capture_specs="",
+            user_kv=dict(
+                enabled=True,
+                namespace="test",
+                max_users=1,
+                max_blocks=1,
+                repeat_prefill_shapes=[[192, 64], [384, 256]],
+            ),
+        )
+        expected = [(192, 64), (384, 256)] if budget == 256 else [(192, 64)]
+        assert manager.startup_plan_factors()["repeat_prefill_shapes"] == expected
+
+
+@pytest.mark.parametrize("lost", [8320, 1152])  # type: ignore[misc]
+def test_reload_checks_only_resident_prefixes(
+    graph_module: Any, monkeypatch: pytest.MonkeyPatch, lost: int
+) -> None:
+    from vllm.model_executor.model_loader.reload import inplace
+
+    from vllm_gr.platforms.npu.model_runner import AscendModelRunner
+
+    manager = _repeat_boundary_manager(graph_module, max_context=8704, max_blocks=8)
+    manager.decode_shapes = ()
+    runner = manager.runner
+    runner.graph_manager = manager
+    runner.capture_startup_graphs = lambda: AscendModelRunner.capture_startup_graphs(runner)
+    runner._startup_repeat_routes = None
+    runner._weights_valid = True
+    runner.requests = {}
+    runner.beam_execution = None
+    runner.model = object()
+    monkeypatch.setattr(torch, "npu", Mock(), raising=False)
+    reload = Mock()
+    monkeypatch.setattr(inplace, "reload_weights", reload)
+    manager._capture_prefill = Mock()
+    probes: list[tuple[int, int]] = []
+
+    def capture(full: int, query: int, workspaces: Any, anchor: int | None) -> Any:
+        probes.append((full, query))
+        if reload.called and full == lost:
+            return None
+        return graph_module.RepeatRoute(anchor or full, query)
+
+    manager._capture_repeat = capture
+    manager.capture_startup()
+    expected = [(1088, 64), (1152, 128)]
+    if lost == 1152:
+        with pytest.raises(RuntimeError, match="repeat Prefill qualification"):
+            AscendModelRunner.reload_weights(runner, weights_path="new")
+        assert not runner._weights_valid
+        assert not manager.captured and not manager.repeat_routes
+    else:
+        AscendModelRunner.reload_weights(runner, weights_path="new")
+        assert runner._weights_valid
+        assert list(manager.repeat_routes) == expected
+    # Never probe the 64-page prefix, even during initial capture.
+    assert probes == expected * 2
+    manager.close()
+
+
+@pytest.mark.parametrize("outcome", ["no-plan", "rejected", "shared"])  # type: ignore[misc]
+def test_repeat_graph_cleanup_after_all_shapes(
+    graph_module: Any, monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    from vllm_gr.platforms.npu import repeat_prefill
+
+    shapes = [[136, 8], [144, 16]] if outcome == "shared" else [[136, 8]]
+    manager = _multi_batch_graph_manager(
+        graph_module,
+        prefill=True,
+        max_rows=256,
+        prefill_token_buckets=[8, 16, 64, 136, 144],
+        npu_bsnd_capture_specs="",
+        user_kv=dict(
+            enabled=True, namespace="test", max_users=1, max_blocks=8, repeat_prefill_shapes=shapes
+        ),
+    )
+    manager.decode_shapes = ()
+    manager.runner.kv_cache = SimpleNamespace(num_blocks=8, block_size=128)
+    manager.runner.vllm_config.model_config.dtype = torch.bfloat16
+    monkeypatch.setattr(torch, "npu", Mock(), raising=False)
+    mode = MagicMock()
+    mode.plans = {} if outcome == "no-plan" else {"layout": (64, 0)}
+    monkeypatch.setattr(repeat_prefill, "RepeatProjections", lambda *_: mode)
+    qualify = Mock(side_effect=lambda _, full, query, entry, anchor: full if query == 16 else None)
+    monkeypatch.setattr(repeat_prefill, "qualify_repeat_graph", qualify)
+    graphs: dict[int, Mock] = {}
+    scratch: dict[int, torch.Tensor] = {}
+    sync = manager.runner.synchronize = Mock()
+
+    def capture(entry: Any, metadata: Any) -> None:
+        entry.graph = Mock()
+        entry.output = entry.ids
+        if ("repeat", entry.capacity, 128 + entry.capacity) in manager.prefill:
+            assert entry.capacity not in graphs
+            graphs[entry.capacity] = entry.graph
+            scratch[entry.capacity] = torch.empty(1)
+            entry.shared_workspaces.append(scratch[entry.capacity])
+            entry.workspaces["fia"] = scratch[entry.capacity]
+
+    manager._capture = capture
+    manager.capture_startup()
+    sync.assert_called_once()
+    assert set(graphs) == {8, 64}
+    graphs[8].reset.assert_called_once()
+    assert ("repeat", 8, 136) not in manager.prefill
+    cold = manager.prefill["TND", 136, 0]
+    cold.graph.reset.assert_not_called()
+    if outcome == "shared":
+        assert {shape: route.rows for shape, route in manager.repeat_routes.items()} == {
+            (144, 16): 64
+        }
+        assert manager.prefill["repeat", 64, 192].graph is graphs[64]
+        graphs[64].reset.assert_not_called()
+        assert len(cold.shared_workspaces) == 1 and cold.shared_workspaces[0] is scratch[64]
+    else:
+        assert not manager.repeat_routes
+        assert ("repeat", 64, 192) not in manager.prefill
+        graphs[64].reset.assert_called_once()
+        assert not cold.shared_workspaces
+        assert qualify.call_count == (0 if outcome == "no-plan" else 2)
+    startup = tuple(
+        (full, query, anchor) for (full, query), anchor in manager.repeat_groups.items()
+    )
+    manager.close()
+    for graph in graphs.values():
+        graph.reset.assert_called_once()
+
+    graphs.clear()
+    qualify.reset_mock()
+    qualify.side_effect = lambda _, full, query, entry, anchor: full
+    manager.capture_startup(startup_routes=startup)
+    if outcome == "shared":
+        assert manager.repeat_groups == {(144, 16): 144}
+        assert set(graphs) == {64}
+        assert manager.prefill["repeat", 64, 192].graph is graphs[64]
+        graphs[64].reset.assert_not_called()
+    else:
+        assert not graphs and not manager.repeat_routes
+        qualify.assert_not_called()
+    manager.close()
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "mismatch,reset_error", [(False, False), (True, False), (True, True)]
+)
+def test_reload_keeps_startup_anchor_when_shorter_shape_qualifies(
+    graph_module: Any, monkeypatch: pytest.MonkeyPatch, mismatch: bool, reset_error: bool
+) -> None:
+    from vllm.model_executor.model_loader.reload import inplace
+
+    from vllm_gr.platforms.npu import repeat_prefill
+    from vllm_gr.platforms.npu.model_runner import AscendModelRunner
+    from vllm_gr.platforms.npu.user_kv import supports_repeat_source
+
+    manager = _multi_batch_graph_manager(
+        graph_module,
+        prefill=True,
+        max_rows=2048,
+        max_context=2048,
+        prefill_token_buckets=[64, 128, 256, 1088, 1152, 1280],
+        npu_bsnd_capture_specs="",
+        user_kv=dict(
+            enabled=True,
+            namespace="test",
+            max_users=1,
+            max_blocks=8,
+            repeat_prefill_shapes=[[1088, 64], [1152, 128], [1280, 256]],
+        ),
+    )
+    manager.decode_shapes = ()
+    runner = manager.runner
+    runner.graph_manager = manager
+    runner.capture_startup_graphs = lambda: AscendModelRunner.capture_startup_graphs(runner)
+    runner._startup_repeat_routes = None
+    runner._weights_valid = True
+    runner.requests = {}
+    runner.beam_execution = None
+    runner.model = object()
+    runner.vllm_config.model_config.dtype = torch.bfloat16
+    runner.vllm_config.model_config.get_vocab_size = lambda: 1024
+    kv = torch.zeros(2, 10, 128, 1, dtype=torch.bfloat16)
+    runner.kv_cache = SimpleNamespace(num_blocks=0, block_size=128, caches={"layer": kv})
+    monkeypatch.setattr(torch, "npu", Mock(), raising=False)
+    mode = MagicMock()
+    mode.plans = {"layout": (64, 0)}
+    monkeypatch.setattr(repeat_prefill, "RepeatProjections", lambda *_: mode)
+    reload = Mock()
+    monkeypatch.setattr(inplace, "reload_weights", reload)
+
+    def capture(entry: Any, metadata: Any) -> None:
+        # Only device launches are simulated. Run the real capture ordering,
+        # two-probe KV comparison, graph retirement and reload route checks.
+        def replay() -> None:
+            if entry.capacity >= 1088:
+                # The newly qualified 1088 history never matches 1152. Only
+                # a real change to the 1280 history should invalidate reload.
+                different = entry.capacity == 1088 or (
+                    reload.called and mismatch and entry.capacity == 1280
+                )
+                kv.fill_(int(different))
+
+        entry.update = Mock()
+        entry.graph = Mock(replay=replay)
+        if reload.called and reset_error and entry.capacity == 1280:
+            entry.graph.reset.side_effect = RuntimeError("reset failed")
+        entry.output = torch.zeros(entry.capacity)
+        if entry.capacity == 64 and not reload.called:
+            entry.output.fill_(1)  # Fail the initial 1088 suffix probe only.
+
+    manager._capture = capture
+    manager.capture_startup()
+    assert manager.repeat_groups == {(1152, 128): 1152, (1280, 256): 1152}
+    if mismatch:
+        with pytest.raises(RuntimeError, match="repeat Prefill qualification") as exc:
+            AscendModelRunner.reload_weights(runner, weights_path="new")
+        assert not runner._weights_valid
+        assert not manager.captured
+        assert not manager.prefill and not manager.repeat_routes
+        if reset_error:
+            assert any("reset failed" in note for note in exc.value.__notes__)
+    else:
+        AscendModelRunner.reload_weights(runner, weights_path="new")
+        assert runner._weights_valid
+        groups = manager.repeat_groups
+        assert groups == {(1152, 128): 1152, (1280, 256): 1152}
+        assert ("repeat", 64, 1088) not in manager.prefill
+        assert supports_repeat_source(groups, 1152, 128, 1280)
+        assert supports_repeat_source(groups, 1280, 256, 1152)
+        assert not supports_repeat_source(groups, 1152, 128, 1088)
+    manager.close()
 
 
 def test_capture_uses_largest_admitted_batch(graph_module: Any) -> None:

@@ -303,3 +303,42 @@ def test_user_kv_accepts_maximum_valid_block_budget(
     init_user_kv_cache(engine, config)
     assert engine.scheduler._gr_user_kv_cache is not None
     engine.model_executor.collective_rpc.assert_called_once_with(_GRAPH_RPC)
+
+
+@pytest.mark.parametrize("managed,allow_reset", [(True, True), (True, False), (False, False)])
+def test_offline_reload_clears_managed_cache_before_writing(
+    managed: bool,
+    allow_reset: bool,
+) -> None:
+    core = object.__new__(GREngineCore)
+    scheduler = Mock(spec=["reset_prefix_cache"])
+    if managed:
+        scheduler._gr_user_kv_cache = object()
+    core.scheduler = scheduler
+    executor = Mock()
+    core.model_executor = executor
+    events: list[str] = []
+
+    def reset(*args: object, **kwargs: object) -> bool:
+        events.append("reset")
+        return allow_reset
+
+    def rpc(*args: object, **kwargs: object) -> list[int]:
+        events.append("rpc")
+        return [1]
+
+    scheduler.reset_prefix_cache.side_effect = reset
+    executor.collective_rpc.side_effect = rpc
+    assert core.collective_rpc("get_gr_beam_graph_runtime_stats") == [1]
+    assert events == ["rpc"]
+    events.clear()
+    if managed and not allow_reset:
+        with pytest.raises(RuntimeError, match="Cannot reload weights"):
+            core.collective_rpc("reload_weights")
+        assert events == ["reset"]
+    else:
+        assert core.collective_rpc("reload_weights", kwargs={"weights_path": "B"}) == [1]
+        assert events == (["reset", "rpc"] if managed else ["rpc"])
+        executor.collective_rpc.assert_called_with(
+            "reload_weights", None, (), {"weights_path": "B"}
+        )

@@ -99,6 +99,7 @@ def boot(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Any:
             block_size=block_size, num_kv_heads=1, head_size=128, dtype=torch.float16
         )
         runner = Mock(
+            _startup_repeat_routes=None,
             vllm_config=config,
             device=torch.device("cpu"),
             kv_cache=None,

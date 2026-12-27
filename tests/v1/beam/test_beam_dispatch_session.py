@@ -13,6 +13,7 @@ import msgspec
 import pytest
 
 from tests.helpers.beam_requests import make_batch_request
+from vllm_gr.user_kv import UserKVPrefillPlan
 from vllm_gr.v1.beam import dispatch as beam_dispatch
 from vllm_gr.v1.beam.dispatch import (
     GR_STAGE_OUTPUT_ATTR,
@@ -80,17 +81,42 @@ def test_session_record_matches_the_unrecorded_validation_path() -> None:
     assert validate_dispatch_step(output, session) == (m,)
 
 
-@pytest.mark.parametrize("cached_tokens", [None, 0, 4])  # type: ignore[misc]
-def test_decode_stage_validates_against_the_stage_zero_record(cached_tokens: int | None) -> None:
-    managed = cached_tokens is not None
-    first = replace(metadata(), user_kv_cached_tokens=cached_tokens, user_kv_managed=managed)
-    session = validate_dispatch_session(dispatch(first, count=7 - (cached_tokens or 0)))
-    decode = replace(metadata(1), user_kv_cached_tokens=cached_tokens, user_kv_managed=managed)
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "plan",
+    [
+        None,
+        UserKVPrefillPlan("populate", 0),
+        UserKVPrefillPlan("reuse", 0),
+        UserKVPrefillPlan("reuse", 4),
+        UserKVPrefillPlan("populate", 4),
+    ],
+)
+def test_decode_stage_validates_against_the_stage_zero_record(
+    plan: UserKVPrefillPlan | None,
+) -> None:
+    first = replace(metadata(), user_kv_plan=plan)
+    session = validate_dispatch_session(
+        dispatch(first, count=7 - (plan.cached_tokens if plan else 0))
+    )
+    decode = replace(metadata(1), user_kv_plan=plan)
     output = dispatch(decode)
     assert validate_dispatch(output, previous=first, session=session) == (decode,)
     assert validate_dispatch(output, previous=first) == (decode,)
+    changed = None if plan else UserKVPrefillPlan("reuse", 0)
     with pytest.raises(ValueError, match="logical Beam batch identity changed across stages"):
-        validate_dispatch_step(dispatch(replace(decode, user_kv_managed=not managed)), session)
+        validate_dispatch_step(dispatch(replace(decode, user_kv_plan=changed)), session)
+    if plan is not None:
+        alternative = UserKVPrefillPlan(
+            "reuse" if plan.operation == "populate" else "populate", plan.cached_tokens
+        )
+        with pytest.raises(ValueError, match="logical Beam batch identity changed"):
+            validate_dispatch_step(dispatch(replace(decode, user_kv_plan=alternative)), session)
+
+
+@pytest.mark.parametrize("cached_tokens", [None, -1, True, 4.0])  # type: ignore[misc]
+def test_prefill_plan_requires_a_valid_cached_extent(cached_tokens: Any) -> None:
+    with pytest.raises(ValueError, match="cached tokens"):
+        UserKVPrefillPlan("populate", cached_tokens)
 
 
 def test_step_rejects_a_record_from_another_logical_batch() -> None:

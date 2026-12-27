@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, MutableMapping
 from copy import deepcopy
-from dataclasses import asdict, fields
+from dataclasses import fields
 from enum import Enum
 from functools import cache
 from pathlib import Path
@@ -228,11 +228,11 @@ def _decode_gr_config(
 
 def _primitive(value: object) -> object:
     if isinstance(value, UserKVConfig):
-        return asdict(value)
+        return {f.name: _primitive(getattr(value, f.name)) for f in fields(value)}
     if isinstance(value, Enum):
         return value.value
     if isinstance(value, tuple):
-        return list(value)
+        return [_primitive(item) for item in value]
     return value
 
 

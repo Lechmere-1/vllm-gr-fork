@@ -944,7 +944,7 @@ def test_startup_suffix_budget_covers_eager_decode_fallback(
     reload_budget = execution.suffix_memory_budget().missing_bytes
     params = SimpleNamespace(max_tokens=3, dynamic_beam_widths=widths, temperature=1.0)
     metadata = SimpleNamespace(
-        beam_params=params, decode_step=0, stage_index=1, is_last_stage=False, user_kv_managed=False
+        beam_params=params, decode_step=0, stage_index=1, is_last_stage=False, user_kv_plan=None
     )
     view = SimpleNamespace(
         batch_size=4,
