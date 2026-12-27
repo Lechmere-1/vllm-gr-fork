@@ -34,6 +34,23 @@ def _cli_args(tmp_path: Path) -> list[str]:
 
 @pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.cpu_test  # type: ignore[misc]
+@pytest.mark.parametrize("flag", ["--cot", "--enable-thinking"])  # type: ignore[misc]
+def test_npu_thinking_is_per_engine(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, flag: str
+) -> None:
+    monkeypatch.setattr(sys, "argv", _cli_args(tmp_path) + [flag])
+    args = example.parse_args()
+    options = example.onerec_engine_kwargs(args)
+    assert options["additional_config"] == {"ascend_gr": {"offline_thinking": True}}
+    for backend in ("cuda", "other"):
+        args.constraint_backend = backend
+        assert "additional_config" not in example.onerec_engine_kwargs(args)
+    monkeypatch.setattr(sys, "argv", _cli_args(tmp_path))
+    assert "additional_config" not in example.onerec_engine_kwargs(example.parse_args())
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
 def test_npu_missing_catalog_explains_preparation_before_running(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -87,8 +104,10 @@ def test_missing_input_matching_catalog_reports_the_input(
         (["--result-width", "0"], "last-stage-width"),
         (["--constraint-backend", "cuda", "--dynamic-beam-widths", "8,4,2"], "NPU backend"),
         (["--constraint-backend", "cuda", "--result-width", "2"], "NPU backend"),
-        (["--enable-thinking"], "Beam Search only"),
-        (["--cot"], "Beam Search only"),
+        (["--enable-thinking", "--cot"], "separate modes"),
+        (["--enable-thinking", "--profile-dir", "out"], "unsupported for NPU thinking"),
+        (["--cot", "--profile-dir", "out"], "unsupported for NPU thinking"),
+        (["--cot", "--cot-max-tokens", "0"], "must be positive"),
     ],
 )
 def test_beam_cli_rejects_invalid_options(
@@ -108,7 +127,7 @@ def test_beam_cli_rejects_invalid_options(
 @pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.parametrize("steps", [1, 2])  # type: ignore[misc]
 @pytest.mark.parametrize(  # type: ignore[misc]
-    "backend,mode", [("npu", []), ("cuda", []), ("cuda", ["--cot"])]
+    "backend,mode", [("npu", []), ("npu", ["--cot"]), ("cuda", []), ("cuda", ["--cot"])]
 )
 def test_constrained_example_rejects_incomplete_sid_at_cli(
     monkeypatch: pytest.MonkeyPatch,
@@ -128,6 +147,70 @@ def test_constrained_example_rejects_incomplete_sid_at_cli(
     if backend == "cuda" and not mode:
         monkeypatch.setattr(sys, "argv", _cli_args(tmp_path) + options + ["--enable-thinking"])
         assert example.parse_args().generated_steps == steps
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "batch_size,beam_width,model_len,widths,expected",
+    [
+        (4, 128, 256, None, 512),
+        (4, 128, 256, "32,96,128", 384),
+        (4, 128, 256, "64,32,128", 256),
+        (1, 256, 128, "32,64,256", 256),
+    ],
+)
+def test_npu_cot_short_prompt_reserves_decode_rows(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    batch_size: int,
+    beam_width: int,
+    model_len: int,
+    widths: str | None,
+    expected: int,
+) -> None:
+    argv = _cli_args(tmp_path) + [
+        "--cot",
+        "--cot-max-tokens",
+        "16",
+        "--cot-on-limit",
+        "truncate",
+        "--batch-size",
+        str(batch_size),
+        "--max-model-len",
+        str(model_len),
+    ]
+    argv[argv.index("--beam-width") + 1] = str(beam_width)
+    if widths is not None:
+        argv.extend(["--dynamic-beam-widths", widths])
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(example, "make_cot_prompt", lambda *args: list(range(24)))
+    tokenizer = SimpleNamespace(encode=lambda *a, **kw: [5, 5])
+
+    class EngineCreated(Exception):
+        pass
+
+    def make_llm(**kwargs: Any) -> None:
+        assert kwargs["max_num_batched_tokens"] == expected
+        assert kwargs["max_num_seqs"] == max(batch_size, beam_width)
+        raise EngineCreated
+
+    modules: dict[str, dict[str, Any]] = {
+        "vllm.inputs": {"tokens_input": dict},
+        "transformers": {
+            "AutoTokenizer": SimpleNamespace(from_pretrained=lambda *a, **k: tokenizer)
+        },
+        "vllm_gr.entrypoints.gr": {"GRLLM": make_llm},
+        "vllm_gr.sampling_params": {"BeamSearchParams": SimpleNamespace},
+        "vllm_gr.constraints.artifact_builder": {
+            "build_single_trie_artifact": lambda *paths: ("artifact", "tokenizer")
+        },
+    }
+    for name, attributes in modules.items():
+        module = ModuleType(name)
+        module.__dict__.update(attributes)
+        monkeypatch.setitem(sys.modules, name, module)
+    with pytest.raises(EngineCreated):
+        example.run(example.parse_args(), tmp_path / "unused.safetensors")
 
 
 @pytest.mark.parametrize("with_catalog", [True, False])  # type: ignore[misc]

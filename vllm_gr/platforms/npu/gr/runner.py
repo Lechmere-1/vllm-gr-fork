@@ -55,16 +55,17 @@ def initialize(runner: GRRunner) -> None:
 
 
 def execute_model(runner: GRRunner, scheduler_output):
-    from vllm_gr.v1.beam.dispatch import GR_RETIRE_OUTPUT_ATTR, GR_STAGE_OUTPUT_ATTR
+    from vllm_gr.v1.worker.gr_execution import classify_frame
     from vllm_gr.v1.worker.runner import require_gr_runner
 
     execution = runner.beam_execution
     if not isinstance(execution, AscendBeamExecution):
         raise NotImplementedError("Ascend GR does not implement ordinary LLM sampling")
     require_gr_runner(runner)
-    if getattr(scheduler_output, GR_RETIRE_OUTPUT_ATTR, None) is not None:
+    kind = classify_frame(scheduler_output)
+    if kind == "retirement":
         return execution.retire(scheduler_output)
-    if getattr(scheduler_output, GR_STAGE_OUTPUT_ATTR, None):
+    if kind == "beam":
         if execution.pending_stage_sample is not False:
             raise RuntimeError("GR sampling must consume the preceding stage")
         try:

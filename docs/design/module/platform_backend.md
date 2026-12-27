@@ -257,8 +257,21 @@ and raises `RuntimeError`. The shared CUSTOM registry slot is never claimed,
 and non-worker processes keep the vendor platform untouched.
 
 On Ascend, a configured Beam width implies GR CUSTOM attention. The Worker
-selects `AscendAttentionBackend`. The scheduler rejects ordinary generation
-requests before they reach the Beam-only runner.
+selects `AscendAttentionBackend`. By default, the scheduler admits only Beam
+requests. The offline thinking example enables full-vocabulary generation
+for its own engine unless `gr.beam_only` is explicitly set to `true`.
+The engine publishes that decision in `gr.beam_only`. Both Core admission
+and the Ascend worker use this snapshot. The synchronous frontend validates
+all child seeds before registering a parallel sampling request. The Core
+binds the platform's optional `get_ordinary_request_validator` at startup
+and checks ordinary requests before scheduler admission. Beam members use
+batch admission and can still request their internal logprobs.
+
+Workers classify retirement frames first, then Beam stages, then ordinary
+frames. CUDA and MLU delegate ordinary frames to their native runners.
+Ascend runs its own full-vocabulary sampler. The offline example controls
+the thinking prompt, stopping and truncation, and the token IDs passed to
+a fresh SID Beam Prefill.
 
 ## External platforms
 

@@ -142,7 +142,13 @@ def _validate_gr_batch_queue(engine: Any) -> None:
 
 
 def verify_engine_backend_readiness(engine: Any) -> int | None:
+    from vllm_gr.platforms import get_current_gr_platform
+
     config = engine.vllm_config
+    # Ordinary requests can run without Beam or a custom-attention readiness RPC.
+    engine._gr_validate_ordinary = get_current_gr_platform(
+        required=False
+    ).get_ordinary_request_validator(config)
     gr = GRConfig.from_vllm_config(config)
     if gr.beam_max_width is None and gr.attention_backend is not GRAttentionBackend.CUSTOM:
         return None

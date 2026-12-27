@@ -108,8 +108,12 @@ def test_shared_stage_dispatch_requires_binding(
 
 
 def test_v2_retirement_does_not_read_startup_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm_gr.v1.worker.gr_execution import classify_frame
+
     worker = SimpleNamespace(device="cuda")
-    output = _scheduled_frame(**{GR_RETIRE_OUTPUT_ATTR: object()})
+    # Retirement owns the frame even if stale stage metadata is present.
+    output = _scheduled_frame(**{GR_RETIRE_OUTPUT_ATTR: object(), GR_STAGE_OUTPUT_ATTR: {"r": 1}})
+    assert classify_frame(output) == "retirement"
     retire = Mock(return_value="retired")
     monkeypatch.setattr(stages, "execute_gr_retirement", retire)
     _bind_cuda_stage(worker)

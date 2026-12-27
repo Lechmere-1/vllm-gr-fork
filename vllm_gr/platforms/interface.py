@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
     from vllm.v1.attention.selector import AttentionSelectorConfig
     from vllm.v1.executor.abstract import Executor
+    from vllm.v1.request import Request
 
     from vllm_gr.config import GRConfig
     from vllm_gr.v1.beam.admission import BeamLimits
@@ -62,6 +63,9 @@ class GRPlatform(Platform):
     #: The fused short-suffix Decode kernel needs NVIDIA Gluon; others use the generic cascade.
     supports_short_suffix_attention = False
     supports_online_trie_reload = False
+
+    def beam_only_for_engine(self, additional_config):
+        return self.requires_beam_only
 
     collect_attention_by_kind = staticmethod(collect_attention_by_kind)
 
@@ -135,6 +139,12 @@ class GRPlatform(Platform):
             supports_dynamic_width=self.supports_dynamic_width,
             supports_sid_stage_vocab=self.supports_sid_stage_vocab,
         )
+
+    def get_ordinary_request_validator(
+        self, config: VllmConfig
+    ) -> Callable[[Request], None] | None:
+        """Bind optional checks for non-Beam requests before Core admission."""
+        return None
 
     def validate_gr_request(self, config: VllmConfig, request: BeamBatchRequest | None) -> None:
         """Additional device checks, run by the authoritative EngineCore."""

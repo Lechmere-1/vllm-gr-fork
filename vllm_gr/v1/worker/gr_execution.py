@@ -6,11 +6,30 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from copy import copy, deepcopy
-from typing import Any
+from typing import Any, Literal
 
 from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
 
 from vllm_gr.v1.worker.runner import require_gr_runner
+
+
+def _is_retirement(scheduler_output: Any) -> bool:
+    from vllm_gr.v1.beam.dispatch import GR_RETIRE_OUTPUT_ATTR
+
+    return getattr(scheduler_output, GR_RETIRE_OUTPUT_ATTR, None) is not None
+
+
+def _is_beam_stage(scheduler_output: Any) -> bool:
+    from vllm_gr.v1.beam.dispatch import GR_STAGE_OUTPUT_ATTR
+
+    return bool(getattr(scheduler_output, GR_STAGE_OUTPUT_ATTR, None))
+
+
+def classify_frame(scheduler_output: Any) -> Literal["retirement", "beam", "ordinary"]:
+    """Follow dispatch priority. Zero-token cleanup can be an ordinary frame."""
+    if _is_retirement(scheduler_output):
+        return "retirement"
+    return "beam" if _is_beam_stage(scheduler_output) else "ordinary"
 
 
 def _copy_record(value: Any) -> Any:
@@ -109,9 +128,7 @@ def _dispatch_retirement_frame(self: Any, scheduler_output: Any) -> Any:
     Returns None when ``scheduler_output`` is not a retirement frame (the
     caller continues with the normal dispatch).
     """
-    from vllm_gr.v1.beam.dispatch import GR_RETIRE_OUTPUT_ATTR
-
-    if getattr(scheduler_output, GR_RETIRE_OUTPUT_ATTR, None) is None:
+    if not _is_retirement(scheduler_output):
         return None
     return execute_gr_retirement(self, scheduler_output)
 
@@ -132,9 +149,7 @@ def _dispatch_stage_frame(
     sampling must also fail or valid-looking stale logits could hide a
     failed execute Future from that native path.
     """
-    from vllm_gr.v1.beam.dispatch import GR_STAGE_OUTPUT_ATTR
-
-    if not getattr(scheduler_output, GR_STAGE_OUTPUT_ATTR, None):
+    if not _is_beam_stage(scheduler_output):
         return _NOT_A_STAGE_FRAME
     return execute_gr_stage(self, scheduler_output, orig_execute_model, *args, **kwargs)
 

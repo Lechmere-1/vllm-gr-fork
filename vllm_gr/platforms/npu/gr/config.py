@@ -4,16 +4,31 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 from vllm_gr.config import GRAttentionBackend, GRConfig, resolve_candidate_width
 from vllm_gr.config.models import ConstraintBackendKind, runtime_constraint_table
+from vllm_gr.config.parser import GR_CONFIG_KEY
 from vllm_gr.platforms.npu.gr.options import (
     read_execution_options,
     validate_unconstrained_steps,
 )
 
 
+def ordinary_generation_enabled(config) -> bool:
+    """Use the engine's published admission decision, including explicit Beam-only."""
+    additional = config.additional_config or {}
+    if not isinstance(additional.get(GR_CONFIG_KEY), Mapping):
+        if read_execution_options(additional).get("offline_thinking"):
+            raise ValueError("offline_thinking requires a resolved vllm_gr configuration")
+        return False
+    return not GRConfig.from_vllm_config(config).deployment.beam_only
+
+
 def needs_stage_adapter(config) -> bool:
-    if "vllm_gr" not in (config.additional_config or {}):
+    if ordinary_generation_enabled(config):
+        return True
+    if GR_CONFIG_KEY not in (config.additional_config or {}):
         return False
     gr = GRConfig.from_vllm_config(config)
     return gr.beam_max_width is not None or gr.attention_backend is GRAttentionBackend.CUSTOM
@@ -22,7 +37,7 @@ def needs_stage_adapter(config) -> bool:
 def resolve_options(config, *, model=None):
     """Resolve Ascend-only options from native additional_config."""
     gr = GRConfig.from_vllm_config(config)
-    options = read_execution_options(config)
+    options = read_execution_options(config.additional_config)
     # Schedules already validate W[0] == K[0]. Their maxima can differ.
     if (
         gr.deployment.beam_width is None

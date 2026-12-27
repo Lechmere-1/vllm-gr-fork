@@ -273,7 +273,9 @@ def install_gr_frontend_methods(llm_engine_cls: type[Any], async_llm_cls: type[A
 _FRONTEND_NATIVE: dict[str, Callable[..., Any]] = {}
 
 
-def llm_engine_add_request(self: Any, *args: Any, **kwargs: Any) -> Any:
+def llm_engine_add_request(
+    self: Any, request_id: str, prompt: Any, params: Any, *args: Any, **kwargs: Any
+) -> Any:
     """Roll back frontend registration on a failed hand-off to EngineCore.
 
     Native ``LLMEngine.add_request`` registers each request (and, with n > 1,
@@ -282,20 +284,45 @@ def llm_engine_add_request(self: Any, *args: Any, **kwargs: Any) -> Any:
     would leave the registration behind on every retry. In-process admission
     rejections are synchronous and need the same cleanup.
     """
+    from vllm.sampling_params import SamplingParams
+    from vllm.v1.engine import EngineCoreRequest
     from vllm.v1.engine.exceptions import EngineDeadError
 
+    from vllm_gr.platforms.errors import GRDeviceRequestError
+    from vllm_gr.sampling_params import validate_sampling_integers
     from vllm_gr.v1.beam.batch_contracts import GRAdmissionError
+    from vllm_gr.v1.engine.core import has_gr_config
+
+    # Native add_request uses the preprocessed request's own params when
+    # supplied. Validate the parent before registering or sending any child.
+    sampling = prompt.params if isinstance(prompt, EngineCoreRequest) else params
+    for_ipc = isinstance(self.engine_core, SyncMPClient)
+    if (
+        isinstance(sampling, SamplingParams)
+        and (for_ipc or sampling.n > 1)
+        and has_gr_config(self.vllm_config)
+    ):
+        try:
+            validate_sampling_integers(sampling, for_ipc=for_ipc)
+        except GRDeviceRequestError as exc:
+            raise GRLocalAdmissionError(str(exc)) from exc
 
     processor = self.output_processor
     states, parents = len(processor.request_states), len(processor.parent_requests)
     try:
-        return _FRONTEND_NATIVE["llm_engine_add_request"](self, *args, **kwargs)
-    except (EngineDeadError, GRAdmissionError):
+        return _FRONTEND_NATIVE["llm_engine_add_request"](
+            self, request_id, prompt, params, *args, **kwargs
+        )
+    except (EngineDeadError, GRAdmissionError) as exc:
         # Dicts keep insertion order, so this call's entries are the tail.
         added = list(processor.request_states)[states:]
-        added += list(processor.parent_requests)[parents:]
-        if added:
-            processor.abort_requests(added, internal=True)
+        added_parents = list(processor.parent_requests)[parents:]
+        if added or added_parents:
+            processor.abort_requests(added + added_parents, internal=True)
+        # Native parallel sampling registers each child immediately before ADD.
+        # Only the earlier children reached a live Core before this rejection.
+        if isinstance(exc, GRAdmissionError) and len(added) > 1:
+            self.engine_core.abort_requests(added[:-1])
         raise
 
 

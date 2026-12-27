@@ -13,8 +13,8 @@ from vllm_gr.platforms.interface import GRPlatform
 
 from .. import require_v2_model_runner
 from . import options as backend_config
-from .admission import validate_gr_request
-from .config import needs_stage_adapter, resolve_options
+from .admission import validate_gr_request, validate_ordinary_request
+from .config import needs_stage_adapter, ordinary_generation_enabled, resolve_options
 from .runtime import check_runtime, check_triton_environment
 
 if TYPE_CHECKING:
@@ -35,6 +35,10 @@ class AscendGRPlatform(GRPlatform, AscendPlatform):
     supports_sid_stage_vocab = True
     supports_online_trie_reload = True
 
+    def beam_only_for_engine(self, additional_config):
+        options = backend_config.read_execution_options(additional_config)
+        return not options.get("offline_thinking", False)
+
     def get_gr_worker_cls(self) -> str:
         return "vllm_gr.platforms.npu.gr.worker.AscendGRWorker"
 
@@ -46,6 +50,22 @@ class AscendGRPlatform(GRPlatform, AscendPlatform):
     def check_and_update_gr_config(self, config) -> None:
         require_v2_model_runner(config)
         resolve_options(config)
+        if ordinary_generation_enabled(config):
+            # Standalone thinking has no Beam width, so it skips Beam runtime checks.
+            for key in ("lora_config", "watermark_config", "speculative_config"):
+                if getattr(config, key, None) is not None:
+                    raise ValueError(f"Offline thinking does not support {key}")
+            for key in ("logits_processors", "return_sampling_mask"):
+                if getattr(config.model_config, key, None):
+                    raise ValueError(f"Offline thinking does not support {key}")
+            if getattr(getattr(config, "aux_output_config", None), "enabled", False):
+                raise ValueError("Offline thinking does not support routed-expert outputs")
+            # vLLM also discovers plugins when the explicit processor list is empty.
+            # Reject them without importing or executing third-party processors.
+            from importlib.metadata import entry_points
+
+            if entry_points(group="vllm.logits_processors"):
+                raise ValueError("Offline thinking does not support installed logits_processors")
         # vLLM normalizes explicit worker paths from earlier releases before
         # the GR configuration is available.
         parallel = getattr(config, "parallel_config", None)
@@ -55,6 +75,9 @@ class AscendGRPlatform(GRPlatform, AscendPlatform):
             and needs_stage_adapter(config)
         ):
             parallel.worker_cls = self.get_gr_worker_cls()
+
+    def get_ordinary_request_validator(self, config):
+        return validate_ordinary_request if ordinary_generation_enabled(config) else None
 
     def validate_user_kv_startup(self, config) -> None:
         from .user_kv import validate_ascend_user_kv_startup

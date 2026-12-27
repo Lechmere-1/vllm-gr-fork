@@ -5,6 +5,7 @@ import math
 
 from vllm.exceptions import VLLMValidationError
 from vllm.sampling_params import BeamSearchParams as BaseBeamSearchParams
+from vllm.sampling_params import SamplingParams
 
 from vllm_gr.config import MAX_BEAM_WIDTH, MAX_CANDIDATE_WIDTH
 from vllm_gr.config.beam_widths import (
@@ -12,6 +13,22 @@ from vllm_gr.config.beam_widths import (
     final_retained_width,
     per_parent_width_error,
 )
+from vllm_gr.platforms.errors import GRDeviceRequestError
+
+
+def validate_sampling_integers(params: SamplingParams, *, for_ipc: bool = False) -> None:
+    """Validate the integer fields consumed by the sampler and MessagePack."""
+    if type(params.top_k) is not int:
+        raise GRDeviceRequestError("top_k must be an integer")
+    seed = params.seed
+    if seed is None:
+        return
+    if type(seed) is not int:
+        raise GRDeviceRequestError("seed must be an integer")
+    # ParentRequest assigns seed + index. Every child must fit before the
+    # first ADD. Greedy in-process generation never consumes the seed.
+    if (for_ipc or params.temperature != 0) and not -(2**63) <= seed <= 2**64 - params.n:
+        raise GRDeviceRequestError("seed range for all samples must fit in [-2**63, 2**64 - 1]")
 
 
 class BeamSearchParams(

@@ -1087,6 +1087,116 @@ def test_sync_client_failure_leaves_no_route_and_does_not_abort_reused_id(schedu
 
 
 @pytest.mark.l2
+@pytest.mark.parametrize("multiprocess", [False, True], ids=["inproc", "sync-mp"])
+@pytest.mark.parametrize(
+    ("options", "field", "keep_existing"),
+    [
+        ({"n": 2, "seed": 2**64 - 1}, "seed", False),
+        ({"n": 3, "seed": 2**64 - 2}, "seed", True),
+        ({"seed": 2**64}, "seed", False),
+        ({"seed": -(2**63) - 1}, "seed", False),
+        ({"seed": True}, "seed", False),
+        ({"seed": 1.2}, "seed", False),
+        ({"top_k": True}, "top_k", False),
+    ],
+)
+def test_rejected_sampling_leaves_engine_reusable(
+    scheduler, multiprocess, options, field, keep_existing
+):
+    from vllm import SamplingParams
+    from vllm.v1.engine.core_client import SyncMPClient
+    from vllm.v1.engine.llm_engine import LLMEngine
+    from vllm.v1.serial_utils import MsgpackEncoder
+
+    from tests.v1.engine.test_inproc_engine_client import (
+        _frontend_state,
+        _input_processor,
+        _ordinary_request,
+        _output_processor,
+    )
+    from vllm_gr.platforms.npu.gr.admission import validate_ordinary_request
+    from vllm_gr.v1.engine.core_client import GRInprocClient
+    from vllm_gr.v1.engine.core_client_patch import apply_async_llm_patches
+
+    apply_async_llm_patches()
+    engine = object.__new__(LLMEngine)
+    engine.dp_group = None
+    engine.output_processor = _output_processor()
+    engine.input_processor = _input_processor()
+    engine.vllm_config = scheduler.vllm_config
+    socket = Mock()
+    if multiprocess:
+        # Exercise the native ADD packing and MessagePack encoder up to the socket.
+        client = object.__new__(SyncMPClient)
+        client.is_dp = client.engines_running = False
+        client.resources = Mock(engine_dead=False)
+        client.core_engine = b"0"
+        client.encoder = MsgpackEncoder()
+        client.input_socket = socket
+        engine.engine_core = client
+    else:
+        core = bare_core(scheduler, GREngineCore)
+        core._gr_validate_ordinary = validate_ordinary_request
+        engine.engine_core = object.__new__(GRInprocClient)
+        engine.engine_core.engine_core = core
+    if keep_existing:
+        other = _ordinary_request()
+        other.request_id = "other"
+        engine.add_request(other.request_id, other, other.sampling_params)
+    before = scheduler.requests.copy()
+    socket.reset_mock()
+
+    # The preprocessed prompt owns its params, even if a different argument is passed.
+    request = _ordinary_request()
+    request.sampling_params = SamplingParams(temperature=0.6, max_tokens=1, **options)
+    with pytest.raises(GRAdmissionError, match=field):
+        engine.add_request(request.request_id, request, SamplingParams())
+    socket.send_multipart.assert_not_called()
+    assert scheduler.requests == before
+    if keep_existing:
+        assert _frontend_state(engine.output_processor) == (1, 1, 0)
+        engine.abort_request(["other"])
+        if multiprocess:
+            socket.send_multipart.assert_called_once()
+            assert socket.send_multipart.call_args.args[0][1] == EngineCoreRequestType.ABORT.value
+            socket.reset_mock()
+
+    assert _frontend_state(engine.output_processor) == (0, 0, 0)
+    assert not engine.has_unfinished_requests()
+    assert not scheduler.waiting and not scheduler.requests
+
+    # The upper inclusive seed is valid for the final child.
+    valid = _ordinary_request()
+    valid.sampling_params = SamplingParams(
+        n=2, temperature=0.6, seed=2**64 - 2, max_tokens=1, detokenize=False
+    )
+    engine.add_request(request_id=valid.request_id, prompt=valid, params=valid.sampling_params)
+    children = list(engine.output_processor.request_states)
+    assert len(children) == 2 and engine.has_unfinished_requests()
+    if multiprocess:
+        assert [call.args[0][1] for call in socket.send_multipart.call_args_list] == [
+            EngineCoreRequestType.ADD.value,
+            EngineCoreRequestType.ADD.value,
+        ]
+    else:
+        assert set(scheduler.requests) == set(children)
+        engine.engine_core.abort_requests(children)
+    for child in children:
+        engine.output_processor.process_outputs(
+            [
+                EngineCoreOutput(
+                    request_id=child, new_token_ids=[1], finish_reason=FinishReason.LENGTH
+                )
+            ]
+        )
+    assert _frontend_state(engine.output_processor) == (0, 0, 0)
+    assert not engine.has_unfinished_requests()
+    if not multiprocess:
+        engine.engine_core.submit_gr_session(batch("next"))
+        assert set(scheduler.requests) == {"next"}
+
+
+@pytest.mark.l2
 def test_rollback_failure_stops_inproc_client_and_preserves_cause(scheduler, monkeypatch):
     from vllm.v1.engine.exceptions import EngineDeadError
 

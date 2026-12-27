@@ -147,8 +147,6 @@ def parse_args(*, quickstart: bool = False) -> argparse.Namespace:
     args = parser.parse_args()
     if args.cot and args.enable_thinking:
         parser.error("--cot and --enable-thinking are separate modes; choose one")
-    if args.constraint_backend == "npu" and (args.enable_thinking or args.cot):
-        parser.error("Native Ascend supports Beam Search only, without --enable-thinking or --cot")
     if args.cot and args.cot_max_tokens <= 0:
         parser.error("--cot-max-tokens must be positive")
     if args.cot and args.catalog is None:
@@ -158,6 +156,10 @@ def parse_args(*, quickstart: bool = False) -> argparse.Namespace:
             "constrained Beam requires --generated-steps 3 to match constraint_table_v1 depth"
         )
     if args.enable_thinking or args.cot:
+        if args.constraint_backend == "npu" and args.profile_dir is not None:
+            parser.error(
+                "--profile-dir is unsupported for NPU thinking modes; use --repeat instead"
+            )
         if args.prompt is None:
             parser.error("--prompt is required with --enable-thinking or --cot")
         if args.enable_thinking and (
@@ -213,6 +215,10 @@ def onerec_engine_kwargs(args: argparse.Namespace) -> dict[str, Any]:
     kwargs: dict[str, Any] = {}
     if args.constraint_backend == "cuda":
         kwargs["compilation_config"] = {"ir_enable_torch_wrap": False}
+    elif args.constraint_backend == "npu" and (
+        getattr(args, "cot", False) or getattr(args, "enable_thinking", False)
+    ):
+        kwargs["additional_config"] = {"ascend_gr": {"offline_thinking": True}}
     if args.profile_dir is not None:
         profile_dir = args.profile_dir.resolve()
         profile_dir.mkdir(parents=True, exist_ok=True)
@@ -789,10 +795,18 @@ def run(args: argparse.Namespace, artifact_path: Path | None = None) -> None:
         beam_config["prefill_graph_enabled"] = False
     dynamic_widths = getattr(args, "dynamic_beam_widths", None)
     result_width = getattr(args, "result_width", None)
+    max_num_seqs = max(args.beam_width, args.batch_size)
+    decode_capacity = 0
     if is_npu:
         beam_config["decode_graph_batch_size"] = args.batch_size
         if dynamic_widths is not None and len(dynamic_widths) > 1:
             beam_config["decode_graph_widths"] = sorted(set(dynamic_widths[:-1]))
+        if getattr(args, "cot", False):
+            # Constrained SID Decode consumes the preceding stage's retained
+            # beams. The final output width never becomes a model input.
+            peak_width = args.beam_width if dynamic_widths is None else max(dynamic_widths[:-1])
+            # The scheduler also requires at least one token per sequence.
+            decode_capacity = max(max_num_seqs, args.batch_size * peak_width)
     params = BeamSearchParams(
         beam_width=args.beam_width,
         dynamic_beam_widths=dynamic_widths,
@@ -818,8 +832,8 @@ def run(args: argparse.Namespace, artifact_path: Path | None = None) -> None:
         max_model_len=args.max_model_len,
         # The V1 input processor appends the begin token to every prompt, so a
         # B-wide Prefill schedules B * (input_len + 1) tokens, not B * input_len.
-        max_num_batched_tokens=max(args.max_model_len, prefill_capacity),
-        max_num_seqs=max(args.beam_width, args.batch_size),
+        max_num_batched_tokens=max(args.max_model_len, prefill_capacity, decode_capacity),
+        max_num_seqs=max_num_seqs,
         max_logprobs=max_candidates,
         gpu_memory_utilization=args.gpu_memory_utilization,
         enforce_eager=is_npu and args.execution == "eager",

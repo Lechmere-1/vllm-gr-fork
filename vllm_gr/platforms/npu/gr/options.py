@@ -15,16 +15,17 @@ NPU_UNCONSTRAINED_MAX_GENERATED_TOKENS = 6
 MAX_CONSTRAINED_TOP_K = 256
 
 
-def read_execution_options(config):
-    options = (config.additional_config or {}).get(OPTIONS_KEY, {})
+def read_execution_options(additional_config):
+    options = (additional_config or {}).get(OPTIONS_KEY, {})
     if isinstance(options, Mapping) and "stage_lm_head" in options:
         raise ValueError("ascend_gr.stage_lm_head has moved to gr.npu_stage_lm_head")
     if not isinstance(options, Mapping) or options.keys() - {
+        "offline_thinking",
         "enable_static_kernel",
         "enable_super_kernel",
     }:
         raise ValueError("Unknown Ascend GR backend option")
-    for key in ("enable_static_kernel", "enable_super_kernel"):
+    for key in ("enable_static_kernel", "enable_super_kernel", "offline_thinking"):
         if type(options.get(key, False)) is not bool:
             raise ValueError(f"Ascend {key} must be a boolean")
     return options

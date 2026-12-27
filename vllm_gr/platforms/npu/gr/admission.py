@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Check GR Beam requests against native worker capacity."""
+"""Check ordinary generation and Beam requests against native worker capabilities."""
 
 from __future__ import annotations
 
@@ -15,6 +15,41 @@ from vllm_gr.platforms.npu.gr.options import (
     candidate_capacity,
     validate_unconstrained_steps,
 )
+
+
+def validate_ordinary_request(req) -> None:
+    """Check the same request contract at Core admission and worker dispatch."""
+    from vllm_gr.sampling_params import validate_sampling_integers
+
+    if getattr(req, "lora_request", None) is not None:
+        raise GRDeviceRequestError("Offline thinking does not support LoRA")
+    # Mixed prompts carry placeholder token IDs at embedding positions.
+    # This runner passes only token IDs into the model.
+    if req.prompt_embeds is not None:
+        raise GRDeviceRequestError("Offline thinking requires token-only prompts")
+    params = req.sampling_params
+    if (
+        params is None
+        or params.n != 1
+        or params.num_logprobs is not None
+        or params.prompt_logprobs is not None
+        or params.prompt_logprob_token_ids is not None
+        or params.thinking_token_budget is not None
+        or params.trace_decode_token_ids is not None
+        or params.min_tokens
+        or params.presence_penalty
+        or params.frequency_penalty
+        or params.repetition_penalty != 1
+        or params.min_p
+        or params.logit_bias
+        or params.allowed_token_ids is not None
+        or params.bad_words
+        or params.structured_outputs is not None
+    ):
+        raise GRDeviceRequestError(
+            "Offline thinking supports temperature, top-k and top-p sampling"
+        )
+    validate_sampling_integers(params)
 
 
 def validate_gr_request(config, request) -> None:

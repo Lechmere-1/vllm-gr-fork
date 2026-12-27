@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import gc
 from abc import abstractmethod
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Protocol
@@ -376,7 +376,7 @@ class AscendModelRunner:
             raise
         self._weights_valid = True
 
-    def prepare_inputs(self, scheduler_output, *, decode_token_ids):
+    def prepare_inputs(self, scheduler_output, *, decode_token_ids, resumed_req_ids=()):
         cache = self.kv_cache
         if cache is None:
             raise RuntimeError("Ascend KV cache has not been initialized")
@@ -386,6 +386,7 @@ class AscendModelRunner:
             decode_token_ids,
             block_size=cache.block_size,
             num_blocks=cache.num_blocks,
+            resumed_req_ids=resumed_req_ids,
         )
 
     def get_model(self) -> Module:
@@ -580,6 +581,7 @@ class AscendModelRunner:
         scheduler_output: SchedulerOutput,
         *,
         decode_token_ids: Mapping[str, int],
+        resumed_req_ids: Collection[str] = (),
         logits_projection=None,
         output_request_ids: tuple[str, ...] | None = None,
         prepare_prefix_table=None,
@@ -596,7 +598,9 @@ class AscendModelRunner:
         cache = self.kv_cache
         if cache is None:
             raise RuntimeError("Ascend KV cache has not been initialized")
-        states, batch = self.prepare_inputs(scheduler_output, decode_token_ids=decode_token_ids)
+        states, batch = self.prepare_inputs(
+            scheduler_output, decode_token_ids=decode_token_ids, resumed_req_ids=resumed_req_ids
+        )
         req_ids = batch.req_ids
         logits_indices = batch.logits_indices
         if output_request_ids is not None and output_request_ids != req_ids:

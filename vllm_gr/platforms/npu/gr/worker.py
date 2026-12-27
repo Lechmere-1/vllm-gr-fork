@@ -10,7 +10,7 @@ from vllm_ascend_native.worker.model_runner import AscendModelRunner
 from vllm_ascend_native.worker.worker import AscendWorker
 from vllm_gr.v1.worker.readiness import worker_backend_readiness
 
-from .config import needs_stage_adapter
+from .config import needs_stage_adapter, ordinary_generation_enabled
 from .runtime import check_runtime
 
 
@@ -69,7 +69,12 @@ class AscendGRWorker(AscendWorker):
         model = self.vllm_config.model_config
         features = model_features(model.hf_config.model_type)
         # The compiler receives the vLLM config, independent of the runner instance.
-        if self._stage_adapter is not None:
+        adapter = self._stage_adapter
+        if adapter is not None:
+            if ordinary_generation_enabled(self.vllm_config):
+                from .thinking import ThinkingStageAdapter
+
+                adapter = ThinkingStageAdapter(adapter, self.vllm_config.max_concurrent_batches)
             text = getattr(model, "hf_text_config", model.hf_config)
             options = self.vllm_config.additional_config
             options["ascend_fused_qkv"] = model_features(text.model_type).fused_qkv and options.get(
@@ -78,7 +83,7 @@ class AscendGRWorker(AscendWorker):
         return AscendModelRunner(
             self.vllm_config,
             self.device,
-            stage_adapter=self._stage_adapter,
+            stage_adapter=adapter,
             beam_provider=provider,
             unquantized_moe=features.unquantized_moe,
         )

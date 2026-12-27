@@ -194,6 +194,18 @@ class GREngineCore(EngineCore):
         if config.beam_max_width is not None:
             self.scheduler.bind_gr_trie_count(trie_count)
 
+    def add_request(self, request, request_wave: int = 0) -> None:
+        # Beam members already passed batch admission and use internal logprobs.
+        validate = getattr(self, "_gr_validate_ordinary", None)
+        if validate is not None and getattr(request, "gr_batch_request", None) is None:
+            from vllm_gr.platforms.errors import GRDeviceRequestError
+
+            try:
+                validate(request)
+            except GRDeviceRequestError as exc:
+                raise GRAdmissionError(str(exc)) from exc
+        super().add_request(request, request_wave)
+
     def is_gr_session_retired(self, session_id: str) -> bool:
         """Query on the Core thread without blocking the next BatchQueue drain."""
         # Cancellation can race with rejection on a non-Beam Core. Its
