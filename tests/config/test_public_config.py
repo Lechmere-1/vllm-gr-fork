@@ -75,6 +75,38 @@ def test_native_sid_stage_config_requires_explicit_worker_decision(tmp_path: Pat
     assert config.beam_sid_stage_vocab and config.beam_worker_decision is True
 
 
+def test_cached_prefill_specs_round_trip(tmp_path: Path) -> None:
+    path = tmp_path / "cached.yaml"
+    path.write_text('gr:\n  npu_cached_prefill_specs: ["4x896+105", "1x128+2,1x384+3"]\n')
+    cfg = load_gr_config(path)
+    assert cfg.deployment.npu_cached_prefill_specs == ("4x896+105", "1x128+2,1x384+3")
+    assert gr_config_from_mapping(json.loads(json.dumps(gr_config_to_mapping(cfg)))) == cfg
+    assert (
+        load_gr_config(
+            path, overrides={"npu_cached_prefill_specs": []}
+        ).deployment.npu_cached_prefill_specs
+        == ()
+    )
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "specs",
+    [
+        None,
+        "4x896+105",
+        [1],
+        ["1x0+2"],
+        ["1x127+2"],
+        ["1x128+0"],
+        ["8x128+2,1x128+3"],
+        ["1x128+2"] * 9,
+    ],
+)
+def test_invalid_cached_prefill_specs(specs: object) -> None:
+    with pytest.raises(ValueError, match="npu_cached_prefill_specs"):
+        gr_config_from_mapping({"gr": {"npu_cached_prefill_specs": specs}})
+
+
 def test_default_document_declares_every_public_option() -> None:
     settings = read_settings(COMMON_ENGINE_CONFIG)["gr"]
     # The packaged schedules determine both capacities.

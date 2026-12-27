@@ -14,9 +14,9 @@ monotonic clock and a final ``torch.npu.synchronize()`` completion fence. A
 repeated call qualifies as a hit only with observed full-prefix reuse.
 
 In graph mode, ``engine_config.measured_prefill_graph`` reports each worker's
-TND and BSND replays during canonical calls only. The replay rate includes
-oversized calls. The cold capture ceiling describes the configured policy
-and does not identify which individual calls ran eagerly.
+TND, BSND and optional cached BNSD replays during canonical calls only.
+The replay rate includes oversized calls. The cold capture ceiling describes
+the configured policy and does not identify which individual calls ran eagerly.
 
 A post-canonical diagnostic pass then re-measures a subset of the batches with
 ``torch.npu.Event`` stage timing modeled on the GPU CUDA-event code in
@@ -933,7 +933,10 @@ def summarize_prefill_graph(
         return {"unavailable": "missing Prefill replay counters"}
 
     deltas: dict[str, int] = {}
-    for layout in ("TND", "BSND"):
+    for layout in ("TND", "BSND", "BNSD"):
+        # Only workers with cached Prefill specs expose the BNSD counter.
+        if layout == "BNSD" and layout not in start and layout not in end:
+            continue
         first, last = start.get(layout), end.get(layout)
         if type(first) is not int or type(last) is not int or not 0 <= first <= last:
             return {"unavailable": f"invalid {layout} replay counters"}

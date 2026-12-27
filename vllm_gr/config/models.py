@@ -9,6 +9,8 @@ from dataclasses import dataclass, field, fields, replace
 from enum import Enum
 from pathlib import Path
 
+import regex as re
+
 from vllm_gr.config.schema import ConfigFieldSpec
 
 CONSTRAINT_TABLE_FORMAT = "constraint_table_v1"
@@ -68,6 +70,25 @@ class UserKVConfig:
                 raise ValueError(f"gr.user_kv.{name} must be a positive integer")
 
 
+def parse_cached_prefill_spec(spec: str) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Expand ordered repeats of cached+query lengths into the native FIA signature."""
+    starts = [0]
+    lengths: list[int] = []
+    for group in spec.split(","):
+        match = re.fullmatch(r"([1-8])x([1-9][0-9]*)\+([1-9][0-9]*)", group.strip())
+        if not match:
+            raise ValueError("gr.npu_cached_prefill_specs expects countxcached+query groups")
+        count, cached, query = map(int, match.groups())
+        if cached % 128 or len(lengths) + count > 8:
+            raise ValueError(
+                "gr.npu_cached_prefill_specs requires full 128-token cached pages and at most 8 rows"
+            )
+        for _ in range(count):
+            starts.append(starts[-1] + query)
+            lengths.append(cached + query)
+    return tuple(starts), tuple(lengths)
+
+
 @dataclass(frozen=True, slots=True)
 class DeploymentOptions:
     """Settings serialized with the engine, including request/worker defaults."""
@@ -83,6 +104,7 @@ class DeploymentOptions:
     """Allowed prompt counts per Beam request across all backends, including eager mode."""
     prefill_kv_bound: int | None = None
     npu_bsnd_capture_specs: str = ""
+    npu_cached_prefill_specs: tuple[str, ...] = ()
     npu_stage_lm_head: bool = True
     head_slice: int | str = "auto"
     head_slice_min_rows: int = 1024
@@ -176,6 +198,16 @@ class DeploymentOptions:
             raise ValueError("gr.dense_prefill must be off, fa2 or cudnn")
         if not isinstance(self.npu_bsnd_capture_specs, str):
             raise ValueError("gr.npu_bsnd_capture_specs requires a string")
+        specs = self.npu_cached_prefill_specs
+        if (
+            not isinstance(specs, (tuple, list))
+            or len(specs) > 8
+            or not all(isinstance(spec, str) for spec in specs)
+        ):
+            raise ValueError("gr.npu_cached_prefill_specs requires a list of at most 8 strings")
+        for spec in specs:
+            parse_cached_prefill_spec(spec)
+        object.__setattr__(self, "npu_cached_prefill_specs", tuple(specs))
         if self.prefix_calibration_path is not None and not isinstance(
             self.prefix_calibration_path, str
         ):
