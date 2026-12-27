@@ -48,6 +48,8 @@ class AscendAsyncBeamOutput(AsyncModelRunnerOutput):
         self._source = source
         self._payload = payload
         self._event = event
+        self.discard_history = False
+        self.completed_terminal = None
         self._output = None
         self._error: BaseException | None = None
         self._lock = Lock()
@@ -76,13 +78,16 @@ class AscendAsyncBeamOutput(AsyncModelRunnerOutput):
                     terminal = self._output_handler.format_terminal(
                         self._payload, self.metadata, self.request_ids, self.steps
                     )
+                    output = self._output_handler.attach_stage_receipt(
+                        self._model_output, self.metadata, terminal, resources_released=True
+                    )
+                    # Leave interpretation of the terminal result to its owner.
+                    self.completed_terminal = terminal
                 finally:
                     # The copy event fences serving-stream work and D2H. Even
                     # a host conversion failure can release the device owner.
                     self.owner._complete_terminal(self)
-                self._output = self._output_handler.attach_stage_receipt(
-                    self._model_output, self.metadata, terminal, resources_released=True
-                )
+                self._output = output
                 return self._output
             except BaseException as error:
                 self._error = error

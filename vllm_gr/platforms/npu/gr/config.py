@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from vllm_gr.config import GRAttentionBackend, GRConfig, resolve_candidate_width
 from vllm_gr.config.models import ConstraintBackendKind, runtime_constraint_table
+from vllm_gr.platforms.npu.gr.beam.registry import resolve_beam_model
 from vllm_gr.platforms.npu.gr.options import (
     read_execution_options,
     validate_unconstrained_steps,
@@ -46,7 +47,10 @@ def resolve_options(config, *, model=None):
             )
     resolved = dict(options)
     if canonical or gr.beam_sid_stage_vocab:
-        enabled = gr.deployment.npu_stage_lm_head
+        spec = resolve_beam_model(config)
+        enabled = gr.deployment.npu_stage_lm_head and (
+            spec is None or spec.capabilities.supports_stage_projection
+        )
         if model is not None and enabled:
             from vllm_gr.platforms.npu.gr.beam.projection import StageProjection
 

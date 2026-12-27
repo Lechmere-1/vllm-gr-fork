@@ -18,7 +18,7 @@ from .options import beam_capacity
 from .runtime import use_offline_beam_kernels
 
 
-def build_graph_manager(runner, gr, options, *, constrained=False):
+def build_graph_manager(runner, gr, options, *, constrained=False, staged=False):
     config = runner.vllm_config
     deployment = gr.deployment
     table = runtime_constraint_table(gr)
@@ -27,24 +27,29 @@ def build_graph_manager(runner, gr, options, *, constrained=False):
         batch_sizes=deployment.beam_batch_sizes,
         prefill_kv_bound=deployment.prefill_kv_bound,
         steps=max(0, gr.beam_max_decode_steps - 1),
-        widths=gr.beam_graph_widths or (),
-        decode_graphs=gr.beam_graph_active,
+        widths=() if staged else gr.beam_graph_widths or (),
+        decode_graphs=not staged and gr.beam_graph_active,
         width=gr.beam_max_width,
         batch=gr.beam_graph_batch_size,
         prefill_buckets=tuple(get_default_buckets(config))
-        if deployment.prefill_graph_enabled
+        if not staged and deployment.prefill_graph_enabled
         else (),
         bsnd_specs=deployment.npu_bsnd_capture_specs,
-        cached_specs=tuple(
-            map(parse_cached_prefill_spec, deployment.npu_cached_prefill_specs or ())
-        ),
+        cached_specs=()
+        if staged
+        else tuple(map(parse_cached_prefill_spec, deployment.npu_cached_prefill_specs or ())),
         generation=CONSTRAINT_TABLE_MAX_DECODE_STEPS if table is not None and table.enabled else 1,
         offline=building_offline_llm(),
         offline_beam=use_offline_beam_kernels(config),
         user_kv=gr.user_kv.enabled,
-        repeat_prefill_shapes=gr.user_kv.repeat_prefill_shapes,
+        repeat_prefill_shapes=() if staged else gr.user_kv.repeat_prefill_shapes,
         user_kv_max_blocks=gr.user_kv.max_blocks or 0,
         prefix_caching=deployment.prefix_policy != "off",
         piecewise_supported=lambda: projection_capabilities(runner.get_model()).piecewise_capture,
     )
+    if staged:
+        # Dependent stages retain each other's outputs instead of paged KV.
+        from .qwen3_5.acl_graph import HybridGraphManager
+
+        return HybridGraphManager(runner, settings, options, gr=gr, constrained=constrained)
     return AscendGraphManager(runner, settings, options, constrained=constrained)
