@@ -28,6 +28,7 @@ TRITON_KERNELS = {
     "platforms/npu/ops/catalog_mask.py",
     "platforms/npu/ops/catalog_scoring.py",
     "platforms/npu/ops/qkv_kernel.py",
+    "platforms/npu/ops/repeat_delta_kernel.py",
     "v1/attention/backends/beam_prefix_kernels.py",
     "v1/attention/backends/beam_short_suffix.py",
     "v1/attention/backends/beam_short_suffix_fa2.py",
