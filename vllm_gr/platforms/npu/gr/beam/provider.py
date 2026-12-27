@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from functools import partial
 from typing import TYPE_CHECKING
 
 from vllm_gr.v1.worker.model_runner_contracts import UserKVGraphReplayRejected
@@ -22,10 +24,10 @@ def close_attention(runner):
     close_gr_attention(runner)
 
 
-def warmup(runner):
-    from .warmup import warmup_beam_ops
+def prepare_warmup(runner) -> Callable[[], None]:
+    from .warmup import reserve_exclusion_index, warmup_beam_ops
 
-    warmup_beam_ops(runner)
+    return partial(warmup_beam_ops, runner, index=reserve_exclusion_index(runner))
 
 
 def initialize_beam(runner, gr, options, *, output_handler, sid_token_ids):
@@ -51,11 +53,20 @@ def initialize_beam(runner, gr, options, *, output_handler, sid_token_ids):
             dtype=model.dtype,
             max_rows=rows,
         )
+        # Keep the startup bound across reloads, including after a narrower Trie.
+        max_refill_degree = (
+            runner.constraint_backend.info.table_metadata.max_prefix2_degree
+            if getattr(gr, "enable_sid_exclusions", False) and runner.constraint_backend is not None
+            else None
+        )
         versioned_table = versioned_constraint_table(
             runner,
             runner.constraint_backend,
             prepare_backend=lambda runner, backend: prepare_constraint_backend(
-                runner, backend, stage_lm_head=bool(options.get("stage_lm_head"))
+                runner,
+                backend,
+                stage_lm_head=bool(options.get("stage_lm_head")),
+                max_refill_degree=max_refill_degree,
             ),
             validate_activation=validate_constraint_activation,
         )

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import numpy as np
 
+from vllm_gr.v1.beam import batch_contracts
 from vllm_gr.v1.beam.batch_contracts import (
     BEAM_BATCH_PROTOCOL_VERSION,
     BeamBatchFailure,
@@ -22,6 +23,8 @@ from vllm_gr.v1.beam.dispatch import (
     GRWorkerResult,
 )
 from vllm_gr.v1.worker.outputs import GRModelRunnerOutput
+
+from .beam.sid_exclusions import EMPTIED_BY_EXCLUSIONS
 
 logical_output = GRModelRunnerOutput.logical
 
@@ -91,6 +94,18 @@ def _format_stopped_rows(tokens, parents, scores, stop_ids, prompt_len, penalty,
     return tuple(outputs)
 
 
+def _empty_failure(i: int) -> BeamBatchFailure:
+    # Use the shared constructor when the public exclusion API is installed.
+    shared = getattr(batch_contracts, "emptied_prompt_failure", None)
+    if shared is not None:
+        return shared(i)
+    return BeamBatchFailure(
+        "excluded_sids_emptied_prompt",
+        f"excluded_sids removed every candidate of prompt {i} at SID step 2",
+        i,
+    )
+
+
 def format_terminal(payload, metadata, request_ids, steps):
     """Materialize owned terminal columns/rows after the D2H event completes."""
     options = metadata.output_options
@@ -100,9 +115,16 @@ def format_terminal(payload, metadata, request_ids, steps):
         metadata.num_prompt_tokens_by_request or (metadata.num_prompt_tokens,) if stop_ids else ()
     )
     packed = payload.numpy()
+    # A generic empty row must not hide an explicit exclusion failure later
+    # in the same batch. Keep the first explicit prompt in request order.
+    excluded = np.flatnonzero(packed[:, 0, -1] == EMPTIED_BY_EXCLUSIONS)
+    if excluded.size:
+        return BeamBatchResult(
+            BEAM_BATCH_PROTOCOL_VERSION, metadata.session_id, None, _empty_failure(int(excluded[0]))
+        )
     items = []
     for i, rid in enumerate(request_ids):
-        rows = packed[i, packed[i, :, -1] != 0]
+        rows = packed[i, packed[i, :, -1] > 0]
         count = len(rows)
         if not count:
             return BeamBatchResult(

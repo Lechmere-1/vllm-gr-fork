@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import gc
 from abc import abstractmethod
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Protocol
@@ -75,7 +75,7 @@ class ConstraintProvider(Protocol):
     def initialize_beam(self, runner, settings, options, *, output_handler, sid_token_ids): ...
     def profile_constraint_prefill(self, runner, backend): ...
     def profile_constraint_decode(self, runner, budget): ...
-    def warmup(self, runner): ...
+    def prepare_warmup(self, runner) -> Callable[[], None]: ...
     def close_attention(self, runner): ...
 
 
@@ -665,13 +665,17 @@ class AscendModelRunner:
         for size in sizes:
             if type(size) is not int or not 1 <= size <= total:
                 raise ValueError(f"Unsupported Ascend compile size: {size}")
+        warmup = None
+        if self.beam_execution is not None:
+            assert self.beam_provider is not None
+            # Keep any provider-owned reservations live across all forward probes.
+            warmup = self.beam_provider.prepare_warmup(self)
         self._profile_tokens(total)
         for size in sorted(set(sizes)):
             if size != total:
                 self._profile_tokens(size)
-        if self.beam_execution is not None:
-            assert self.beam_provider is not None
-            self.beam_provider.warmup(self)
+        if warmup is not None:
+            warmup()
 
     @torch.inference_mode()
     def profile_full_logits(self, rows: int) -> torch.Tensor:

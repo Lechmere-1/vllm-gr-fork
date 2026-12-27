@@ -41,6 +41,7 @@ from vllm_gr.v1.worker.model_runner_contracts import UserKVGraphReplayRejected
 
 from .candidates import select_sid_stage_candidates, select_unconstrained_candidates
 from .projection import StageProjection, StageVocabulary
+from .sid_exclusions import EMPTIED_BY_EXCLUSIONS, SidExclusions
 
 if TYPE_CHECKING:
     from vllm_ascend_native.beam.state import BeamState
@@ -121,8 +122,17 @@ def _suffix_shapes(
     return tuple(profiles)
 
 
-def prepare_constraint_backend(runner, backend, *, stage_lm_head: bool) -> None:
+def prepare_constraint_backend(
+    runner, backend, *, stage_lm_head: bool, max_refill_degree: int | None = None
+) -> None:
     """Prepare compact data and projection only for the selected plan."""
+    if max_refill_degree is not None:
+        degree = backend.info.table_metadata.max_prefix2_degree
+        if degree > max_refill_degree:
+            raise ValueError(
+                f"Trie degree {degree} exceeds the profiled SID exclusion refill "
+                f"degree {max_refill_degree}. Restart with the wider Trie."
+            )
     backend.prepare_stage_vocab(stage_lm_head)
     if stage_lm_head and backend.stage_vocab is not None:
         backend.refresh_stage_projection(runner.get_model())
@@ -199,6 +209,7 @@ class AscendBeamExecution:
         self._prompt_block_rows = ()
         self._decode_block_table: torch.Tensor | None = None
         self.trie_ids: tuple[int, ...] = ()
+        self._exclusions: SidExclusions | None = None
         self.request_ids: tuple[str, ...] = ()
         self.last_retirement = None
         self._failed = False
@@ -405,6 +416,14 @@ class AscendBeamExecution:
                 if self.constraint_backend is not None:
                     self._active_version, self._active_backend = self.constraint_backend.acquire()
                 self.trie_ids = tuple(item.trie_id for item in metadata.session_init.items)
+                if getattr(self.gr_config, "enable_sid_exclusions", False):
+                    self._exclusions = SidExclusions.from_items(
+                        metadata.session_init.items, self.runner.device
+                    )
+                    if self._exclusions is not None and (
+                        self._active_backend is None or metadata.beam_params.max_tokens != 3
+                    ):
+                        raise ValueError("excluded_sids requires three-token table mode")
                 self._prepare_session_inputs(metadata, view)
                 plan = metadata.user_kv_plan
                 result = self.runner.execute_step(
@@ -612,6 +631,7 @@ class AscendBeamExecution:
             )
         temperatures = self._temperatures
         assert logits is not None and temperatures is not None
+        emptied = None
         if self._active_backend is not None:
             prefixes = torch.zeros(
                 (view.num_execution_rows, 3), dtype=torch.int32, device=logits.device
@@ -620,13 +640,19 @@ class AscendBeamExecution:
                 prefixes[:, : metadata.stage_index].copy_(
                     self.beams.sequences.reshape(view.num_execution_rows, -1).to(torch.int32)
                 )
-            candidates = self._active_backend.select_for_rows(
-                logits.contiguous(),
-                ConstraintMetadata(
-                    prefixes, temperatures, metadata.stage_index, view.candidate_top_k
-                ),
-                view.expand_per_request(self.trie_ids),
+            selection = ConstraintMetadata(
+                prefixes, temperatures, metadata.stage_index, view.candidate_top_k
             )
+            roots = view.expand_per_request(self.trie_ids)
+            if metadata.stage_index == 2 and self._exclusions is not None:
+                assert self.beams is not None
+                candidates, emptied = self._active_backend.select_excluding(
+                    logits.contiguous(), selection, roots, self._exclusions, self.beams.scores
+                )
+            else:
+                candidates = self._active_backend.select_for_rows(
+                    logits.contiguous(), selection, roots
+                )
         elif self.sid_vocab is not None:
             candidates = select_sid_stage_candidates(
                 logits,
@@ -671,7 +697,7 @@ class AscendBeamExecution:
         self.previous = metadata
         output = self.output_handler.logical_output(view.request_ids)
         if metadata.is_last_stage:
-            return self._terminal(metadata, view, output)
+            return self._terminal(metadata, view, output, emptied)
         if metadata.kind is GRStageKind.DECODE:
             assert metadata.decode_step is not None
             self._reorder_suffix(view, decision, metadata.decode_step)
@@ -691,7 +717,7 @@ class AscendBeamExecution:
         self.suffix.reorder_to(target, decision.parent_indices, self._suffix_scratch)
         self.suffix = target
 
-    def _pack_terminal(self, metadata):
+    def _pack_terminal(self, metadata, emptied=None):
         options = metadata.output_options
         assert self.beams is not None
         params = metadata.beam_params
@@ -705,6 +731,11 @@ class AscendBeamExecution:
             include_parents=options.include_parent_beam_indices,
             include_scores=options.include_cumulative_logprob or stop_aware,
         )
+        if emptied is not None:
+            # Keep the one-copy payload and distinguish exhaustion from padding.
+            packed[..., -1].masked_fill_(
+                emptied[:, None] & ~result.valid_mask, EMPTIED_BY_EXCLUSIONS
+            )
         return packed, result.steps
 
     def _copy_terminal(self, packed):
@@ -723,8 +754,8 @@ class AscendBeamExecution:
             event.record(stream)
         return self._terminal_host_buffer, event
 
-    def _terminal(self, metadata, view, output):
-        packed, steps = self._pack_terminal(metadata)
+    def _terminal(self, metadata, view, output, emptied=None):
+        packed, steps = self._pack_terminal(metadata, emptied)
         # Retain the source even if enqueue/event recording fails. Explicit
         # retirement then fences the failed stage before freeing its storage.
         self._terminal_source = packed
@@ -781,6 +812,7 @@ class AscendBeamExecution:
         self._prompt_block_rows = ()
         self._decode_block_table = None
         self.trie_ids = ()
+        self._exclusions = None
         version, self._active_version = self._active_version, None
         self._active_backend = None
         if version is not None:

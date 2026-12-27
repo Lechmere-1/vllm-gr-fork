@@ -62,8 +62,20 @@ def _warmup_shapes(gr, scheduler, workspace):
                 yield batch, widths, candidates
 
 
+def reserve_exclusion_index(runner) -> torch.Tensor | None:
+    """Mirror the session's dense SID index from the first forward through the final sort."""
+    gr = getattr(runner.beam_execution, "gr_config", None)
+    if gr is None or not getattr(gr, "enable_sid_exclusions", False):
+        return None
+    from vllm_gr import config
+
+    batch, _ = beam_capacity(gr, runner.vllm_config.scheduler_config)
+    limit = getattr(config, "MAX_EXCLUDED_SIDS_PER_PROMPT", 4096)
+    return torch.full((2, batch, limit), -1, dtype=torch.int64, device=runner.device)
+
+
 @torch.inference_mode()
-def warmup_beam_ops(runner) -> None:
+def warmup_beam_ops(runner, *, index=None) -> None:
     execution = runner.beam_execution
     workspace = runner.beam_workspace
     if execution is None or workspace is None:
@@ -71,7 +83,9 @@ def warmup_beam_ops(runner) -> None:
     gr = execution.gr_config
     scheduler = runner.vllm_config.scheduler_config
     if runner.candidate_workspace is None:
-        _profile_constraint_selection(runner, current_backend(execution.constraint_backend))
+        _profile_constraint_selection(
+            runner, current_backend(execution.constraint_backend), index=index
+        )
     for batch, widths, candidate_widths in _warmup_shapes(gr, scheduler, workspace):
         _warmup_shape(runner, batch, widths, candidate_widths)
     runner.synchronize()
@@ -85,11 +99,14 @@ def validate_constraint_activation(runner, backends) -> None:
     # Async output can clear the owner before releasing its table lease.
     # Pin credited buffers through the fence. Temporary forward, reorder and
     # terminal allocations have different lifetimes and must not be added.
+    index = reserve_exclusion_index(runner)
     budget = runner.beam_execution.suffix_memory_budget()
     try:
         for backend in backends:
             runner.profile_constraint_prefill(backend)
-            _profile_constraint_selection(runner, backend, include_full_head=False, budget=budget)
+            _profile_constraint_selection(
+                runner, backend, include_full_head=False, budget=budget, index=index
+            )
         # All versions share the decoder. Check its transient allocations
         # separately from head projection, sorting and suffix reorder.
         runner.profile_constraint_decode(budget)
@@ -228,7 +245,7 @@ def _profile_beam_advance(runner, batch, step, selected):
 
 @torch.inference_mode()
 def _profile_constraint_selection(
-    runner, backend, *, include_full_head: bool = True, budget=None
+    runner, backend, *, include_full_head: bool = True, budget=None, index=None
 ) -> None:
     model = runner.vllm_config.model_config
     scheduler = runner.vllm_config.scheduler_config
@@ -265,6 +282,11 @@ def _profile_constraint_selection(
             # Sampling can copy a strided full head. Keep its original storage
             # alongside that copy through selection for every routing pattern.
             contiguous = logits.contiguous()
+            if step == CONSTRAINT_TABLE_MAX_DECODE_STEPS - 1 and index is not None:
+                # Profile the largest prompt list storage at this reachable
+                # row count while both the projection and suffix are live.
+                batch = max(b for count, b in shapes if count == rows)
+                backend.profile_exclusions(contiguous, metadata, batch, index)
             for roots in groups[:-1]:
                 backend.select_for_rows(contiguous, metadata, roots)
             selected = backend.select_for_rows(contiguous, metadata, groups[-1])
