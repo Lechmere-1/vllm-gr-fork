@@ -14,6 +14,7 @@ from vllm_gr.platforms.interface import GRPlatform
 from .. import require_v2_model_runner
 from . import options as backend_config
 from .admission import validate_gr_request
+from .beam.registry import resolve_beam_model
 from .config import needs_stage_adapter, resolve_options
 from .runtime import check_runtime, check_triton_environment
 
@@ -34,6 +35,14 @@ class AscendGRPlatform(GRPlatform, AscendPlatform):
     supports_dynamic_width = True
     supports_sid_stage_vocab = True
     supports_online_trie_reload = True
+
+    def get_beam_capabilities(self, config):
+        spec = resolve_beam_model(config)
+        return spec.capabilities if spec is not None else None
+
+    def get_managed_attention_head_size(self, config) -> int | None:
+        # The dense hybrid adapter runs GQA itself, outside native paged attention.
+        return 256 if resolve_beam_model(config) is not None else None
 
     def get_gr_worker_cls(self) -> str:
         return "vllm_gr.platforms.npu.gr.worker.AscendGRWorker"
@@ -96,6 +105,8 @@ class AscendGRPlatform(GRPlatform, AscendPlatform):
 
     def beam_kv_geometry(self, config):
         hf = config.model_config.hf_config
+        if resolve_beam_model(config) is not None:
+            hf = hf.text_config
         return hf.num_key_value_heads, hf.head_dim
 
     def validate_constraint_backend(self, *, device, dtype, max_rows, max_top_k):
