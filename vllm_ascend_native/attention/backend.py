@@ -37,7 +37,12 @@ class AscendAttentionBackend(AttentionBackend):
 
     @classmethod
     def get_supported_head_sizes(cls) -> list[int]:
-        return [128]
+        from vllm.config import get_current_vllm_config_or_none
+
+        from ..platform import managed_attention_head_size
+
+        size = managed_attention_head_size(get_current_vllm_config_or_none())
+        return [128] if size is None else [size]
 
     @classmethod
     def get_supported_kernel_block_sizes(

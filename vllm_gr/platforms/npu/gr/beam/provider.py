@@ -88,7 +88,11 @@ def initialize_beam(runner, gr, options, *, output_handler, sid_token_ids):
         from ..graph import build_graph_manager
 
         runner.graph_manager = build_graph_manager(
-            runner, gr, options, constrained=versioned_table is not None
+            runner,
+            gr,
+            options,
+            constrained=versioned_table is not None,
+            staged=getattr(runner, "model_spec", None) is not None,
         )
 
 
