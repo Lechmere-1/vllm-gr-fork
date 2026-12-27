@@ -46,6 +46,20 @@ class EagerStepOutput:
     logits: torch.Tensor | None
 
 
+def _fresh_disjoint(batch: EagerInputBatch, output: SchedulerOutput) -> bool:
+    # prepare_input_batch checked every page and the full uncached suffix.
+    # Reject shared pages before any graph writes, without scanning token slots.
+    tables = batch.block_tables
+    return (
+        bool(batch.req_ids)
+        and len(output.scheduled_new_reqs) == len(batch.req_ids)
+        and not output.scheduled_cached_reqs.req_ids
+        and not output.kv_cache_block_copies
+        and not any(r.num_computed_tokens or r.replay_start for r in output.scheduled_new_reqs)
+        and len({p for row in tables for p in row}) == sum(map(len, tables))
+    )
+
+
 def _weight_storage_signature(model):
     if not isinstance(model, torch.nn.Module):
         return None
@@ -229,7 +243,9 @@ class AscendModelRunner:
         if not model.enforce_eager:
             from .acl_graph import AscendGraphManager
 
-            self.graph_manager = AscendGraphManager(self, gr, options)
+            self.graph_manager = AscendGraphManager(
+                self, gr, options, constrained=versioned_table is not None
+            )
         initialize_gr_attention(self)
 
     def capture_startup_graphs(self):
@@ -662,6 +678,8 @@ class AscendModelRunner:
         metadata = AscendMetadataBuilder.build_native(
             batch.query_start_loc, batch.seq_lens, block_table, slots, self._mask()
         )
+        if getattr(self.graph_manager, "use_zero_page", False) and user_kv_prefill is None:
+            metadata.fresh_disjoint = _fresh_disjoint(batch, scheduler_output)
         logits = self._forward(
             tokens,
             positions,

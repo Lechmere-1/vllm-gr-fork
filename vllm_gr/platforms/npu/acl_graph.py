@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import logging
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -28,7 +29,10 @@ from .beam_state import PackedSuffixKV
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 
+    from .kv_cache import PagedKVCache
     from .piecewise_graph import BeamPiecewiseDescriptor
+
+logger = logging.getLogger(__name__)
 
 
 @contextmanager
@@ -75,7 +79,7 @@ class PrefillGraph:
     ids: torch.Tensor
     positions: torch.Tensor
     slots: torch.Tensor
-    scratch_slots: torch.Tensor
+    scratch_slots: torch.Tensor | None
     block_table: torch.Tensor
     max_kvlen: int
     graph: object = None
@@ -86,6 +90,7 @@ class PrefillGraph:
     workspaces: dict = field(default_factory=dict)
     lses: dict = field(default_factory=dict)
     shared_workspaces: list[torch.Tensor] | None = None
+    zero_cache: PagedKVCache | None = field(default=None, repr=False)
     _last_update_signature: tuple[Any, ...] | None = field(default=None, init=False, repr=False)
 
     @property
@@ -222,7 +227,7 @@ def super_kernel_scope(enabled):
 class AscendGraphManager:
     """Startup capture, runtime replay-only, with exact Beam geometry."""
 
-    def __init__(self, runner, gr, options):
+    def __init__(self, runner, gr, options, *, constrained=False):
         self.runner = runner
         self.device = runner.device
         self.gr = gr
@@ -269,13 +274,26 @@ class AscendGraphManager:
             self.buckets = ()
             self.bsnd_specs = ()
         self.cols = (max_context + 127) // 128
-        # ScatterPaKvCache requires unique, nonnegative slots. Extra pages
-        # are private to graph padding and never visible to the scheduler.
-        self.extra_blocks = (max(self.buckets) + 127) // 128 + self.max_batch if self.buckets else 0
         self.cached_specs = self._cached_prefill_shapes(config)
-        for _, lengths in self.cached_specs:
-            # Dummy prefixes must also fit when profiling with zero real pages.
-            self.extra_blocks = max(self.extra_blocks, sum((n + 127) // 128 for n in lengths))
+        # Native ScatterPaKvCache needs a unique, nonnegative slot per row.
+        # With masked writes only one private, read-only page is needed for FIA.
+        reason = self._zero_page_fallback(config, constrained)
+        self.use_zero_page = reason is None
+        if self.use_zero_page:
+            self.extra_blocks = 1
+        else:
+            self.extra_blocks = (
+                (max(self.buckets) + 127) // 128 + self.max_batch if self.buckets else 0
+            )
+            for _, lengths in self.cached_specs:
+                # Dummy prefixes must also fit when profiling with zero real pages.
+                self.extra_blocks = max(self.extra_blocks, sum((n + 127) // 128 for n in lengths))
+        logger.info(
+            "Ascend Prefill KV padding policy=%s extra_blocks=%d%s",
+            "zero_page" if self.use_zero_page else ("scratch" if self.buckets else "none"),
+            self.extra_blocks,
+            f" reason={reason}" if reason else "",
+        )
         self.decode = {}
         self.prefill = {}
         self.pool = None
@@ -327,6 +345,75 @@ class AscendGraphManager:
                 shapes.add((starts, lengths))
         return tuple(sorted(shapes, reverse=True))
 
+    def _zero_page_fallback(self, config, constrained: bool) -> str | None:
+        """Explain the first incompatible condition before profiling any bucket."""
+        if not self.buckets:
+            return "Prefill graphs disabled"
+        if not constrained:
+            return "unconstrained Beam Search"
+        if self.bsnd_specs:
+            return "BSND capture enabled"
+        # Inspect resolved buckets, including small cache-hit buckets and clamped sizes.
+        for n in self.buckets:
+            if n % 8 or not 8 <= n <= 81920:
+                return (
+                    f"TND bucket={n} must be a multiple of 8 in [8, 81920] "
+                    f"(gr.prefill_kv_bound={self.gr.deployment.prefill_kv_bound})"
+                )
+
+        from vllm import envs
+
+        from vllm_gr.engine.startup import building_offline_llm
+
+        from .soc import is_a2_soc
+
+        if not building_offline_llm() or envs.VLLM_ENABLE_V1_MULTIPROCESSING:
+            return "requires in-process offline execution"
+        if self.device.type != "npu" or not self.gr.beam_graph_active:
+            return "requires NPU Beam graphs"
+        if self.gr.user_kv.enabled or getattr(config, "kv_transfer_config", None) is not None:
+            return "user KV or KV transfer enabled"
+        if (
+            self.gr.deployment.prefix_policy != "off"
+            or config.cache_config.enable_prefix_caching is not False
+        ):
+            return "prefix caching enabled"
+        if self.options.get("enable_super_kernel") or self.options.get("enable_static_kernel"):
+            return "super or static kernel enabled"
+        if (
+            config.cache_config.cache_dtype not in ("auto", "bfloat16")
+            or config.cache_config.block_size != 128
+        ):
+            return "requires BF16 KV with 128-token pages"
+        if config.scheduler_config.enable_chunked_prefill is not False:
+            return "chunked Prefill enabled"
+        parallel = config.parallel_config
+        if (
+            parallel.distributed_executor_backend != "uni"
+            or parallel.world_size != 1
+            or parallel.data_parallel_size != 1
+        ):
+            return "requires single-rank uni executor"
+        if config.lora_config is not None or config.speculative_config is not None:
+            return "LoRA or speculative decoding enabled"
+        if (
+            config.model_config.dtype != torch.bfloat16
+            or config.model_config.quantization is not None
+        ):
+            return "requires unquantized BF16 weights"
+        hf = config.model_config.hf_text_config
+        if (
+            getattr(hf, "model_type", None) != "qwen3"
+            or getattr(hf, "hidden_size", None) != 2048
+            or getattr(hf, "num_attention_heads", None) != 16
+            or getattr(hf, "num_key_value_heads", None) != 8
+            or getattr(hf, "head_dim", None) != 128
+        ):
+            return "unsupported Qwen3 geometry"
+        if not is_a2_soc(torch.npu.get_soc_version()):
+            return "requires Ascend A2"
+        return None
+
     def _piecewise_shape(self, config):
         compilation = getattr(config, "compilation_config", None)
         mode = getattr(compilation, "cudagraph_mode", None)
@@ -371,6 +458,7 @@ class AscendGraphManager:
             "steps": self.steps,
             "cols": self.cols,
             "extra_blocks": self.extra_blocks,
+            **({"kv_zero_page": True} if self.use_zero_page else {}),
             "options": self.options,
         }
 
@@ -607,10 +695,17 @@ class AscendGraphManager:
 
     def _capture_prefill(self, layout, total, batch, *, shared_workspaces=None):
         cache = self.runner.kv_cache
-        scratch_base = cache.num_blocks * cache.block_size
-        scratch_slots = torch.arange(
-            scratch_base, scratch_base + total, dtype=torch.int32, device=self.device
-        )
+        if self.use_zero_page:
+            if layout != "TND" or self.extra_blocks != 1 or cache.block_size != 128:
+                raise RuntimeError("Invalid protected TND page layout")
+            slots = torch.full((total,), -1, dtype=torch.int32, device=self.device)
+            scratch_slots = None
+        else:
+            scratch_base = cache.num_blocks * cache.block_size
+            scratch_slots = torch.arange(
+                scratch_base, scratch_base + total, dtype=torch.int32, device=self.device
+            )
+            slots = scratch_slots.clone()
         table = torch.zeros((self.max_batch, self.cols), dtype=torch.int32, device=self.device)
         entry = PrefillGraph(
             layout,
@@ -618,7 +713,7 @@ class AscendGraphManager:
             batch,
             torch.zeros(total, dtype=torch.long, device=self.device),
             torch.zeros(total, dtype=torch.long, device=self.device),
-            scratch_slots.clone(),
+            slots,
             scratch_slots,
             table,
             self.max_kvlen,
@@ -628,7 +723,12 @@ class AscendGraphManager:
         starts = [0]
         for length in lengths:
             starts.append(starts[-1] + length)
-        if layout == "TND":
+        if self.use_zero_page:
+            # Bind the exact owner, including the zero-block profiling cache.
+            # PagedKVCache zero-initializes the extra page outside scheduler ownership.
+            entry.zero_cache = cache
+            table.fill_(cache.num_blocks)
+        elif layout == "TND":
             # Dummy reads are confined to graph-owned scratch pages.
             page = cache.num_blocks
             dummy_slots: list[int] = []
@@ -791,17 +891,34 @@ class AscendGraphManager:
                 continue
             cache = self.runner.kv_cache
             block_size = cache.block_size
+            protected = entry.zero_cache is not None
+            if protected and (
+                entry.zero_cache is not cache
+                or not metadata.fresh_disjoint
+                or user_kv_prefill_tokens is not None
+                or counts != list(metadata.seq_lens)
+                or starts[0] != 0
+                or starts[-1] != total
+                or metadata.slot_mapping.shape != (total,)
+                or metadata.slot_mapping.dtype != torch.int32
+                or metadata.block_table.shape[0] != batch
+            ):
+                continue
             if total < bucket:
                 entry.ids[total:].zero_()
                 entry.positions[total:].zero_()
-                # Route padding before the page boundary to unused scratch slots.
-                # Start the remaining writes at the first appended scratch page.
-                page_boundary = min(bucket, total + (-metadata.seq_lens[-1] % block_size))
-                new_slots = bucket - page_boundary
-                entry.slots[total:page_boundary].copy_(
-                    entry.scratch_slots[new_slots : bucket - total]
-                )
-                entry.slots[page_boundary:].copy_(entry.scratch_slots[:new_slots])
+                if entry.scratch_slots is None:
+                    # Clear stale real slots even when FIA reuses its last task signature.
+                    entry.slots[total:].fill_(-1)
+                else:
+                    # Route padding before the page boundary to unused scratch slots.
+                    # Start the remaining writes at the first appended scratch page.
+                    page_boundary = min(bucket, total + (-metadata.seq_lens[-1] % block_size))
+                    new_slots = bucket - page_boundary
+                    entry.slots[total:page_boundary].copy_(
+                        entry.scratch_slots[new_slots : bucket - total]
+                    )
+                    entry.slots[page_boundary:].copy_(entry.scratch_slots[:new_slots])
             entry.ids[:total].copy_(ids)
             entry.positions[:total].copy_(positions)
             entry.slots[:total].copy_(metadata.slot_mapping)
@@ -812,7 +929,11 @@ class AscendGraphManager:
                 table[:, cols:].zero_()
             old_pages = (metadata.seq_lens[-1] + block_size - 1) // block_size
             new_pages = (kv_lens[-1] + block_size - 1) // block_size
-            if new_pages > old_pages:
+            if protected and new_pages > old_pages:
+                # Only newly appended logical pages alias the read-only page.
+                # Leave the live partial page and right-down causal mask intact.
+                table[-1, old_pages:new_pages].fill_(cache.num_blocks)
+            elif new_pages > old_pages:
                 table[-1, old_pages:new_pages].copy_(
                     torch.arange(
                         cache.num_blocks,
@@ -865,6 +986,7 @@ class AscendGraphManager:
             return entry.output
         entry.ids.zero_()
         entry.positions.zero_()
+        assert entry.scratch_slots is not None
         entry.slots.copy_(entry.scratch_slots)
         offset = 0
         for i, length in enumerate(counts):

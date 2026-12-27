@@ -34,6 +34,7 @@ class AscendAttentionMetadata(AttentionMetadata):
     slot_mapping: torch.Tensor | None
     causal_mask: torch.Tensor | None = None
     graph_prefill: PrefillGraph | None = None
+    fresh_disjoint: bool = False
 
 
 @dataclass
@@ -203,14 +204,27 @@ class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
             if metadata.slot_mapping is None:
                 raise ValueError("Paged Ascend attention requires a slot mapping")
             key_cache, value_cache = kv_cache.unbind(0)
-            torch_npu.npu_scatter_pa_kv_cache(
-                key=key.contiguous(),
-                value=value.contiguous(),
-                key_cache=key_cache,
-                value_cache=value_cache,
-                slot_mapping=metadata.slot_mapping.contiguous(),
-                cache_mode="Norm",
-            )
+            owner = getattr(metadata.graph_prefill, "zero_cache", None)
+            if owner is not None:
+                from .ops.zero_page import write_live_rows
+
+                write_live_rows(
+                    key.contiguous(),
+                    value.contiguous(),
+                    key_cache,
+                    value_cache,
+                    metadata.slot_mapping,
+                    owner.num_blocks,
+                )
+            else:
+                torch_npu.npu_scatter_pa_kv_cache(
+                    key=key.contiguous(),
+                    value=value.contiguous(),
+                    key_cache=key_cache,
+                    value_cache=value_cache,
+                    slot_mapping=metadata.slot_mapping.contiguous(),
+                    cache_mode="Norm",
+                )
             block_size = key_cache.shape[1]
             flat_key = key_cache.view(key_cache.shape[0], block_size, -1)
             flat_value = value_cache.view(value_cache.shape[0], block_size, -1)
