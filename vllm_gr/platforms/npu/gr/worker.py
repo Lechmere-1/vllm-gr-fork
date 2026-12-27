@@ -64,6 +64,7 @@ class AscendGRWorker(AscendWorker):
         from vllm_gr.models import model_features
 
         from .beam import provider
+        from .offline_prefill import supports_offline_prefill
 
         assert self.device is not None
         model = self.vllm_config.model_config
@@ -81,6 +82,8 @@ class AscendGRWorker(AscendWorker):
             stage_adapter=self._stage_adapter,
             beam_provider=provider,
             unquantized_moe=features.unquantized_moe,
+            offline_prefill=self._stage_adapter is not None
+            and supports_offline_prefill(self.vllm_config),
         )
 
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
