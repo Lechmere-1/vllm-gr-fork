@@ -5,7 +5,7 @@
 from functools import wraps
 
 from vllm_gr.platforms import compat
-from vllm_gr.platforms.npu.soc import is_supported_soc
+from vllm_gr.platforms.npu.soc import is_a2_soc, is_supported_soc
 
 
 def check_runtime() -> dict[str, str]:
@@ -33,6 +33,46 @@ def check_runtime() -> dict[str, str]:
     if not torch.distributed.is_backend_available("hccl"):
         raise RuntimeError("The Ascend runtime does not provide the HCCL backend")
     return {"platform": "ascend", "cann": cann, **{name: actual for name, actual, _ in versions}}
+
+
+def use_offline_beam_kernels(config) -> bool:
+    """Check the execution mode. Each graph bank checks its own packed KV layout."""
+    import torch
+    from vllm import envs
+
+    from vllm_gr.config import GRConfig
+    from vllm_gr.config.models import runtime_constraint_table
+    from vllm_gr.v1.engine.core_client import building_gr_inproc_core
+
+    model = getattr(config, "model_config", None)
+    parallel = getattr(config, "parallel_config", None)
+    if (
+        # AsyncLLM and explicit SyncMPClient can both override the env default.
+        not building_gr_inproc_core()
+        or envs.VLLM_ENABLE_V1_MULTIPROCESSING
+        or model is None
+        or model.dtype != torch.bfloat16
+        or model.quantization is not None
+        or model.enforce_eager
+        or getattr(parallel, "world_size", None) != 1
+        or getattr(config, "lora_config", None) is not None
+        or getattr(config, "speculative_config", None) is not None
+    ):
+        return False
+    gr = GRConfig.from_vllm_config(config)
+    table = runtime_constraint_table(gr)
+    plan = gr.deployment
+    return (
+        gr.beam_graph_active
+        and gr.npu_xllm_beam_decision
+        and gr.beam_max_decode_steps == 3
+        and plan.beam_width == plan.candidate_width == (128, 128, 128)
+        and plan.result_width in (None, 128)
+        and table is not None
+        and table.enabled
+        and torch.npu.is_initialized()
+        and is_a2_soc(torch.npu.get_soc_version())
+    )
 
 
 def check_device() -> None:

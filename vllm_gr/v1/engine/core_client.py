@@ -2,9 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 
 import logging
+import os
 import traceback
 import weakref
 from collections.abc import Callable
+from contextvars import ContextVar
 from typing import Any
 
 from vllm.config import VllmConfig
@@ -18,6 +20,15 @@ from vllm_gr.v1.engine.beam_admission import validate_gr_submission_route
 from vllm_gr.v1.engine.core import GREngineCore
 
 logger = logging.getLogger(__name__)
+
+# Only the synchronous constructor runs the worker startup on this stack.
+# Include the PID so that a fork cannot inherit a positive result.
+_inproc_core_pid: ContextVar[int | None] = ContextVar("gr_inproc_core_pid", default=None)
+
+
+def building_gr_inproc_core() -> bool:
+    """Whether this process is building a Core for GRInprocClient."""
+    return _inproc_core_pid.get() == os.getpid()
 
 
 async def submit_gr_session_async(self, batch_request: BeamBatchRequest) -> None:
@@ -90,12 +101,16 @@ class GRInprocClient(InprocClient):
         executor_fail_callback: Callable[[], None] | None = None,
     ) -> None:
         # InprocClient.__init__ hardcodes EngineCore and would load a second model.
-        self.engine_core = GREngineCore(
-            vllm_config,
-            executor_class,
-            collect_stats,
-            executor_fail_callback=executor_fail_callback,
-        )
+        token = _inproc_core_pid.set(os.getpid())
+        try:
+            self.engine_core = GREngineCore(
+                vllm_config,
+                executor_class,
+                collect_stats,
+                executor_fail_callback=executor_fail_callback,
+            )
+        finally:
+            _inproc_core_pid.reset(token)
         try:
             # The callback must not retain the client. Native shutdown detaches it.
             self._finalizer = weakref.finalize(self, self.engine_core.shutdown)

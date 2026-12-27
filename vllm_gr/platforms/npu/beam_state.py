@@ -177,6 +177,8 @@ class PackedSuffixKV:
         self.batch_size = batch_size
         self.beam_width = beam_width
         self.steps = steps
+        self.first_slot_layout = False
+        self.first_slot_ready = False
         self._offsets = (
             torch.arange(batch_size, dtype=torch.long, device=device)[:, None] * beam_width
         )
@@ -194,6 +196,24 @@ class PackedSuffixKV:
             tensor.shape[-1],
             device=device,
             dtype=tensor.dtype,
+        )
+
+    def configure_first_slot_reorder(self) -> None:
+        """Specialize only the identity request layout owned by FULL graphs."""
+        from vllm import envs
+
+        from .soc import is_a2_soc
+
+        self.first_slot_layout = (
+            not envs.VLLM_ENABLE_V1_MULTIPROCESSING
+            and self.storage.device.type == "npu"
+            and self.storage.dtype == torch.bfloat16
+            and 1 <= self.batch_size <= 8
+            and self.storage.shape == (2, len(self.caches), self.batch_size, 128, 8, 2, 128)
+            and self.storage.is_contiguous()
+            # The kernel addresses pairs of BF16 elements with int32 offsets.
+            and self.storage.numel() // 2 <= 2**31
+            and is_a2_soc(torch.npu.get_soc_version())
         )
 
     @torch.inference_mode()
