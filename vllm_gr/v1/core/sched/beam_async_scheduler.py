@@ -20,7 +20,7 @@ from vllm.v1.core.sched.request_queue import (
 from vllm.v1.request import Request
 
 from vllm_gr.config.execution import validate_gr_execution_config
-from vllm_gr.user_kv import USER_KV_EXTRA_ARG
+from vllm_gr.user_kv import USER_KV_EXTRA_ARG, UserKVRef, history_token_digest
 from vllm_gr.v1.beam.admission import validate_gr_device_config
 from vllm_gr.v1.beam.batch_contracts import (
     ADMISSION_REJECTED_CODE,
@@ -31,6 +31,7 @@ from vllm_gr.v1.beam.batch_contracts import (
     GRAdmissionError,
     admission_rejected,
 )
+from vllm_gr.v1.beam.capabilities import beam_capabilities
 from vllm_gr.v1.beam.dispatch import (
     GR_BATCH_RESULT_ATTR,
     GR_RETIRE_OUTPUT_ATTR,
@@ -242,12 +243,38 @@ def _prefill_token_budget(scheduler: Any) -> int:
     return input_budget if scheduled_budget is None else min(input_budget, scheduled_budget)
 
 
+def _hybrid_prefill_cache_pins(scheduler, owner):
+    """Reserve capacity for a single cold prompt across all native cache groups."""
+    manager = scheduler.kv_cache_manager
+    req = scheduler.requests[owner.request_ids[0]]
+    if req.num_prompt_tokens > _prefill_token_budget(scheduler):
+        raise _PrefillBudgetExceeded("Hybrid Beam prompt exceeds budget")
+    if manager.num_kv_cache_groups == 0:
+        # The native hybrid adapter owns its history outside paged KV.
+        return None if scheduler.running else ()
+    need = manager.num_kv_cache_groups * cdiv(
+        req.num_prompt_tokens + owner.max_decode_steps, scheduler.cache_config.block_size
+    )
+    if need > manager.block_pool.num_gpu_blocks - 1:
+        raise GRAdmissionError("Hybrid cache capacity exceeded")
+    if scheduler.running or need > manager.block_pool.get_num_free_blocks():
+        return None
+    return ()
+
+
 def _first_prefill_cache_pins(
     scheduler: Any, owner: GRSessionState, cache: UserKVCache | None
 ) -> tuple[KVCacheBlock, ...] | None:
     """Reject a batch that cannot fit, or return None while resources are busy."""
     manager = scheduler.kv_cache_manager
     if manager.num_kv_cache_groups != 1:
+        if (
+            beam_capabilities(getattr(scheduler, "vllm_config", None)).supports_hybrid_cache
+            and len(owner.request_ids) == 1
+            and owner.user_kv is None
+            and not manager.enable_caching
+        ):
+            return _hybrid_prefill_cache_pins(scheduler, owner)
         raise GRAdmissionError("Beam scheduling requires exactly one native KV cache group")
     pool = manager.block_pool
     block_size = scheduler.block_size
@@ -650,19 +677,41 @@ def _prepare_validated_session(scheduler: Any, request: BeamBatchRequest) -> GRS
         raise RuntimeError("beam_search requires vLLM async_scheduling")
     config = getattr(scheduler, "vllm_config", None)
     user_kv = None
+    hybrid_user_kv = None
+    hybrid_cache_salt = None
     try:
         for item in request.items:
             extra = getattr(item.request.sampling_params, "extra_args", None)
             if extra is None or USER_KV_EXTRA_ARG not in extra:
                 continue
             cache = get_user_kv_cache(scheduler)
-            if cache is None or len(request.items) != 1:
+            if len(request.items) != 1:
                 raise GRAdmissionError("user_kv requires opt-in Ascend Beam with B=1")
             params = request.beam_params
             widths = (params.dynamic_beam_widths or ()) + (params.per_parent_beam_widths or ())
             if any(width != params.beam_width for width in widths):
                 raise GRAdmissionError("user_kv requires fixed Beam width")
-            user_kv = cache.admit(item.request, extra[USER_KV_EXTRA_ARG], params.beam_width)
+            if cache is not None:
+                user_kv = cache.admit(item.request, extra[USER_KV_EXTRA_ARG], params.beam_width)
+                continue
+            # This branch leaves native token accounting and KV allocation intact.
+            # Only the Worker knows which immutable hybrid checkpoint is resident.
+            if not beam_capabilities(config).supports_hybrid_user_kv:
+                raise GRAdmissionError("user_kv requires opt-in Ascend Beam with B=1")
+            if config is None or not getattr(config.model_config, "enforce_eager", False):
+                raise GRAdmissionError("hybrid user_kv requires eager execution")
+            hybrid_user_kv = UserKVRef.from_wire(extra[USER_KV_EXTRA_ARG])
+            tokens = item.request.prompt_token_ids
+            history_length = hybrid_user_kv.history_length
+            if tokens is None or history_length >= len(tokens):
+                raise GRAdmissionError("hybrid user_kv requires a nonempty prompt suffix")
+            if history_token_digest(tokens[:history_length]) != hybrid_user_kv.history_digest:
+                raise GRAdmissionError(
+                    "user_kv history_digest does not match the real token prompt"
+                )
+            hybrid_cache_salt = item.request.cache_salt
+            if hybrid_cache_salt is not None and not isinstance(hybrid_cache_salt, str):
+                raise GRAdmissionError("invalid hybrid user KV cache salt")
     except ValueError as error:
         raise GRAdmissionError(str(error)) from error
     session_id = request.batch_id
@@ -704,7 +753,15 @@ def _prepare_validated_session(scheduler: Any, request: BeamBatchRequest) -> GRS
                     "Asynchronous scheduling request exceeds the total native KV capacity"
                 )
         watermark = manager.watermark_blocks if len(engine_requests) > 1 else 0
-        if not manager.enable_caching and required_blocks + watermark > pool.num_gpu_blocks - 1:
+        worker_history = (
+            getattr(manager, "num_kv_cache_groups", None) == 0
+            and beam_capabilities(config).supports_hybrid_cache
+        )
+        if (
+            not worker_history
+            and not manager.enable_caching
+            and required_blocks + watermark > pool.num_gpu_blocks - 1
+        ):
             raise GRAdmissionError(
                 "Asynchronous scheduling batch exceeds the total native KV capacity"
             )
@@ -733,6 +790,8 @@ def _prepare_validated_session(scheduler: Any, request: BeamBatchRequest) -> GRS
         # max_tokens - 1 invocations are Decode stages.
         max_decode_steps=max(0, request.beam_params.max_tokens - 1),
         user_kv=user_kv,
+        hybrid_user_kv=hybrid_user_kv,
+        hybrid_cache_salt=hybrid_cache_salt,
     )
 
 
@@ -912,6 +971,8 @@ def attach_gr_stage_metadata(
         request_ids=request_ids,
         num_prompt_tokens_by_request=prompt_tokens,
         user_kv_plan=user_kv.plan if user_kv is not None else None,
+        hybrid_user_kv=session.hybrid_user_kv,
+        hybrid_cache_salt=session.hybrid_cache_salt,
     )
     session._dispatch_records[dispatch_id] = metadata
     session._next_dispatch_id += 1

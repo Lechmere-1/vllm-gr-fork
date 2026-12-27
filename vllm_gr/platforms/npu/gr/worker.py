@@ -10,6 +10,7 @@ from vllm_ascend_native.worker.model_runner import AscendModelRunner
 from vllm_ascend_native.worker.worker import AscendWorker
 from vllm_gr.v1.worker.readiness import worker_backend_readiness
 
+from .beam.registry import resolve_beam_model
 from .config import needs_stage_adapter
 from .runtime import check_runtime
 
@@ -75,7 +76,12 @@ class AscendGRWorker(AscendWorker):
             options["ascend_fused_qkv"] = model_features(text.model_type).fused_qkv and options.get(
                 "ascend_fused_qkv", True
             )
-        return AscendModelRunner(
+        runner_cls = AscendModelRunner
+        if self._stage_adapter is not None and resolve_beam_model(self.vllm_config) is not None:
+            from .beam.hybrid_runner import HybridModelRunner
+
+            runner_cls = HybridModelRunner
+        return runner_cls(
             self.vllm_config,
             self.device,
             stage_adapter=self._stage_adapter,
@@ -96,6 +102,13 @@ class AscendGRWorker(AscendWorker):
 
         self._require_runner()
         return reload_trie(self, path, version)
+
+    def determine_available_memory(self) -> int:
+        capabilities = getattr(self._require_runner(), "capabilities", None)
+        if capabilities is not None and not capabilities.requires_beam_kv_allocation:
+            # The hybrid runner owns its history without paged KV or suffix banks.
+            return 0
+        return super().determine_available_memory()
 
     def _apply_kv_plan(self, runner: AscendModelRunner, suffix: int) -> None:
         from vllm import envs

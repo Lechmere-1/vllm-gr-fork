@@ -85,6 +85,13 @@ def validate_constraint_activation(runner, backends) -> None:
     # Async output can clear the owner before releasing its table lease.
     # Pin credited buffers through the fence. Temporary forward, reorder and
     # terminal allocations have different lifetimes and must not be added.
+    if getattr(runner, "model_spec", None) is not None:
+        # Hybrid layers own GQA/GDN history. The paged forward cannot profile
+        # them, but every replacement still needs its actual full-head scorer.
+        for backend in backends:
+            _profile_constraint_selection(runner, backend)
+        runner.synchronize()
+        return
     budget = runner.beam_execution.suffix_memory_budget()
     try:
         for backend in backends:
@@ -182,7 +189,7 @@ def _profile_beam_advance(runner, batch, step, selected):
         execution.beams, batch, result_width, step + 1, selected.token_ids.dtype
     )
     BeamState(sequences, totals, history, valid).pack(include_parents=True, include_scores=True)
-    if runner.device.type != "npu":
+    if runner.device.type != "npu" or getattr(runner, "model_spec", None) is not None:
         return
 
     # A request can override the default result width. Find the largest
@@ -368,6 +375,7 @@ def _warmup_shape(runner, batch, widths, candidate_widths) -> None:
         if (
             state is not None
             and device.type == "npu"
+            and getattr(runner, "model_spec", None) is None
             and supports_xllm_beam(
                 execution.gr_config.npu_xllm_beam_decision,
                 batch,

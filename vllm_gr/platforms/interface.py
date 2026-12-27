@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from vllm_gr.config import GRConfig
     from vllm_gr.v1.beam.admission import BeamLimits
     from vllm_gr.v1.beam.batch_contracts import BeamBatchRequest
+    from vllm_gr.v1.beam.capabilities import BeamCapabilities
     from vllm_gr.v1.core.user_kv_cache import UserKVGraphPolicy
 
 
@@ -68,6 +69,10 @@ class GRPlatform(Platform):
     @staticmethod
     def requested_decode_mode(gr: GRConfig) -> str | None:
         """Return a mode only if the platform requires an exact worker selection."""
+        return None
+
+    def get_beam_capabilities(self, config: VllmConfig) -> BeamCapabilities | None:
+        """Return a backend policy only for explicitly supported Beam configurations."""
         return None
 
     def get_gr_worker_cls(self) -> str:
