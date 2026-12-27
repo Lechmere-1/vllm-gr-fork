@@ -13,7 +13,7 @@ from operator import attrgetter
 from typing import Any
 
 from vllm_gr.config import MAX_BEAM_WIDTH
-from vllm_gr.user_kv import UserKVPrefillPlan
+from vllm_gr.user_kv import UserKVPrefillPlan, UserKVRef
 from vllm_gr.v1.beam.batch_contracts import (
     BEAM_BATCH_PROTOCOL_VERSION,
     DEFAULT_CONSTRAINT_RESOURCE_ID,
@@ -183,6 +183,9 @@ class GRStageMetadata:
     num_prompt_tokens_by_request: tuple[int, ...] = ()
     # None is unmanaged. A managed miss still has an operation.
     user_kv_plan: UserKVPrefillPlan | None = None
+    # Worker-owned hybrid histories always receive the entire native prompt.
+    hybrid_user_kv: UserKVRef | None = None
+    hybrid_cache_salt: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -226,6 +229,8 @@ SESSION_FIELDS = (
     "request_ids",
     "num_prompt_tokens_by_request",
     "user_kv_plan",
+    "hybrid_user_kv",
+    "hybrid_cache_salt",
 )
 STAGE_FIELDS = (
     "dispatch_id",
@@ -253,7 +258,7 @@ class GRDispatchSession:
     ``capacity`` is the execution capacity proven for this session.
 
     The snapshot stays trustworthy because its members cannot be changed in
-    place: ``GRStageMetadata`` is a frozen dataclass, ``BeamBatchParams`` and
+    place: ``GRStageMetadata`` and ``UserKVRef`` are frozen, ``BeamBatchParams`` and
     ``BeamOutputOptions`` are frozen ``msgspec`` structs, and the rest are
     ``str``, ``int`` and ``tuple``.  A write after validation therefore raises
     instead of silently invalidating the record.  The one escape hatch,
@@ -302,6 +307,17 @@ def validate_dispatch_session(
     ):
         raise ValueError("invalid GR user KV Prefill plan")
     view = BeamBatchExecutionView.from_stage_metadata(m)
+    if m.hybrid_user_kv is not None and (
+        not isinstance(m.hybrid_user_kv, UserKVRef)
+        or plan is not None
+        or view.batch_size != 1
+        or m.hybrid_user_kv.history_length >= m.num_prompt_tokens
+    ):
+        raise ValueError("hybrid user KV requires one full prompt with a nonempty suffix")
+    if m.hybrid_cache_salt is not None and (
+        m.hybrid_user_kv is None or not isinstance(m.hybrid_cache_salt, str)
+    ):
+        raise ValueError("invalid hybrid user KV cache salt")
     if view.batch_size not in SUPPORTED_BEAM_BATCH_SIZES:
         raise ValueError(
             f"GR requires one immutable logical batch with B in {SUPPORTED_BEAM_BATCH_SIZES}"

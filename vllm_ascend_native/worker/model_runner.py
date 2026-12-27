@@ -328,7 +328,8 @@ class AscendModelRunner:
             options = getattr(graphs, "options", {})
             # Projection plans are qualified against real weights at capture.
             if not (
-                qualified
+                getattr(graphs, "requires_recapture", False)
+                or qualified
                 or options.get("enable_static_kernel")
                 or options.get("enable_super_kernel")
             ):

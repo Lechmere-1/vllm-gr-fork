@@ -11,6 +11,7 @@ from vllm_gr.config import GRConfig
 from vllm_gr.config.beam_widths import stage_candidate_width
 from vllm_gr.config.models import runtime_constraint_table
 from vllm_gr.platforms.errors import GRDeviceRequestError
+from vllm_gr.platforms.npu.gr.beam.registry import resolve_beam_model
 from vllm_gr.platforms.npu.gr.options import (
     candidate_capacity,
     validate_unconstrained_steps,
@@ -44,12 +45,15 @@ def validate_gr_request(config, request) -> None:
             )
     capacity = candidate_capacity(gr)
     retained = params.dynamic_beam_widths or (params.beam_width,) * (len(widths) if widths else 1)
+    spec = resolve_beam_model(config)
     for stage, width in enumerate(retained):
         k = stage_candidate_width(width, params.candidate_width, widths, stage)
         if k > capacity:
             raise GRDeviceRequestError(
                 f"Stage {stage} candidate_width={k} exceeds Beam workspace capacity {capacity}"
             )
+        if spec is not None:
+            spec.validate_stage_width(params.beam_width, width, k)
     if not constrained:
         return
     assert table is not None

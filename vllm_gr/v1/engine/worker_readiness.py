@@ -158,4 +158,6 @@ def verify_engine_backend_readiness(engine: Any) -> int | None:
     from vllm_gr.v1.beam.admission import engine_request_validator
 
     engine._gr_validate_platform_request = engine_request_validator(config)
+    if expected == 1 and reports[0]["graph"].get("hybrid_user_kv_enabled") is True:
+        engine.scheduler._gr_hybrid_kv_rpc = engine.model_executor.collective_rpc
     return trie_count

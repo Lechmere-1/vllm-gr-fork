@@ -228,6 +228,78 @@ def test_inproc_npu_width_refusal_raises_admission_error() -> None:
     _assert_no_allocation(core)
 
 
+@pytest.fixture
+def qwen35_config() -> Any:
+    config = _config(catalog=True)
+    config.device_config.device_type = "npu"
+    config.parallel_config = SimpleNamespace(world_size=1, enable_expert_parallel=False)
+    config.cache_config = SimpleNamespace(enable_prefix_caching=False)
+    text = SimpleNamespace(model_type="qwen3_5_text", hidden_size=1024, num_hidden_layers=24)
+    hf = SimpleNamespace(model_type="qwen3_5", text_config=text, gr_qwen3_5_dense=True)
+    config.model_config = SimpleNamespace(hf_config=hf, is_hybrid=True)
+    return config
+
+
+@pytest.mark.cpu_test
+@pytest.mark.l1
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        pytest.param(_request(None, None, per_parent=(4, 1, 4)), id="middle-k"),
+        pytest.param(_request(None, None, per_parent=(4, 4, 1)), id="last-k"),
+        pytest.param(_request(4, (2, 4, 2)), id="scalar-k"),
+    ],
+)
+def test_qwen35_rejects_unsupported_widths_before_prefill(
+    qwen35_config: Any, invalid: BeamBatchRequest
+) -> None:
+    core = _core(qwen35_config, inproc=True)
+    with pytest.raises(GRAdmissionError, match="Qwen3.5"):
+        core.submit_gr_session(invalid)
+    _assert_no_allocation(core)
+    core.submit_gr_session(_request(None, None))
+    core.add_request.assert_called_once()
+
+
+@pytest.mark.cpu_test
+@pytest.mark.l1
+@pytest.mark.parametrize("path", ["queued", "socket"])
+def test_qwen35_refusal_reaches_client(qwen35_config: Any, path: str) -> None:
+    core = _core(qwen35_config)
+    _dispatch(core, _request(None, None, per_parent=(4, 1, 4)), path)
+    failure = _output(core).kv_transfer_params["gr_batch_result"].failure
+    assert failure.code == ADMISSION_REJECTED_CODE
+    assert "Qwen3.5" in failure.message
+    _assert_no_allocation(core)
+    _dispatch(core, _request(None, None), path)
+    core.add_request.assert_called_once()
+    assert core.output_queue.empty()
+
+
+@pytest.mark.cpu_test
+@pytest.mark.l1
+def test_paged_beam_keeps_independent_candidate_widths() -> None:
+    core = _core(_config(catalog=True), inproc=True)
+    core.submit_gr_session(_request(None, (2, 4, 2), per_parent=(2, 2, 1)))
+    core.add_request.assert_called_once()
+
+
+@pytest.mark.cpu_test
+@pytest.mark.l1
+def test_qwen35_dynamic_widths_require_native_attention(
+    qwen35_config: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    core = _core(qwen35_config, inproc=True)
+    # The same dynamic schedule is valid with matching effective K and W.
+    monkeypatch.setenv("GR_QWEN3_5_XATTENTION", "1")
+    with pytest.raises(GRAdmissionError, match="XAttention"):
+        core.submit_gr_session(_request(None, (2, 4, 2)))
+    _assert_no_allocation(core)
+    monkeypatch.setenv("GR_QWEN3_5_XATTENTION", "0")
+    core.submit_gr_session(_request(None, (2, 4, 2), per_parent=(2, 4, 2)))
+    core.add_request.assert_called_once()
+
+
 @pytest.mark.l1
 @pytest.mark.parametrize("catalog", [False, True])
 def test_native_dynamic_candidate_capacity(monkeypatch: pytest.MonkeyPatch, catalog: bool) -> None:

@@ -7,6 +7,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from vllm_gr.config.models import GRConfig
+from vllm_gr.v1.beam.capabilities import beam_capabilities
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -68,9 +69,9 @@ def validate_gr_execution_runtime(config: Any) -> None:
         if getattr(config, name, None) is not None:
             raise ValueError(f"Asynchronous scheduling does not support {name}")
     model = getattr(config, "model_config", None)
-    if any(
-        getattr(model, name, False)
-        for name in ("is_encoder_decoder", "is_hybrid", "is_multimodal_model")
+    if getattr(model, "is_encoder_decoder", False) or (
+        (getattr(model, "is_hybrid", False) or getattr(model, "is_multimodal_model", False))
+        and not beam_capabilities(config).supports_hybrid_text
     ):
         raise ValueError("Asynchronous scheduling requires a uniform text decoder model")
     dtype = getattr(model, "dtype", None)
