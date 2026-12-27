@@ -550,6 +550,13 @@ class AscendModelRunner:
                 and self.graph_manager is not None
                 and self.beam_execution is not None
                 and self.beam_execution.session is not None
+                and (
+                    # Compacted Prefill can only serve the last token of each
+                    # request. Logits may be reordered into logical Beam order.
+                    not getattr(self.graph_manager, "terminal_layer", None)
+                    or not hasattr(metadata, "query_start_loc")
+                    or sorted(logits_indices) == [end - 1 for end in metadata.query_start_loc[1:]]
+                )
             ):
                 hidden = self.graph_manager.replay(
                     input_ids,
@@ -557,6 +564,7 @@ class AscendModelRunner:
                     metadata,
                     user_kv_prefill=user_kv_prefill,
                     require_full_decode=require_full_decode,
+                    prefill_indices=device_logits_indices if all_rows else indices,
                 )
             if hidden is None:
                 if user_kv_prefill is not None:

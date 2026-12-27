@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -141,6 +141,7 @@ class AscendGraphManager(PrefillGraphMixin, DecodeGraphMixin):
             self.extra_blocks,
             f" reason={reason}" if reason else "",
         )
+        self.terminal_layer: str | None = None
         self.decode = {}
         self.prefill = {}
         self.repeat_shapes = self._repeat_prefill_shapes(config)
@@ -323,6 +324,7 @@ class AscendGraphManager(PrefillGraphMixin, DecodeGraphMixin):
             "cols": self.cols,
             "extra_blocks": self.extra_blocks,
             **({"kv_zero_page": True} if self.use_zero_page else {}),
+            **({"terminal_prefill": "a2_tnd_v1"} if self.terminal_layer is not None else {}),
             "options": self.options,
         }
 
@@ -531,9 +533,11 @@ class AscendGraphManager(PrefillGraphMixin, DecodeGraphMixin):
             # Use optimized FX fragments for warmup and FULL capture, except
             # for BNSD which must preserve the eager fallback's model path.
             compiled = not (isinstance(entry, PrefillGraph) and entry.layout == "BNSD")
-            return self.runner._forward_hidden(
-                entry.ids, entry.positions, metadata, use_compiled=compiled
-            )
+            rows = entry.final_rows if isinstance(entry, PrefillGraph) else None
+            with rows.capture() if rows is not None else nullcontext():
+                return self.runner._forward_hidden(
+                    entry.ids, entry.positions, metadata, use_compiled=compiled
+                )
 
         serving = torch.npu.current_stream()
         self.capture_stream.wait_stream(serving)
@@ -609,7 +613,16 @@ class AscendGraphManager(PrefillGraphMixin, DecodeGraphMixin):
             forward()
 
     @torch.inference_mode()
-    def replay(self, ids, positions, metadata, *, user_kv_prefill=None, require_full_decode=False):
+    def replay(
+        self,
+        ids,
+        positions,
+        metadata,
+        *,
+        user_kv_prefill=None,
+        require_full_decode=False,
+        prefill_indices=None,
+    ):
         if self._task_update_error is not None:
             raise RuntimeError(
                 "ACL Graph task update failed; restart the worker"
@@ -632,7 +645,13 @@ class AscendGraphManager(PrefillGraphMixin, DecodeGraphMixin):
             if hidden is None and not require_full_decode:
                 self.decode_fallbacks += 1
             return hidden
-        return self._replay_prefill(ids, positions, metadata, user_kv_prefill=user_kv_prefill)
+        return self._replay_prefill(
+            ids,
+            positions,
+            metadata,
+            user_kv_prefill=user_kv_prefill,
+            prefill_indices=prefill_indices,
+        )
 
     def status(self):
         # TND entries are shared across logical batch sizes. BSND is a

@@ -194,6 +194,10 @@ class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
             if entry is None:
                 result, _ = torch_npu.npu_fused_infer_attention_score_v2(**kwargs)
                 output.copy_(result)
+            elif (
+                tail := getattr(entry, "final_query", None)
+            ) is not None and layer.layer_name == tail.name:
+                tail.fia(entry, kwargs, graph_output)
             else:
                 entry.fia(kwargs, graph_output)
             return output

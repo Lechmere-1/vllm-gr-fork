@@ -90,6 +90,15 @@ def initialize_beam(runner, gr, options, *, output_handler, sid_token_ids):
         runner.graph_manager = build_graph_manager(
             runner, gr, options, constrained=versioned_table is not None
         )
+        if versioned_table is not None and runner.graph_manager.max_batch <= 8:
+            from .terminal import supports_terminal_prefill
+
+            if supports_terminal_prefill(runner.vllm_config, gr, runner.graph_manager):
+                from vllm_ascend_native.ops.final_mlp import prepare_final_mlp
+
+                runner.graph_manager.terminal_layer = prepare_final_mlp(
+                    runner.get_model(), runner.vllm_config
+                )
 
 
 def profile_constraint_prefill(runner, backend) -> None:

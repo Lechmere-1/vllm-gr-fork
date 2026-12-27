@@ -17,6 +17,8 @@ if TYPE_CHECKING:
     from torch_npu.npu import NPUGraph
 
     from ..attention.kv_cache import PagedKVCache
+    from ..ops.final_mlp import FinalRows
+    from ..ops.final_query import FinalQuery
     from ..worker.model_runner import AscendModelRunner
     from .manager import RepeatRoute
 
@@ -66,6 +68,8 @@ class PrefillGraph:
     lses: dict = field(default_factory=dict)
     shared_workspaces: list[torch.Tensor] | None = None
     zero_cache: PagedKVCache | None = field(default=None, repr=False)
+    final_rows: FinalRows | None = None
+    final_query: FinalQuery | None = None
     _last_update_signature: tuple[Any, ...] | None = field(default=None, init=False, repr=False)
 
     @property
@@ -138,19 +142,31 @@ class PrefillGraph:
         import torch_npu
 
         serving = torch.npu.current_stream()
-        signature = (serving, tuple(q_ends), tuple(kv_lens), graph_tensor_binding(block_table))
-        # Replay copies live page IDs into the same bound table before this call.
-        if signature == self._last_update_signature:
+        # Replaying new page IDs or sampled rows does not change a task's bindings.
+        # A short final prompt can change just the compact query's KV length.
+        tail = self.final_query
+        binding = (serving, graph_tensor_binding(block_table))
+        full = (tuple(q_ends), tuple(kv_lens))
+        compact = (tuple(tail.ends), tuple(tail.lengths)) if tail is not None else None
+        signature = (binding, full, compact)
+        previous = self._last_update_signature
+        if signature == previous:
             return
 
+        rebound = previous is None or previous[0] != binding
         self._last_update_signature = None
         with torch.npu.stream(stream):
             stream.wait_stream(serving)
             for handle, args in self.tasks:
+                terminal = tail is not None and handle is tail.handle
+                if not rebound and previous is not None:
+                    group = 2 if terminal else 1
+                    if previous[group] == signature[group]:
+                        continue
                 runtime = dict(
                     args,
-                    actual_seq_qlen=q_ends,
-                    actual_seq_kvlen=kv_lens,
+                    actual_seq_qlen=tail.ends if terminal and tail is not None else q_ends,
+                    actual_seq_kvlen=tail.lengths if terminal and tail is not None else kv_lens,
                     block_table=block_table,
                 )
                 torch.npu.graph_task_update_begin(stream, handle)
@@ -247,8 +263,20 @@ class PrefillGraphMixin:
             if repeat_full
             else (layout, total, batch if layout == "BSND" else 0)
         )
+        name = getattr(self, "terminal_layer", None)
+        if layout == "TND" and not repeat_full and name is not None:
+            from ..ops.final_mlp import FinalRows
+            from ..ops.final_query import FinalQuery, supports_rows
+
+            if supports_rows(total):
+                entry.final_rows = FinalRows(total, self.device)
+                entry.final_query = FinalQuery(name, lengths, self.device)
         self.prefill[key] = entry
         self._capture(entry, metadata)
+        if entry.final_query is not None and entry.final_query.handle is None:
+            raise RuntimeError("Final TND attention task not captured")
+        if entry.final_rows is not None and not entry.final_rows.captured:
+            entry.final_rows = None
         if layout == "BSND":
             entry.compact = torch.empty_like(entry.output)
 
@@ -291,7 +319,9 @@ class PrefillGraphMixin:
         self.prefill[("BNSD", starts, lengths)] = entry
         self._capture(entry, metadata)
 
-    def _replay_prefill(self, ids, positions, metadata, *, user_kv_prefill=None):
+    def _replay_prefill(
+        self, ids, positions, metadata, *, user_kv_prefill=None, prefill_indices=None
+    ):
         if metadata.block_table is None or metadata.slot_mapping is None:
             return None
         starts = metadata.query_start_loc
@@ -345,6 +375,8 @@ class PrefillGraphMixin:
                 continue
             q_ends, kv_lens = padded_tnd_lengths(starts, metadata.seq_lens, bucket)
             if max(kv_lens) > self.max_kvlen or metadata.block_table.shape[1] > self.cols:
+                continue
+            if entry.final_rows is not None and not entry.final_rows.stage(prefill_indices):
                 continue
             cache = self.runner.kv_cache
             assert cache is not None
@@ -401,6 +433,8 @@ class PrefillGraphMixin:
                     )
                 )
             try:
+                if entry.final_query is not None:
+                    entry.final_query.stage(counts, metadata.seq_lens)
                 entry.update(self.update_stream, q_ends, kv_lens, table)
             except BaseException as error:
                 # A partially updated task sequence cannot safely fall back or replay.
