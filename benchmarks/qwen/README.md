@@ -4,6 +4,9 @@ This directory contains a synthetic Beam runner, workload generator and shell
 entry point for CUDA performance measurements. The examples use Qwen3-0.6B as
 a benchmark fixture.
 
+For Qwen3.5-0.8B on one native Ascend NPU, see the
+[hybrid Beam example](README-qwen35.md).
+
 This benchmark runs the offline `GRLLM.beam_search` API directly from a
 vllm-gr checkout. It does not depend on gr-inference or an API server.
 

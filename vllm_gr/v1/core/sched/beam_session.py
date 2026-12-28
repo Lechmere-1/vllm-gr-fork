@@ -23,6 +23,7 @@ from vllm_gr.v1.beam.dispatch import (
 )
 
 if TYPE_CHECKING:
+    from vllm_gr.user_kv import UserKVRef
     from vllm_gr.v1.core.user_kv_cache import UserKVSessionState
 
 
@@ -61,6 +62,8 @@ class GRSessionState:
     retirement: GRRetireMetadata | None = None
     worker_resources_allocated: bool = False
     user_kv: UserKVSessionState | None = None
+    hybrid_user_kv: UserKVRef | None = None
+    hybrid_cache_salt: str | None = None
     # EngineCore-private lifecycle state. These fields are excluded from the
     # constructor and never cross the Scheduler/Worker boundary.
     _next_dispatch_id: int = field(default=0, init=False, repr=False)
@@ -70,6 +73,7 @@ class GRSessionState:
     _in_flight_dispatches: set[int] = field(default_factory=set, init=False, repr=False)
     _pending_terminal_result: BeamBatchResult | None = field(default=None, init=False, repr=False)
     _terminal_emitted: bool = field(default=False, init=False, repr=False)
+    _hybrid_published: bool = field(default=False, init=False, repr=False)
     _kv_dispatch_leases: dict[int, Any] = field(default_factory=dict, init=False, repr=False)
 
     def __post_init__(self) -> None:

@@ -5,14 +5,17 @@
 from __future__ import annotations
 
 import gc
+import os
 from collections.abc import Iterable, Mapping
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
 
+from .beam.base import AscendBeamCapabilities, BeamStagePlan
+from .beam.registry import resolve_beam_model
 from .input_batch import (
     HostVector,
     RequestState,
@@ -35,6 +38,7 @@ if TYPE_CHECKING:
     from .input_batch import EagerInputBatch
     from .ops.beam_kernel import BeamAdvanceWorkspace
     from .ops.candidate_topk import CandidateWorkspace
+    from .qwen3_5.user_cache import HybridUserCache
 
 
 _NUMPY_INT_DTYPES = {torch.int32: np.int32, torch.int64: np.int64}
@@ -75,6 +79,11 @@ class AscendModelRunner:
     def __init__(self, vllm_config: VllmConfig, device: torch.device) -> None:
         self.vllm_config = vllm_config
         self.device = device
+        self.model_spec = resolve_beam_model(vllm_config)
+        self.capabilities = (
+            self.model_spec.capabilities if self.model_spec else AscendBeamCapabilities()
+        )
+        self.hybrid_user_cache: HybridUserCache | None = None
         self.model: Module | None = None
         self.model_memory_usage = 0
         self.kv_cache: PagedKVCache | None = None
@@ -98,9 +107,8 @@ class AscendModelRunner:
     def _validate_model(self) -> None:
         config = self.vllm_config.model_config
         if (
-            config.hf_config.model_type not in ("qwen3", "qwen3_moe")
-            or config.quantization is not None
-        ):
+            config.hf_config.model_type not in ("qwen3", "qwen3_moe") and self.model_spec is None
+        ) or config.quantization is not None:
             raise NotImplementedError(
                 "Ascend V2 currently supports unquantized Qwen3 Dense and MoE models"
             )
@@ -120,7 +128,13 @@ class AscendModelRunner:
         self._weights_valid = False
         self._validate_model()
 
-        load_config = self.vllm_config.load_config
+        load_context = (
+            self.model_spec.model_load_context(self.vllm_config)
+            if self.model_spec
+            else nullcontext()
+        )
+        with load_context:
+            load_config = self.vllm_config.load_config
         if load_dummy_weights:
             load_config = replace(load_config, load_format="dummy")
         model_config = self.vllm_config.model_config
@@ -195,6 +209,11 @@ class AscendModelRunner:
 
         gr = GRConfig.from_vllm_config(self.vllm_config)
         assert gr.beam_max_width is not None
+        self.gr = gr
+        if self.capabilities.supports_hybrid_user_kv:
+            from .qwen3_5.user_cache import HybridUserCache
+
+            self.hybrid_user_cache = HybridUserCache.from_env()
         options = resolve_options(self.vllm_config, model=self.get_model())
         model = self.vllm_config.model_config
         batch, rows = beam_capacity(gr, self.vllm_config.scheduler_config)
@@ -240,7 +259,11 @@ class AscendModelRunner:
                 else max(ids.numel() for ids in sid_vocab.stage_token_ids)
             )
         self.initialize_postprocessing_workspace(gr, candidate_vocab, batch=batch, rows=rows)
-        if not model.enforce_eager:
+        if not model.enforce_eager and self.capabilities.supports_hybrid_cache:
+            from .qwen3_5.acl_graph import HybridGraphManager
+
+            self.graph_manager = HybridGraphManager(self, gr, options)
+        elif not model.enforce_eager:
             from .acl_graph import AscendGraphManager
 
             self.graph_manager = AscendGraphManager(
@@ -248,7 +271,72 @@ class AscendModelRunner:
             )
         initialize_gr_attention(self)
 
+    def _new_history(self):
+        assert self.model_spec is not None
+        state = self.model_spec.create_state(self.vllm_config)
+        if self.hybrid_user_cache is not None:
+            from .qwen3_5.state import HybridState
+
+            if not isinstance(state, HybridState):
+                raise TypeError("User history requires a Qwen3.5 hybrid state")
+            state.user_cache = self.hybrid_user_cache
+        return state
+
+    @torch.inference_mode()
+    def warmup_hybrid_graphs(self) -> None:
+        from vllm.config import set_current_vllm_config
+
+        from .beam.qwen3_5 import Qwen35DenseSpec
+        from .qwen3_5.acl_graph import HybridGraphManager
+
+        graph = self.graph_manager
+        execution = self.beam_execution
+        if (
+            not isinstance(graph, HybridGraphManager)
+            or execution is None
+            or execution.history is not None
+            or not isinstance(self.model_spec, Qwen35DenseSpec)
+            or not self.capabilities.supports_hybrid_user_kv
+            or not self.gr.beam_graph_active
+            or not self.gr.deployment.prefill_graph_enabled
+            or self.gr.beam_max_width is None
+            or self.gr.beam_max_width > 128
+            or self.gr.beam_max_decode_steps != 3
+            or self.model_config.dtype != torch.bfloat16
+            or self.model_config.quantization is not None
+            or self.vllm_config.lora_config is not None
+            or os.getenv("GR_QWEN3_5_XATTENTION") == "1"
+        ):
+            return
+
+        from vllm_gr.config.models import DEFAULT_PREFILL_TOKEN_BUCKETS
+
+        from .qwen3_5.bucket_prefill import startup_buckets
+
+        configured = self.gr.deployment.prefill_token_buckets
+        # The automatic paged KV budget does not profile hybrid stage graphs.
+        # Require an explicit graph list or a fixed KV budget before preallocating.
+        if (
+            self.vllm_config.cache_config.kv_cache_memory_bytes is None
+            and configured == DEFAULT_PREFILL_TOKEN_BUCKETS
+        ):
+            return
+        limit = min(graph._stage_prefill_limit, self.model_config.max_model_len - graph.steps)
+        buckets = startup_buckets(configured, limit)
+        if buckets:
+            with set_current_vllm_config(self.vllm_config):
+                state = self._new_history()
+                graph.warmup_hybrid(state, buckets)
+                # The captured D1 pointers must stay paired with this state's scratch.
+                execution.history = state
+
     def capture_startup_graphs(self):
+        if self.capabilities.supports_hybrid_cache:
+            from .ops.warmup import warmup_beam_ops
+
+            warmup_beam_ops(self)
+            self.warmup_hybrid_graphs()
+            return self.graph_manager is not None
         if self.graph_manager is None:
             return False
         return self.graph_manager.capture_startup()
@@ -267,6 +355,15 @@ class AscendModelRunner:
         candidates = candidate_capacity(gr)
         self.beam_workspace = BeamAdvanceWorkspace(
             batch, width, candidates, gr.beam_max_decode_steps, self.device
+        )
+        self.beam_workspace.dynamic_widths = (
+            self.capabilities.supports_hybrid_user_kv
+            and os.getenv("GR_QWEN3_5_ONELA") == "1"
+            and os.getenv("GR_QWEN3_5_XATTENTION") != "1"
+            and not self.model_config.enforce_eager
+            and self.model_config.dtype == torch.bfloat16
+            and width == 128
+            and gr.beam_max_decode_steps == 3
         )
         if candidate_vocab_size is not None:
             # A single-step engine selects from one Prefill row per request.
@@ -310,12 +407,19 @@ class AscendModelRunner:
             raise RuntimeError("Model weights are invalid; a complete model load is required")
         if self.beam_execution is not None:
             self.beam_execution.assert_drained()
+            cache = self.hybrid_user_cache
+            if cache is not None and not cache.reset():
+                raise RuntimeError("Weight reload requires a resolved user history")
+            if self.model_spec is not None:
+                self.beam_execution.history = None
         self._weights_valid = False
         graphs = self.graph_manager
         signature = None
         if graphs is not None:
             options = getattr(graphs, "options", {})
-            if not (options.get("enable_static_kernel") or options.get("enable_super_kernel")):
+            if self.model_spec is None and not (
+                options.get("enable_static_kernel") or options.get("enable_super_kernel")
+            ):
                 signature = _weight_storage_signature(self.model)
             if signature is None:
                 graphs.close()
@@ -413,6 +517,12 @@ class AscendModelRunner:
 
     def gr_graph_status(self):
         status = self.graph_status()
+        if self.hybrid_user_cache is not None:
+            status = {
+                **status,
+                "hybrid_user_kv_enabled": True,
+                "hybrid_user_kv": self.hybrid_user_cache.stats(),
+            }
         shapes = status.get("decode_shapes", [])
         return {
             "full_dispatches": 0,
@@ -433,6 +543,9 @@ class AscendModelRunner:
         from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
         from vllm.v1.worker.utils import customize_layer_config
 
+        if not self.capabilities.requires_beam_kv_allocation:
+            # The hybrid decoder owns both its GQA tensors and its recurrent state.
+            return {}
         layers = get_layers_from_vllm_config(self.vllm_config, AttentionLayerBase)
         configs = {}
         for name, layer in layers.items():
@@ -446,6 +559,8 @@ class AscendModelRunner:
     def initialize_kv_cache(self, config: KVCacheConfig) -> None:
         from vllm.v1.worker.utils import bind_kv_cache_to_layers
 
+        if not self.capabilities.requires_beam_kv_allocation:
+            return
         extra_blocks = self.graph_manager.extra_blocks if self.graph_manager is not None else 0
         cache = PagedKVCache(config, self.device, extra_blocks=extra_blocks)
         bind_kv_cache_to_layers(
@@ -466,6 +581,9 @@ class AscendModelRunner:
         from vllm.config import CUDAGraphMode, set_current_vllm_config
         from vllm.forward_context import set_forward_context
 
+        if isinstance(metadata, BeamStagePlan):
+            metadata.state.bind(position_ids, metadata.parents)
+            return metadata.state.forward_hidden(self.get_model(), input_ids, position_ids)
         names = (
             self.kv_cache.caches if self.kv_cache is not None else self.get_kv_cache_layer_configs()
         )
@@ -550,8 +668,8 @@ class AscendModelRunner:
         self,
         token_ids: HostVector | torch.Tensor,
         positions: HostVector | torch.Tensor,
-        logits_indices: tuple[int, ...],
-        metadata: AscendAttentionMetadata | BeamDecodeMetadata,
+        logits_indices: tuple[int, ...] | None,
+        metadata: AscendAttentionMetadata | BeamDecodeMetadata | BeamStagePlan,
         *,
         logits_projection=None,
         device_logits_indices: torch.Tensor | None = None,
@@ -565,18 +683,20 @@ class AscendModelRunner:
 
         if not self._weights_valid:
             raise RuntimeError("Model weights are invalid; a complete model load is required")
+        dtype = torch.int32 if isinstance(metadata, BeamStagePlan) else torch.long
         input_ids = (
-            token_ids.to(device=self.device, dtype=torch.long)
+            token_ids.to(device=self.device, dtype=dtype)
             if isinstance(token_ids, torch.Tensor)
-            else self._upload_ints(token_ids, torch.long)
+            else self._upload_ints(token_ids, dtype)
         )
         position_ids = (
             positions.to(device=self.device, dtype=torch.long)
             if isinstance(positions, torch.Tensor)
             else self._upload_ints(positions, torch.long)
         )
-        all_rows = len(logits_indices) == len(input_ids) and all(
-            row == i for i, row in enumerate(logits_indices)
+        all_rows = logits_indices is None or (
+            len(logits_indices) == len(input_ids)
+            and all(row == i for i, row in enumerate(logits_indices))
         )
         indices = None if all_rows else device_logits_indices
         if not all_rows and indices is None:
@@ -697,6 +817,12 @@ class AscendModelRunner:
         from vllm.config import CompilationMode
 
         config = self.vllm_config
+        # Hybrid KV is owned by the active stage, not by native paged layers.
+        if self.capabilities.supports_hybrid_cache:
+            from .ops.warmup import warmup_beam_ops
+
+            warmup_beam_ops(self)
+            return
         max_len = config.model_config.max_model_len
         total = min(
             config.scheduler_config.max_num_batched_tokens,
@@ -860,6 +986,9 @@ class AscendModelRunner:
             cleanup.callback(setattr, self, "_causal_mask", None)
             cleanup.callback(self.requests.clear)
             cleanup.callback(self._release_layer_registrations)
+            if self.hybrid_user_cache is not None:
+                cleanup.callback(setattr, self, "hybrid_user_cache", None)
+                cleanup.callback(self.hybrid_user_cache.finish, success=False)
             cleanup.callback(setattr, self, "candidate_workspace", None)
             cleanup.callback(setattr, self, "beam_workspace", None)
             if self.kv_cache is not None:

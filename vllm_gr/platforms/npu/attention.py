@@ -111,6 +111,13 @@ class AscendAttentionBackend(AttentionBackend):
 
     @classmethod
     def get_supported_head_sizes(cls) -> list[int]:
+        from vllm.config import get_current_vllm_config_or_none
+
+        from .beam.registry import resolve_beam_model
+
+        # Hybrid GQA uses its own forward and never binds the 128-wide paged cache.
+        if resolve_beam_model(get_current_vllm_config_or_none()) is not None:
+            return [256]
         return [128]
 
     @classmethod
