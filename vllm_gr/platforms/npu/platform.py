@@ -144,6 +144,15 @@ class AscendPlatform(Platform):
             )
 
     @classmethod
+    def update_block_size_for_backend(cls, vllm_config: VllmConfig) -> None:
+        from .beam.registry import resolve_beam_model
+
+        # The hybrid Beam adapter owns both recurrent state and full-attention
+        # history. There is no native Mamba page to align against a KV page.
+        if resolve_beam_model(vllm_config) is None:
+            super().update_block_size_for_backend(vllm_config)
+
+    @classmethod
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
         from vllm.config import CompilationMode, CUDAGraphMode
 
