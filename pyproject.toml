@@ -150,6 +150,8 @@ module = "vllm_gr.entrypoints.grpc.generated.*"
 follow_imports = "skip"
 
 [tool.typos.default.extend-identifiers]
+# Qwen3.5 Gated DeltaNet projection name in upstream vLLM.
+in_proj_ba = "in_proj_ba"
 image_grid_thw = "image_grid_thw"
 _get_cumsum_and_arange = "_get_cumsum_and_arange"
 CANN = "CANN"

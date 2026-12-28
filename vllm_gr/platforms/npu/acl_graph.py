@@ -227,7 +227,7 @@ def super_kernel_scope(enabled):
 class AscendGraphManager:
     """Startup capture, runtime replay-only, with exact Beam geometry."""
 
-    def __init__(self, runner, gr, options, *, constrained=False):
+    def __init__(self, runner, gr, options, *, constrained=False, staged=False):
         self.runner = runner
         self.device = runner.device
         self.gr = gr
@@ -240,10 +240,12 @@ class AscendGraphManager:
         self.batch_sizes = tuple(b for b in gr.deployment.beam_batch_sizes if b <= self.max_batch)
         self.max_kvlen = min(max_context, gr.deployment.prefill_kv_bound or max_context)
         self.steps = max(0, gr.beam_max_decode_steps - 1)
-        self.piecewise_shape = self._piecewise_shape(config)
+        # A dependent graph reads the previous stage's output directly.
+        # It has no paged suffix bank or synthetic paged capture at startup.
+        self.piecewise_shape = None if staged else self._piecewise_shape(config)
         self.piecewise: PiecewiseDecode | None = None
-        widths = set(gr.beam_graph_widths or ())
-        if gr.beam_graph_active:
+        widths = set() if staged else set(gr.beam_graph_widths or ())
+        if not staged and gr.beam_graph_active:
             widths.add(gr.beam_max_width)
         self.decode_shapes = tuple(
             (batch, width)
@@ -251,7 +253,7 @@ class AscendGraphManager:
             for width in sorted(widths, reverse=True)
             if gr.beam_graph_active and self.steps and batch * width <= max_tokens
         )
-        if gr.deployment.prefill_graph_enabled:
+        if not staged and gr.deployment.prefill_graph_enabled:
             from vllm_gr.v1.worker.prefill_graph_common import get_default_buckets
 
             limit = min(max_tokens, self.max_batch * self.max_kvlen)

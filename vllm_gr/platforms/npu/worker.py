@@ -223,6 +223,9 @@ class AscendWorker(WorkerBase):
         assert self.device is not None
         if self._kv_budget is not None:
             return self._kv_budget
+        if not runner.capabilities.requires_beam_kv_allocation:
+            # No paged KV groups or suffix banks are allocated for a hybrid model.
+            return 0
         suffix = runner.beam_execution.suffix_memory_bytes() if runner.beam_execution else 0
         original = self.cache_config.kv_cache_memory_bytes
         try:
@@ -280,6 +283,21 @@ class AscendWorker(WorkerBase):
 
     def sample_tokens(self, grammar_output=None):
         return self._require_runner().sample_tokens(grammar_output)
+
+    def finish_gr_hybrid_user_kv(self, session_id: str, generation: int, publish: bool) -> bool:
+        """Resolve the staged HBM generation after the scheduler checks the terminal result."""
+        beam = self._require_runner()
+        cache = beam.hybrid_user_cache
+        if cache is None:
+            return False
+        return cache.resolve((session_id, generation), publish=publish)
+
+    def reset_gr_hybrid_user_kv(self) -> bool:
+        beam = self._require_runner()
+        if beam.hybrid_user_cache is None or beam.beam_execution is None:
+            return False
+        beam.beam_execution.assert_drained()
+        return beam.hybrid_user_cache.reset()
 
     def get_gr_beam_graph_runtime_stats(self):
         return self._require_runner().gr_graph_status()

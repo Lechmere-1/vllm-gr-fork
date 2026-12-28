@@ -19,6 +19,7 @@ from vllm_gr.platforms.errors import GRDeviceRequestError
 from vllm_gr.platforms.interface import GRPlatform
 
 from .admission import candidate_capacity, validate_unconstrained_steps
+from .beam.registry import resolve_beam_model
 from .platform import AscendPlatform, require_v2_model_runner
 from .runtime import check_runtime
 
@@ -62,7 +63,10 @@ def resolve_options(config, *, model=None):
             )
     resolved = dict(options)
     if canonical or gr.beam_sid_stage_vocab:
-        enabled = gr.deployment.npu_stage_lm_head
+        spec = resolve_beam_model(config)
+        enabled = gr.deployment.npu_stage_lm_head and (
+            spec is None or spec.capabilities.supports_stage_projection
+        )
         if model is not None and enabled:
             from .candidates import StageProjection
 
@@ -84,6 +88,10 @@ class AscendGRPlatform(GRPlatform, AscendPlatform):
     supports_dynamic_width = True
     supports_sid_stage_vocab = True
     supports_online_trie_reload = True
+
+    def get_beam_capabilities(self, config):
+        spec = resolve_beam_model(config)
+        return spec.capabilities if spec is not None else None
 
     def get_gr_worker_cls(self) -> str:
         return "vllm_gr.platforms.npu.worker.AscendWorker"
@@ -213,6 +221,8 @@ class AscendGRPlatform(GRPlatform, AscendPlatform):
 
     def beam_kv_geometry(self, config):
         hf = config.model_config.hf_config
+        if resolve_beam_model(config) is not None:
+            hf = hf.text_config
         return hf.num_key_value_heads, hf.head_dim
 
     def validate_constraint_backend(self, *, device, dtype, max_rows, max_top_k):
