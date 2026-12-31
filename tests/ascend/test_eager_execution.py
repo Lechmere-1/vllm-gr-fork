@@ -1013,3 +1013,63 @@ def test_zero_block_plan_requires_private_profiling_pages(
             native.cache.PagedKVCache(plan, device)
     cache = native.cache.PagedKVCache(plan, device, extra_blocks=1)
     assert cache.num_blocks == 0 and cache.caches["layer"].shape[1] == 1
+
+
+@pytest.mark.parametrize("replay", [False, True])  # type: ignore[misc]
+@pytest.mark.parametrize("hybrid", [False, True])  # type: ignore[misc]
+def test_beam_forward_replay_and_eager_parity(
+    native_attention: SimpleNamespace, hybrid: bool, replay: bool
+) -> None:
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    from vllm_gr.platforms.npu.gr.beam.base import BeamStagePlan
+    from vllm_gr.platforms.npu.gr.beam.hybrid_runner import HybridModelRunner
+
+    native_attention.module(
+        "vllm.config",
+        CUDAGraphMode=SimpleNamespace(NONE=None),
+        set_current_vllm_config=lambda _: nullcontext(),
+    )
+    native_attention.module(
+        "vllm.forward_context", set_forward_context=lambda *a, **kw: nullcontext()
+    )
+    cls = HybridModelRunner if hybrid else native_attention.runner.AscendModelRunner
+    runner: Any = cls(SimpleNamespace(), torch.device("cpu"))
+    runner._weights_valid = True
+    runner.beam_execution = SimpleNamespace(session=object())
+    runner.kv_cache = SimpleNamespace(caches={})
+    hidden = torch.tensor([[2.0], [3.0]])
+    model = Mock(return_value=hidden)
+    runner.model = model
+    model.compute_logits.side_effect = lambda rows: 2 * rows
+    runner.graph_manager = Mock()
+    runner.graph_manager.replay.return_value = hidden if replay else None
+    ids, positions = torch.tensor([5, 6]), torch.tensor([1, 2])
+    state = Mock()
+    state.forward_hidden.return_value = hidden
+    metadata = (
+        BeamStagePlan(Mock(), ids, None, "test", state, positions)
+        if hybrid
+        else SimpleNamespace(slot_mapping=None)
+    )
+    logits = runner._forward(ids, positions, None, metadata)
+    assert torch.equal(logits, 2 * hidden)
+    graph_ids, graph_pos, _ = runner.graph_manager.replay.call_args.args
+    assert graph_ids.dtype == (torch.int32 if hybrid else torch.long)
+    assert graph_pos.dtype == torch.long
+    assert model.call_count == int(not hybrid and not replay)
+    if hybrid and not replay:
+        state.bind.assert_called_once_with(graph_pos, None)
+        state.forward_hidden.assert_called_once_with(model, graph_ids, graph_pos)
+    else:
+        state.bind.assert_not_called()
+        state.forward_hidden.assert_not_called()
+
+    last = runner._forward((5, 6), (1, 2), (1,), metadata, logits_projection=lambda rows: rows + 1)
+    assert torch.equal(last, hidden[1:] + 1)
+    runner.graph_manager.replay.return_value = None
+    with pytest.raises(RuntimeError, match="live FULL" if hybrid else "live xllm"):
+        runner._forward(ids, positions, None, metadata, require_full_decode=True)
+    with pytest.raises(RuntimeError, match="live FULL" if hybrid else "live exact TND"):
+        runner._forward(ids, positions, None, metadata, user_kv_prefill=object())

@@ -428,6 +428,8 @@ always leaves at least one query token. Any uncovered tail is computed as part
 of the request.
 Use `populate` to publish a version after success and `reuse` to resolve it by
 namespace, native cache salt, and user. A miss can recompute from the prompt.
+A `reuse` hit without an exact warm TND capture can use an exact cold capture when
+the scheduling budget and KV capacity allow it to retain the resident pages.
 Idle histories may be evicted under cache limits or allocator pressure. A successful
 prefix-cache reset clears the directory. Busy or failed resets retain published pages.
 

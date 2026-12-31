@@ -734,13 +734,14 @@ def _run_user_kv_graph(work_dir: Path) -> None:
     seed = _prompt_tokens(tokenizer, 255)
     warm = seed.copy()
     warm[128] = next(token for token in seed[129:] if token != seed[128])
+    missing_warm = [*warm, *warm[129:193]]
     begin = int(tokenizer.convert_tokens_to_ids(_BEGIN_TOKEN))
     digest = history_token_digest(seed[:128])
     config.update(
         beam_graph_enabled=True,
         decode_graph_batch_size=1,
         npu_bsnd_capture_specs="",
-        prefill_token_buckets=[128, 256],
+        prefill_token_buckets=[128, 256, 320],
         user_kv={"enabled": True, "namespace": "onerec-test", "max_users": 1, "max_blocks": 8},
     )
     engine_kwargs["worker_extension_cls"] = _GRAPH_TEST_WORKER
@@ -774,22 +775,24 @@ def _run_user_kv_graph(work_dir: Path) -> None:
                 events = llm.collective_rpc("onerec_npu_trace_stop")[0]
             assert [event["kind"] for event in events] == ["prefill", "decode", "decode"]
             prefill = events[0]
-            query = 256 - cached
+            prompt_length = len(prompt) + 1
+            query = prompt_length - cached
             assert prefill["computed_tokens"] == cached
             assert prefill["actual_tokens"] == prefill["padded_tokens"] == query
             assert prefill["input_ids"][:query] == [*prompt, begin][cached:]
-            assert prefill["positions"][:query] == list(range(cached, 256))
+            assert prefill["positions"][:query] == list(range(cached, prompt_length))
             assert prefill["prefill_layout"] == "TND"
             assert prefill["gr_prefill_replay_delta"] == {str(query): 1}
             attention = prefill["attention"]
-            assert attention["seq_lens"][:1] == [256]
+            assert attention["seq_lens"][:1] == [prompt_length]
             assert attention["query_start_loc"][:2] == [0, query]
             size = attention["block_size"]
             assert 128 % size == 0
-            blocks = attention["block_table"][0][: (256 + size - 1) // size]
+            blocks = attention["block_table"][0][: (prompt_length + size - 1) // size]
             assert all(block > 0 for block in blocks)
             assert attention["slot_mapping"][:query] == [
-                blocks[position // size] * size + position % size for position in range(cached, 256)
+                blocks[position // size] * size + position % size
+                for position in range(cached, prompt_length)
             ]
             assert all(
                 e["runtime_mode"] == "FULL" and e["beam_acl_replays"] == 1 for e in events[1:]
@@ -823,6 +826,14 @@ def _run_user_kv_graph(work_dir: Path) -> None:
             "populate-a", seed, 0, salt=salt_a, uid="a", operation="populate"
         )
         native_warm, native_blocks, _ = run("native-apc-warm", warm, 128, salt=salt_a)
+        bounds = llm.collective_rpc("get_gr_beam_graph_runtime_stats")[0]["gr_prefill_kv_bounds"]
+        assert bounds.get("320:1", 0) >= 320 and "192:1" not in bounds
+        cold_control, _, _ = run("missing-warm-native-cold", missing_warm, 0, salt="cold-320")
+        fallback, fallback_blocks, _ = run(
+            "user-a-cold-graph-fallback", missing_warm, 0, salt=salt_a, uid="a"
+        )
+        _assert_batch_equal(cold_control, fallback, "native cold vs User KV fallback (Q=320)")
+        assert set(fallback_blocks).isdisjoint(seed_blocks[:pages])
         user_warm, warm_blocks, _ = run("user-a-warm", warm, 128, salt=salt_a, uid="a")
         assert native_blocks[:pages] == warm_blocks[:pages] == seed_blocks[:pages]
         assert set(warm_blocks[pages:]).isdisjoint(warm_blocks[:pages])

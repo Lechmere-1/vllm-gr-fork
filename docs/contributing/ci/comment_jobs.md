@@ -16,7 +16,7 @@ The CUDA Ready and Merge files both have a `Unit tests` step, so specify
 the tier with `ready/`, `merge/` or `nightly/` to resolve a duplicate name.
 
 ```text
-/ci-npu NPU Decode benchmark
+/ci-npu NPU Decode benchmark (L4 - label_cond, interactive)
 /ci-cuda Engine Entrypoint Startup Test
 /ci-cuda ready/Unit tests
 ```
@@ -74,6 +74,31 @@ commit must match the checkout. Every uploaded step checks that SHA again
 before running any script from the checkout. No step resolves a moving PR branch. A missing
 webhook, a changed checkout or an unrecognized command fails the
 comment build. Post a fresh command after updating the PR.
+
+Choose the [Recall job key](benchmark_acceptance.md#recall-job-layout)
+for the desired level. For example, `/ci-npu l2-npu-decode-benchmark` runs
+video on Ready and `/ci-cuda l3-decode-benchmark` runs ad and product on Merge.
+The original keys `/ci-cuda decode-benchmark` and `/ci-npu npu-decode-benchmark`
+select Nightly with a 90-minute timeout. The previous labels `Decode benchmark`
+and `NPU Decode benchmark` also select these jobs.
+
+The older commands `/ci-cuda ready/decode-benchmark` and
+`/ci-npu ready/npu-decode-benchmark` select Ready on a tiered checkout.
+To run all five datasets on a tiered checkout, request the three jobs for
+that platform in one comment. For example, use these commands for CUDA.
+
+```text
+/ci-cuda l2-decode-benchmark
+/ci-cuda l3-decode-benchmark
+/ci-cuda decode-benchmark
+```
+
+On a checkout without the tier marker, the old Ready selectors and the
+unprefixed keys run the full L4 gate with the previous 360-minute timeout.
+Explicit L2 and L3 Recall selectors require a tiered checkout. On an older
+checkout the selector rejects them before upload and prints the full gate command.
+The NPU command also enables calibration when the pinned gate supports it
+and its separate Ascend baseline is missing.
 
 Before opening access, try the mixed comment above on a test PR. Verify
 that each platform builds one image and runs only its requested jobs. Check that each

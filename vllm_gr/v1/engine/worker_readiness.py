@@ -9,6 +9,7 @@ from typing import Any
 from vllm_gr.config import GRAttentionBackend, GRConfig
 from vllm_gr.config.models import runtime_constraint_table
 from vllm_gr.config.parser import gr_config_to_mapping
+from vllm_gr.v1.beam.capabilities import beam_capabilities
 from vllm_gr.v1.worker.readiness import (
     _checked_decode_mode,
     _runtime_versions,
@@ -25,6 +26,7 @@ def validate_worker_readiness(config: Any, reports: Any, *, expected_workers: in
     expected_config = gr_config_to_mapping(gr)
     table = runtime_constraint_table(gr)
     expected_versions = _runtime_versions()
+    expected_hybrid_user_kv = beam_capabilities(config).supports_hybrid_user_kv
     platform_cls = type(current_gr_platform)
     expected_platform = f"{platform_cls.__module__}.{platform_cls.__qualname__}"
     expected_worker = config.parallel_config.worker_cls
@@ -51,6 +53,11 @@ def validate_worker_readiness(config: Any, reports: Any, *, expected_workers: in
             raise RuntimeError(f"GR worker {index} did not report an initialized ModelRunner")
         if report.get("gr_config") != expected_config:
             raise RuntimeError(f"GR worker {index} received a different GR configuration")
+        if report.get("hybrid_user_kv_enabled") is not expected_hybrid_user_kv:
+            raise RuntimeError(
+                f"GR worker {index} hybrid user-KV readiness mismatch: "
+                f"expected {expected_hybrid_user_kv}, got {report.get('hybrid_user_kv_enabled')!r}"
+            )
         length = report.get("max_model_len")
         if type(length) is not int or not 0 < length <= config.model_config.max_model_len:
             raise RuntimeError(f"GR worker {index} has an invalid max_model_len")
@@ -158,6 +165,6 @@ def verify_engine_backend_readiness(engine: Any) -> int | None:
     from vllm_gr.v1.beam.admission import engine_request_validator
 
     engine._gr_validate_platform_request = engine_request_validator(config)
-    if expected == 1 and reports[0]["graph"].get("hybrid_user_kv_enabled") is True:
+    if expected == 1 and reports[0]["hybrid_user_kv_enabled"]:
         engine.scheduler._gr_hybrid_kv_rpc = engine.model_executor.collective_rpc
     return trie_count

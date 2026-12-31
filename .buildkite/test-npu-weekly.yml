@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
+
+steps:
+  - label: "OneRec full Recall@32 (L5 NPU) %n/%t"
+    key: l5-npu-full-recall
+    depends_on: upload-npu-weekly-pipeline
+    parallelism: 3
+    kubernetes_distinct_hosts: true
+    timeout_in_minutes: 1440
+    kubernetes_startup_minutes: 60
+    mirror_hardwares: a2b3_npu_1
+    env:
+      VLLM_GR_TARGET_DEVICE: npu
+      VLLM_PLUGINS: vllm_gr,vllm_gr_ascend
+      V1_FULL_RECALL_SHARDED: "1"
+      V1_FULL_RECALL_OUTPUT_DIR: full_recall_results_npu
+    command: >-
+      python -m pytest --run-slow --strict-test-levels -sv -m 'l5 and npu_test'
+      tests/e2e/test_beam_search_recall_full_npu.py
+    artifact_paths:
+      - "full_recall_results_npu/shard-*/*.json"
+      - "full_recall_results_npu/shard-*/*.log"

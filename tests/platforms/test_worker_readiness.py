@@ -192,6 +192,7 @@ def test_worker_rejects_malformed_backend_class_name(name: Any) -> None:
         ({"versions": {}}, "different runtime or plugin versions"),
         ({"worker_classes": ["different.Worker"]}, "configured Worker"),
         ({"gr_config": {}}, "different GR configuration"),
+        ({"hybrid_user_kv_enabled": True}, "hybrid user-KV readiness mismatch"),
         ({"max_model_len": 4097}, "max_model_len"),
         ({"max_model_len": True}, "max_model_len"),
         ({"attention_implementations": None}, "attention implementation"),
@@ -297,6 +298,49 @@ def test_uninitialized_or_modified_worker_cannot_report_ready() -> None:
         readiness.worker_backend_readiness(instance)
 
 
+@pytest.mark.parametrize("graph_enabled", [False, True], ids=["eager", "graph"])  # type: ignore[misc]
+def test_hybrid_user_kv_readiness_is_independent_of_graph_status(
+    monkeypatch: pytest.MonkeyPatch, graph_enabled: bool
+) -> None:
+    from vllm_gr.v1.beam import admission
+    from vllm_gr.v1.beam.capabilities import BeamCapabilities
+
+    value = config()
+    value.model_config.enforce_eager = not graph_enabled
+    GRConfig(beam_max_width=16, beam_graph_enabled=graph_enabled).write_to_vllm_config(value)
+    monkeypatch.setattr(
+        readiness, "beam_capabilities", lambda _: BeamCapabilities(supports_hybrid_user_kv=True)
+    )
+    monkeypatch.setattr(admission, "engine_request_validator", Mock())
+    instance = worker(value)
+    if graph_enabled:
+        instance.model_runner.gr_graph_status = lambda: {
+            "captured": [[1, 16, 1024]],
+            "fallback": {},
+        }
+    report = readiness.worker_backend_readiness(instance)
+    rpc = Mock(return_value=[report])
+    engine = SimpleNamespace(
+        vllm_config=value,
+        model_executor=SimpleNamespace(collective_rpc=rpc),
+        scheduler=SimpleNamespace(),
+        batch_queue=deque(maxlen=2),
+        batch_queue_size=2,
+    )
+    assert report["hybrid_user_kv_enabled"] is False
+    with pytest.raises(RuntimeError, match="hybrid user-KV readiness mismatch"):
+        readiness.verify_engine_backend_readiness(engine)
+    del report["hybrid_user_kv_enabled"]
+    with pytest.raises(RuntimeError, match="hybrid user-KV readiness mismatch"):
+        readiness.verify_engine_backend_readiness(engine)
+    assert not hasattr(engine.scheduler, "_gr_hybrid_kv_rpc")
+
+    instance.model_runner.hybrid_user_cache = object()
+    rpc.return_value = [readiness.worker_backend_readiness(instance)]
+    readiness.verify_engine_backend_readiness(engine)
+    assert engine.scheduler._gr_hybrid_kv_rpc is rpc
+
+
 def test_failed_readiness_leaves_cleanup_to_core() -> None:
     value = config()
     executor = SimpleNamespace(collective_rpc=Mock(return_value=[]), shutdown=Mock())
@@ -330,7 +374,9 @@ def test_live_batch_queue_gate_precedes_worker_rpc(
     validate_workers = Mock()
     monkeypatch.setattr(readiness, "validate_worker_readiness", validate_workers)
     monkeypatch.setattr(admission, "engine_request_validator", Mock())
-    executor = SimpleNamespace(collective_rpc=Mock(), shutdown=Mock())
+    executor = SimpleNamespace(
+        collective_rpc=Mock(return_value=[{"hybrid_user_kv_enabled": False}]), shutdown=Mock()
+    )
     engine = SimpleNamespace(
         vllm_config=config(),
         model_executor=executor,

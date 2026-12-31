@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
+
+steps:
+  - label: "OneRec full Recall@32 (L5 GPU) %n/%t"
+    key: l5-gpu-full-recall
+    depends_on: upload-cuda-weekly-pipeline
+    parallelism: 3
+    kubernetes_distinct_hosts: true
+    timeout_in_minutes: 1440
+    kubernetes_startup_minutes: 60
+    mirror_hardwares: l4_1
+    env:
+      V1_RECALL_GPU_MEMORY_UTILIZATION: "0.7"
+      V1_FULL_RECALL_SHARDED: "1"
+      V1_FULL_RECALL_OUTPUT_DIR: full_recall_results
+    command: >-
+      python -m pytest --run-slow --strict-test-levels -sv -m 'l5 and gpu_test'
+      tests/e2e/test_beam_search_recall_full_gpu.py
+    artifact_paths:
+      - "full_recall_results/shard-*/*.json"
+      - "full_recall_results/shard-*/*.log"

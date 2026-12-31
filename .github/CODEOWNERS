@@ -11,17 +11,20 @@
 /vllm_gr/v1/worker/       @hsliuustc0106 @zhanghanleo10 @parallel-star8
 /tests/v1/worker/         @hsliuustc0106 @zhanghanleo10 @parallel-star8
 
-# Constrained decoding and Ascend NPU
+# Constrained decoding
 /vllm_gr/constraints/     @hsliuustc0106 @zhanghanleo10 @candanzg
 /tests/constraints/       @hsliuustc0106 @zhanghanleo10 @candanzg
-/vllm_gr/platforms/npu/   @hsliuustc0106 @zhanghanleo10 @candanzg
-/vllm_ascend_native/      @hsliuustc0106 @zhanghanleo10 @candanzg
-/vllm_gr/ops/npu/         @hsliuustc0106 @zhanghanleo10 @candanzg
+
+# Ascend NPU backend, GR integration and regression tests
+/vllm_ascend_native/      @hsliuustc0106 @zhanghanleo10 @candanzg @Lechmere-1
+/vllm_gr/platforms/npu/   @hsliuustc0106 @zhanghanleo10 @candanzg @Lechmere-1
+/tests/ascend/            @hsliuustc0106 @zhanghanleo10 @Lechmere-1
+
+# Keep both Worker rules after the directory rules to include the Worker reviewer.
+/vllm_ascend_native/worker/worker.py @hsliuustc0106 @zhanghanleo10 @parallel-star8 @candanzg @Lechmere-1
+/vllm_gr/platforms/npu/gr/worker.py @hsliuustc0106 @zhanghanleo10 @parallel-star8 @candanzg @Lechmere-1
 
 # CI
 /.buildkite/              @hsliuustc0106 @zhanghanleo10 @candanzg
 /tests/buildkite/         @hsliuustc0106 @zhanghanleo10 @candanzg
 /.github/workflows/       @hsliuustc0106 @zhanghanleo10 @candanzg
-
-# Keep the NPU Worker rule last so it includes both nominees.
-/vllm_gr/v1/worker/npu/   @hsliuustc0106 @zhanghanleo10 @parallel-star8 @candanzg

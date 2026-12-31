@@ -8,7 +8,7 @@ from __future__ import annotations
 from typing import Any
 
 from vllm_gr.config import GRConfig
-from vllm_gr.config.execution import require_beam_config
+from vllm_gr.config.execution import require_beam_config, validate_gr_core_backend
 from vllm_gr.v1.beam.admission import (
     validate_decode_token_budget,
     validate_gr_batch_size,
@@ -62,8 +62,12 @@ def _reject_candidate_width_below_dynamic_schedule(
 def validate_gr_submission_route(request: BeamBatchRequest, config: Any) -> None:
     """Reject locally before registering a route or sending a GR-only message."""
     try:
-        validate_gr_batch_routing(request, parallel_config=getattr(config, "parallel_config", None))
+        parallel = getattr(config, "parallel_config", None)
+        validate_gr_batch_routing(request, parallel_config=parallel)
         require_beam_config(config)
+        validate_gr_core_backend(config)
+        if getattr(parallel, "data_parallel_size", 1) != 1:
+            raise ValueError("GR Beam requires data_parallel_size=1")
     except ValueError as exc:
         raise GRLocalAdmissionError(str(exc)) from exc
 

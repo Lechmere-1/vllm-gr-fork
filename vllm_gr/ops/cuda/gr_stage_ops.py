@@ -16,7 +16,9 @@ import triton.language as tl
 MAX_FUSED_STAGE_BATCH_SIZE = 16
 
 
-@triton.jit
+# Keep Decode steps (0, 1) and (1, 2) on one kernel despite Triton's
+# specialization of scalar arguments equal to one.
+@triton.jit(do_not_specialize=["step", "columns"])
 def _bind_device_inputs_kernel(
     initialized_ptr,
     finished_ptr,

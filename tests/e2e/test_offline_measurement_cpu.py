@@ -71,6 +71,40 @@ def test_cli_runner_defaults_preserve_explicit_environment(
         assert os.environ[key] == expected
 
 
+def test_warmup_collects_once_after_the_last_hit() -> None:
+    module = load_module()
+    events = mock.Mock()
+    groups = [[[1], [2]], [[3], [4]]]
+    beam_call = mock.sentinel.beam_call
+    params = mock.sentinel.params
+    with mock.patch.multiple(module, gc=events.gc, measure_request_canonical=events.measure):
+        policy = module.warmup_canonical(events.llm, beam_call, groups, params)
+
+    assert policy == "collect_gen0_after_warmup"
+    assert events.mock_calls == [
+        mock.call.llm.reset_prefix_cache(),
+        mock.call.measure(beam_call, groups[0], params),
+        mock.call.measure(beam_call, groups[0], params),
+        mock.call.llm.reset_prefix_cache(),
+        mock.call.measure(beam_call, groups[1], params),
+        mock.call.measure(beam_call, groups[1], params),
+        mock.call.gc.collect(0),
+    ]
+
+
+def test_empty_or_failed_warmup_does_not_collect() -> None:
+    module = load_module()
+    llm = mock.Mock()
+    with mock.patch.object(module, "gc") as collector:
+        policy = module.warmup_canonical(llm, mock.sentinel.call, [], mock.sentinel.params)
+        assert policy == "none"
+        llm.reset_prefix_cache.assert_not_called()
+        llm.reset_prefix_cache.return_value = False
+        with pytest.raises(RuntimeError, match="prefix cache reset failed during warmup"):
+            module.warmup_canonical(llm, mock.sentinel.call, [[[1]]], mock.sentinel.params)
+        collector.collect.assert_not_called()
+
+
 def test_canonical_measurement_calls_beam_search_without_internal_patching() -> None:
     module = load_module()
 

@@ -549,9 +549,11 @@ class GPUBeamStageRunner:
         self.control_lock = Lock()
         self.control_drained = Condition(self.control_lock)
         self.control_busy = [False] * CONTROL_CAPACITY
+        # Pad each device slot to 16 bytes so every control row has the
+        # same alignment. The host and terminal payload still use three words.
         self.device_control = torch.empty(
-            (CONTROL_CAPACITY, 1, 3), device=beam.state.device, dtype=torch.int32
-        )
+            (CONTROL_CAPACITY, 1, 4), device=beam.state.device, dtype=torch.int32
+        )[..., :3]
         self.host_control = torch.empty(
             (CONTROL_CAPACITY, 1, 3), pin_memory=True, dtype=torch.int32
         )

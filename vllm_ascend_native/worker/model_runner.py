@@ -16,6 +16,7 @@ import torch
 
 from ..attention.kv_cache import PagedKVCache
 from ..graph.user_kv import AscendUserKVPrefill, supports_repeat_source
+from ..models import is_qwen2_causal_lm
 from .input_batch import (
     HostVector,
     RequestState,
@@ -143,12 +144,12 @@ class AscendModelRunner:
 
     def _validate_model(self) -> None:
         config = self.vllm_config.model_config
-        if (
+        if config.quantization is not None or (
             config.hf_config.model_type not in ("qwen3", "qwen3_moe")
-            or config.quantization is not None
+            and not is_qwen2_causal_lm(config)
         ):
             raise NotImplementedError(
-                "Ascend V2 currently supports unquantized Qwen3 Dense and MoE models"
+                "Ascend V2 supports unquantized Qwen2ForCausalLM, Qwen3 Dense and Qwen3 MoE"
             )
         if config.dtype not in (torch.float16, torch.bfloat16):
             raise ValueError("Ascend V2 requires an FP16 or BF16 model")
@@ -511,11 +512,20 @@ class AscendModelRunner:
             words[n : n + rows * cols].view(rows, cols),
         )
 
+    def _input_id_dtype(self, metadata) -> torch.dtype:
+        return torch.long
+
+    def _check_eager_fallback(self, metadata, user_kv_prefill, require_full_decode) -> None:
+        if user_kv_prefill is not None:
+            raise self._replay_error("user_kv requires a live exact TND Prefill graph")
+        if require_full_decode:
+            raise self._replay_error("user_kv requires a live xllm Beam Decode FULL graph")
+
     def _forward(
         self,
         token_ids: HostVector | torch.Tensor,
         positions: HostVector | torch.Tensor,
-        logits_indices: tuple[int, ...],
+        logits_indices: tuple[int, ...] | None,
         metadata: AscendAttentionMetadata | BeamDecodeMetadata,
         *,
         logits_projection=None,
@@ -528,18 +538,20 @@ class AscendModelRunner:
 
         if not self._weights_valid:
             raise RuntimeError("Model weights are invalid; a complete model load is required")
+        input_dtype = self._input_id_dtype(metadata)
         input_ids = (
-            token_ids.to(device=self.device, dtype=torch.long)
+            token_ids.to(device=self.device, dtype=input_dtype)
             if isinstance(token_ids, torch.Tensor)
-            else self._upload_ints(token_ids, torch.long)
+            else self._upload_ints(token_ids, input_dtype)
         )
         position_ids = (
             positions.to(device=self.device, dtype=torch.long)
             if isinstance(positions, torch.Tensor)
             else self._upload_ints(positions, torch.long)
         )
-        all_rows = len(logits_indices) == len(input_ids) and all(
-            row == i for i, row in enumerate(logits_indices)
+        all_rows = logits_indices is None or (
+            len(logits_indices) == len(input_ids)
+            and all(row == i for i, row in enumerate(logits_indices))
         )
         indices = None if all_rows else device_logits_indices
         if not all_rows and indices is None:
@@ -560,10 +572,7 @@ class AscendModelRunner:
                     require_full_decode=require_full_decode,
                 )
             if hidden is None:
-                if user_kv_prefill is not None:
-                    raise self._replay_error("user_kv requires a live exact TND Prefill graph")
-                if require_full_decode:
-                    raise self._replay_error("user_kv requires a live xllm Beam Decode FULL graph")
+                self._check_eager_fallback(metadata, user_kv_prefill, require_full_decode)
                 hidden = self._forward_hidden(input_ids, position_ids, metadata)
             selected = hidden if indices is None else hidden.index_select(0, indices)
             logits = (

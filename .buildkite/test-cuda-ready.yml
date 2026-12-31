@@ -10,15 +10,16 @@ steps:
     env:
       V1_PERF_OUTPUT_DIR: v1_performance_results
     command: >-
-      pytest --run-slow --strict-test-levels -sv tests/e2e/test_beam_v1_performance_gpu.py
+      pytest --run-slow --strict-test-levels -sv
+      tests/e2e/test_beam_v1_performance_gpu.py::test_beam_v1_performance
     artifact_paths:
       - "v1_performance_results/result_*.json"
       - "v1_performance_results/beam_v1_performance.json"
 
-  - label: "Decode benchmark"
-    key: decode-benchmark
+  - label: "Decode benchmark (L2 - video)"
+    key: l2-decode-benchmark
     depends_on: upload-ready-pipeline
-    timeout_in_minutes: 360
+    timeout_in_minutes: 90
     mirror_hardwares: l4_1
     env:
       V1_RECALL_OUTPUT_DIR: v1_recall_results
@@ -26,11 +27,12 @@ steps:
       V1_RECALL_GPU_MEMORY_UTILIZATION: "0.7"
       V1_RECALL_PREFILL_TOKEN_BUCKETS: "12288 16384 22808"
     command: >-
-      pytest --run-slow --strict-test-levels -sv
+      pytest --run-slow --strict-test-levels -sv -m 'l2 and gpu_test'
       tests/e2e/test_beam_search_recall_gpu.py
     artifact_paths:
       - "v1_recall_results/**/*.json"
       - "v1_recall_results/**/*.log"
+      - "v1_recall_results/**/*.md"
       # commit.txt / gpu.csv identify the exact revision and device of a failed
       # run; without them a capture failure cannot be attributed after the fact.
       - "v1_recall_results/**/*.txt"
@@ -142,4 +144,5 @@ steps:
     command: >-
       pytest
       --run-slow --durations=10 -sv -m 'gpu_test and (l2 or cuda_ready)'
+      --ignore=tests/e2e/test_beam_search_recall_gpu.py
       tests/e2e
