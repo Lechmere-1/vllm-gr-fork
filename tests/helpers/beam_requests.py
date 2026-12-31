@@ -7,6 +7,8 @@ Scheduler, entrypoint, constraint, and kernel tests all need a valid
 without depending on the scheduler test module that first needed them.
 """
 
+from unittest.mock import AsyncMock, Mock
+
 from vllm.sampling_params import SamplingParams
 from vllm.v1.engine import EngineCoreRequest
 
@@ -17,6 +19,17 @@ from vllm_gr.v1.beam.batch_contracts import (
     BeamBatchRequest,
     BeamOutputOptions,
 )
+
+
+def make_mp_client(*, online: bool, client_index: int = 0) -> Mock:
+    """Keep the GR submission path real and replace only the native socket send."""
+    from vllm.v1.engine.core_client import AsyncMPClient, SyncMPClient
+
+    core = Mock(spec=AsyncMPClient if online else SyncMPClient, core_engines=[b"0"])
+    if online:
+        core.client_index = client_index
+        core._send_input = AsyncMock()
+    return core
 
 
 def make_batch_request(

@@ -7,6 +7,8 @@ Benchmark entry points import this module directly. ``tests`` is not installed
 with the package, so these helpers must not live under ``tests/``.
 """
 
+from __future__ import annotations
+
 import json
 from collections.abc import Mapping
 from copy import deepcopy

@@ -11,6 +11,11 @@ from dataclasses import dataclass
 from typing import Any
 
 import msgspec
+from vllm.v1.engine.core_client import (
+    AsyncMPClient,
+    MPClient,
+    SyncMPClient,
+)
 
 from vllm_gr.v1.beam.batch_contracts import (
     BeamBatchFailure,
@@ -96,6 +101,9 @@ def _terminal_result(request: BeamBatchRequest, output: Any) -> BeamBatchResult:
 
 def _validate_frontend_route(engine: Any, request: BeamBatchRequest) -> None:
     validate_gr_submission_route(request, getattr(engine, "vllm_config", None))
+    core = engine.engine_core
+    if isinstance(core, MPClient) and len(core.core_engines) != 1:
+        raise GRLocalAdmissionError("GR Beam requires a single EngineCore")
     # Native OutputProcessor registers only the leader, but a Core abort by
     # any member ID would cancel that member's entire batch.
     processor = engine.output_processor
@@ -113,11 +121,17 @@ def _validate_frontend_route(engine: Any, request: BeamBatchRequest) -> None:
 def submit_gr_session_sync(engine: Any, request: BeamBatchRequest) -> SyncGRSessionHandle:
     _validate_frontend_route(engine, request)
     native_request = request.items[0].request
-    if not callable(getattr(engine.engine_core, "submit_gr_session", None)):
-        raise GRLocalAdmissionError("This EngineCore client does not support GR Beam submission")
+    from vllm_gr.v1.engine.core_client import GRInprocClient, send_beam_batch
+
+    core = engine.engine_core
+    if not isinstance(core, (GRInprocClient, SyncMPClient)):
+        raise GRLocalAdmissionError("GR Beam requires GRInprocClient or SyncMPClient")
     engine.output_processor.add_request(native_request, None)
     try:
-        engine.engine_core.submit_gr_session(request)
+        if isinstance(core, SyncMPClient):
+            send_beam_batch(core, request)
+        else:
+            core.submit_gr_session(request)
     except BaseException:
         # EngineCore never accepted the session, so nothing will ever finish
         # this frontend registration. Drop it before the caller sees the error.
@@ -177,6 +191,11 @@ async def submit_gr_session_async(engine: Any, request: BeamBatchRequest) -> Asy
 
     _validate_frontend_route(engine, request)
     native_request = request.items[0].request
+    from vllm_gr.v1.engine.core_client import send_beam_batch_async
+
+    core = engine.engine_core
+    if not isinstance(core, AsyncMPClient):
+        raise GRLocalAdmissionError("Async GR Beam requires AsyncMPClient")
     scheduler = engine.scheduler_config
     count = len(request.items)
     engine.check_admission(count, native_request.request_id)
@@ -202,7 +221,7 @@ async def submit_gr_session_async(engine: Any, request: BeamBatchRequest) -> Asy
     track_beam_members(engine.output_processor, request)
     engine._run_output_handler()
     try:
-        await engine.engine_core.submit_gr_session_async(request)
+        await send_beam_batch_async(core, request)
     except (EngineDeadError, GRLocalAdmissionError):
         # Nothing reached EngineCore, so nothing will finish this registration.
         # Other failures may have been delivered; the caller's rollback aborts

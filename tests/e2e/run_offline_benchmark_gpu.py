@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import hashlib
 import inspect
 import json
@@ -284,6 +285,27 @@ def measure_request_canonical(
             len(output.sequences) * int(params.max_tokens) for output in outputs
         ),
     }
+
+
+def warmup_canonical(
+    llm: Any,
+    beam_call: Callable[..., list[Any]],
+    groups: list[list[list[int]]],
+    params: Any,
+) -> str:
+    """Warm both cache paths and return the GC policy applied before sampling."""
+    if not groups:
+        return "none"
+    for group in groups:
+        if not llm.reset_prefix_cache():
+            raise RuntimeError("prefix cache reset failed during warmup")
+        # Hit-only graph and constraint paths may initialize lazily.
+        measure_request_canonical(beam_call, group, params)
+        measure_request_canonical(beam_call, group, params)
+
+    # The first measured output can otherwise trigger GC on warmup garbage.
+    gc.collect(0)
+    return "collect_gen0_after_warmup"
 
 
 def _measure_request_diagnostic_legacy(
@@ -1406,14 +1428,7 @@ def main() -> int:
             for start in range(0, args.num_prompts, args.batch_size)
         ]
 
-        for group in groups[: args.warmup_requests]:
-            if not llm.reset_prefix_cache():
-                raise RuntimeError("prefix cache reset failed during warmup")
-            # Warm both members of the exact protocol used by canonical
-            # sampling. Hit-only graph and constraint paths may initialize
-            # lazily and must not first appear in a measured request.
-            measure_request_canonical(beam_call, group, params)
-            measure_request_canonical(beam_call, group, params)
+        warmup_gc_policy = warmup_canonical(llm, beam_call, groups[: args.warmup_requests], params)
 
         measured_requests = requests[: args.num_prompts]
         for index, group in enumerate(groups, start=1):
@@ -1488,6 +1503,7 @@ def main() -> int:
         if diagnostic_count
         else "canonical-only",
         "instrumentation": {
+            "warmup_gc_policy": warmup_gc_policy,
             "canonical": "top-level perf_counter_ns plus final CUDA completion fence; no profiler or internal monkeypatch",
             "diagnostic": (
                 "post-canonical Beam Search CUDA event pairs bracketing the Prefill and Decode stages on the engine compute stream"

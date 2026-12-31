@@ -89,3 +89,62 @@ mirror_hardwares:
                 emptyDir:
                   medium: Memory
                   sizeLimit: 24Gi
+
+  h100_1:
+    agents:
+      queue: mithril-h100-pool
+    retry:
+      automatic:
+        - exit_status: -1
+          signal_reason: none
+          limit: 1
+        - exit_status: 128
+          limit: 1
+        - signal_reason: agent_stop
+          limit: 1
+        - signal_reason: agent_refused
+          limit: 1
+    plugins:
+      - kubernetes:
+          podSpec:
+            runtimeClassName: nvidia
+            hostNetwork: false
+            automountServiceAccountToken: false
+            serviceAccountName: h100-job
+            securityContext:
+              seccompProfile:
+                type: RuntimeDefault
+            imagePullSecrets:
+              - name: k8s-ecr-login-renew-docker-secret
+            containers:
+              - image: "${VLLM_GR_CI_IMAGE_REPOSITORY:-936637512419.dkr.ecr.us-west-2.amazonaws.com/vllm-ci-pull-through-cache/q9t5s3a7/vllm-ci-test-repo}:vllm-gr-${BUILDKITE_COMMIT?}"
+                securityContext:
+                  allowPrivilegeEscalation: false
+                  capabilities:
+                    drop: [ALL]
+                    add: [IPC_LOCK, SYS_RESOURCE]
+                resources:
+                  limits:
+                    nvidia.com/gpu: 1
+                volumeMounts:
+                  - name: devshm
+                    mountPath: /dev/shm
+                  - name: hf-cache
+                    mountPath: /root/.cache/huggingface
+                env:
+                  - name: VLLM_CI_HF_TOKEN
+                    valueFrom:
+                      secretKeyRef:
+                        name: hf-readonly-token
+                        key: token
+                  - name: HF_HOME
+                    value: /root/.cache/huggingface
+            nodeSelector:
+              vllm.ai/ci-pool: h100-isolated
+            volumes:
+              - name: devshm
+                emptyDir:
+                  medium: Memory
+              - name: hf-cache
+                emptyDir:
+                  medium: Memory

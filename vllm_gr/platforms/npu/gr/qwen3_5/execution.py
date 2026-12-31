@@ -29,5 +29,5 @@ def execute_hybrid_step(runner, frame, step, *, logits_projection=None):
         and cache.pending is not None
         and runner.graph_manager is not None
     ):
-        cache.extend_pending(runner.graph_manager._prefill_groups, ids, positions)
+        runner.graph_manager.extend_pending_history(cache, ids, positions)
     return logits

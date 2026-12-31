@@ -291,6 +291,27 @@ def _hybrid_request(
     return scheduler, batch, ref
 
 
+def test_hybrid_user_history_checks_effective_stage_k(
+    config: NS, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from msgspec.structs import replace
+
+    from vllm_gr.v1.beam.batch_contracts import GRAdmissionError
+    from vllm_gr.v1.core.sched.beam_async_scheduler import add_gr_session
+
+    monkeypatch.setenv("GR_QWEN3_5_USER_KV", "1")
+    monkeypatch.delenv("GR_QWEN3_5_XATTENTION", raising=False)
+    scheduler, batch, ref = _hybrid_request(config, "reuse")
+    params = replace(batch.beam_params, dynamic_beam_widths=(4, 2, 4), candidate_width=4)
+    # Scalar K is not clamped. An explicit schedule overrides it and is clamped to W.
+    for schedule in (None, (4, 1, 4)):
+        invalid = replace(params, per_parent_beam_widths=schedule)
+        with pytest.raises(GRAdmissionError, match="matching per-stage K and W"):
+            add_gr_session(scheduler, replace(batch, beam_params=invalid))
+    valid = replace(params, per_parent_beam_widths=(4, 3, 4))
+    assert add_gr_session(scheduler, replace(batch, beam_params=valid)).hybrid_user_kv == ref
+
+
 @_parametrize("enforce_eager", [True, False], ids=["eager", "graph"])
 @_parametrize("widths", [None, (2, 4, 2), (4, 2, 4)])
 @_parametrize("operation", ["populate", "reuse"])
