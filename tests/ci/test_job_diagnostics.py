@@ -46,6 +46,35 @@ def test_summary_preserves_first_failure_and_retry_pass(tmp_path: Path) -> None:
     assert "latest attempt 1: passed" in report
 
 
+def test_parallel_jobs_keep_separate_retry_histories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import Mock
+
+    from tools.ci import job_diagnostics
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("BUILDKITE_STEP_KEY", "full-recall")
+    monkeypatch.setenv("BUILDKITE_BUILD_URL", "https://buildkite.com/build")
+    monkeypatch.setattr(job_diagnostics, "agent", lambda *args: 0)
+    launch = Mock()
+    monkeypatch.setattr(job_diagnostics.subprocess, "Popen", launch)
+    for shard, retry, status in [(0, 0, 1), (1, 0, 2), (2, 0, 0), (1, 1, 0)]:
+        monkeypatch.setenv("BUILDKITE_JOB_ID", f"job-{shard}-{retry}")
+        monkeypatch.setenv("BUILDKITE_PARALLEL_JOB", str(shard))
+        monkeypatch.setenv("BUILDKITE_RETRY_COUNT", str(retry))
+        launch.return_value.wait.return_value = status
+        assert job_diagnostics.run_command("test command") == status
+
+    report = summarize(tmp_path / "ci-diagnostics")
+    failures = [line for line in report.splitlines() if "first failure" in line]
+    assert len(failures) == 2
+    assert "full-recall [shard 0]" in failures[0] and "#job-0-0)" in failures[0]
+    assert "latest attempt 0: command failure" in failures[0]
+    assert "full-recall [shard 1]" in failures[1] and "#job-1-0)" in failures[1]
+    assert "latest attempt 1: passed" in failures[1]
+
+
 def test_missing_finish_is_not_reported_as_success(tmp_path: Path) -> None:
     directory = tmp_path / "lost"
     directory.mkdir()

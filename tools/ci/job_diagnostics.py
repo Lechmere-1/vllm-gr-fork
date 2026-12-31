@@ -41,6 +41,8 @@ def run_command(command):
         "commit": os.environ.get("BUILDKITE_COMMIT"),
         "url": os.environ.get("BUILDKITE_BUILD_URL", "") + "#" + job,
     }
+    if shard := os.environ.get("BUILDKITE_PARALLEL_JOB"):
+        metadata["parallel_job"] = shard
     # Never persist command output: Buildkite redacts its job log, not artifacts.
     write_record(directory / "started.json", metadata)
     child = None
@@ -112,7 +114,11 @@ def summarize(directory):
                     f"Incomplete evidence: unreadable {path.name} for attempt {attempt.name} ({type(error).__name__})."
                 )
         if data is not None:
-            groups[data["step"]].append(data)
+            # Sibling jobs share a step key, but each has its own retry counter.
+            step = data["step"]
+            if shard := data.get("parallel_job"):
+                step = f"{step} [shard {shard}]"
+            groups[step].append(data)
     lines = [
         "### CI attempts and retry outcomes",
         "",

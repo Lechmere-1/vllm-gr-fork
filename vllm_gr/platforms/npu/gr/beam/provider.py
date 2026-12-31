@@ -84,20 +84,6 @@ def initialize_beam(runner, gr, options, *, output_handler, sid_token_ids):
         candidates=candidate_capacity(gr),
         steps=gr.beam_max_decode_steps,
     )
-    if getattr(runner, "model_spec", None) is not None:
-        import os
-
-        import torch
-
-        runner.beam_workspace.dynamic_widths = (
-            runner.capabilities.supports_hybrid_user_kv
-            and os.getenv("GR_QWEN3_5_ONELA") == "1"
-            and os.getenv("GR_QWEN3_5_XATTENTION") != "1"
-            and not model.enforce_eager
-            and model.dtype == torch.bfloat16
-            and gr.beam_max_width == 128
-            and gr.beam_max_decode_steps == 3
-        )
     if not model.enforce_eager:
         from ..graph import build_graph_manager
 

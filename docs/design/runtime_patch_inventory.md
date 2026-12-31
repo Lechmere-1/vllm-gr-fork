@@ -143,8 +143,9 @@ The static `EngineCoreClient.make_client` factory selects `GRInprocClient`
 for synchronous in-process engines with explicit GR configuration. This
 subclass creates one `GREngineCore` and owns Beam submission and failure
 handling. The native `InprocClient` class remains unchanged. Ordinary
-engines and multiprocess clients use the original factory. GR submission
-methods remain installed on `SyncMPClient` and `AsyncMPClient`.
+engines and multiprocess clients use the original factory. GR sends one Beam
+batch through the native MP client after checking that the route targets a
+single Core. The native MP client classes remain unchanged.
 
 When frontend queue limits are enabled, `OutputProcessor` counts extra Beam
 members alongside native requests. The finish and abort hooks release their

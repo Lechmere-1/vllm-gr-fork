@@ -854,7 +854,13 @@ def test_odd_history_packs_nibble_and_byte_boundaries_losslessly(dtype: torch.dt
 
 
 def test_duplicate_extended_write_keeps_owner_barrier_and_rejects_stale_version() -> None:
+    from collections import OrderedDict
     from types import SimpleNamespace
+
+    from vllm_gr.platforms.npu.gr.qwen3_5.acl_graph import (
+        HybridGraphManager,
+        StageGraph,
+    )
 
     cache = HybridUserCache()
     cache.all_suffixes = True
@@ -864,25 +870,37 @@ def test_duplicate_extended_write_keeps_owner_barrier_and_rejects_stale_version(
     gqa = {"full": (kv, kv)}
     gdn = {"linear": (kv[:3], torch.ones(4))}
 
-    def make_graph(rows: int, values: tuple[float, ...]) -> SimpleNamespace:
-        conv, state = (torch.zeros_like(t) for t in gdn["linear"])
+    # Both replays overwrite the same boundary export slot, as in graph warmup.
+    conv, state = (torch.zeros_like(t) for t in gdn["linear"])
+
+    def make_graph(rows: int, values: tuple[float, ...]) -> StageGraph:
         key, value = kv.new_zeros((rows,)), kv.new_zeros((rows,))
 
         def replay() -> None:
             for output, marker in zip((conv, state, key, value), values, strict=True):
                 output.fill_(marker)
 
-        return SimpleNamespace(
+        return StageGraph(
+            torch.arange(rows),
+            torch.arange(rows),
+            None,
             user_input=SimpleNamespace(update_history=lambda *_: None),
             graph=SimpleNamespace(replay=replay),
             history=({}, {"full": (key, value)}, {}, set(), {"linear": (conv, state)}),
         )
 
     markers = {1080: (2, 2.001, 3, -3), 1120: (4, 4.003, 5, -5)}
-    graphs = {rows: make_graph(rows, values) for rows, values in markers.items()}
+    manager = HybridGraphManager.__new__(HybridGraphManager)
+    manager._suffix_routes = cache.suffix_routes
+    manager._prefix_classes = cache.prefix_classes
+    manager._prefill_groups = OrderedDict()
     ids = torch.arange(1088)
     cache.stage(ref, None, 1088, gdn, gqa)
-    cache.extend_pending(graphs, ids, ids)
+    manager._prefill_groups[1080] = make_graph(1080, markers[1080])
+    manager.extend_pending_history(cache, ids, ids)
+    assert cache.extra_prefills == 0
+    manager._prefill_groups[1120] = make_graph(1120, markers[1120])
+    manager.extend_pending_history(cache, ids, ids)
     cache.finish(success=True)
     old = cache.entries[None, "a"]
     assert cache.extra_prefills == 2 and len(old.corrections) == 2
@@ -896,7 +914,7 @@ def test_duplicate_extended_write_keeps_owner_barrier_and_rejects_stale_version(
 
     owner = ("s", 1)
     assert cache.stage(ref, None, 1088, gdn, gqa, owner=owner) is old
-    cache.extend_pending(graphs, ids, ids)
+    manager.extend_pending_history(cache, ids, ids)
     assert cache.extra_prefills == 2 and cache.peak_bytes == old.nbytes
     assert not cache.resolve(owner, publish=True)
     cache.finish(success=True)
@@ -905,7 +923,7 @@ def test_duplicate_extended_write_keeps_owner_barrier_and_rejects_stale_version(
     assert cache.entries[None, "a"] is old and cache.publishes == 1
 
     assert cache.stage(ref, None, 1120, gdn, gqa) is old
-    cache.extend_pending(graphs, ids, ids)
+    manager.extend_pending_history(cache, ids, ids)
     assert cache.stats()["pending_bytes"] == 0 and cache.extra_prefills == 2
     cache.finish(success=True)
     assert cache.entries[None, "a"] is old and old.prompt_length == 1088
@@ -914,6 +932,6 @@ def test_duplicate_extended_write_keeps_owner_barrier_and_rejects_stale_version(
 
     fresh = replace(ref, history_version="v2")
     assert cache.stage(fresh, None, 1088, gdn, gqa) is not old
-    cache.extend_pending(graphs, ids, ids)
+    manager.extend_pending_history(cache, ids, ids)
     cache.finish(success=True)
     assert cache.extra_prefills == 4 and cache.entries[None, "a"].ref == fresh

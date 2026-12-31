@@ -90,5 +90,6 @@ def worker_backend_readiness(worker: Any) -> dict[str, Any]:
             {"backend": backend, "impl": impl, "decode_mode": mode}
             for backend, impl, mode in attention
         ],
+        "hybrid_user_kv_enabled": getattr(runner, "hybrid_user_cache", None) is not None,
         "graph": runner.gr_graph_status(),
     }

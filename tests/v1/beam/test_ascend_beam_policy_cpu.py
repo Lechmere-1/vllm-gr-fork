@@ -128,6 +128,37 @@ def test_hybrid_policy_does_not_relax_other_checks(config: NS) -> None:
         validate_gr_execution_runtime(config)
 
 
+def test_runtime_width_ranking_requires_qwen35_onela(
+    config: NS, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vllm_gr.platforms.npu.gr.beam.hybrid_runner import HybridModelRunner
+
+    monkeypatch.setenv("GR_QWEN3_5_USER_KV", "1")
+    monkeypatch.setenv("GR_QWEN3_5_ONELA", "1")
+    monkeypatch.delenv("GR_QWEN3_5_XATTENTION", raising=False)
+    config.model_config.enforce_eager = False
+    config.model_config.dtype = torch.bfloat16
+    settings = NS(beam_max_width=128, beam_max_decode_steps=3)
+
+    def enabled(*, other_spec: bool = False) -> bool:
+        runner = HybridModelRunner(config, torch.device("cpu"), beam_provider=Mock())
+        assert runner.capabilities.supports_hybrid_user_kv
+        if other_spec:
+            runner.model_spec = Mock(capabilities=runner.capabilities)
+        workspace = Mock(dynamic_widths=False)
+        runner.beam_workspace = workspace
+        runner.initialize_beam(settings, {}, output_handler=None, sid_token_ids=None)
+        return workspace.dynamic_widths is True
+
+    assert enabled()
+    assert not enabled(other_spec=True)
+    monkeypatch.setenv("GR_QWEN3_5_XATTENTION", "1")
+    assert not enabled()
+    monkeypatch.delenv("GR_QWEN3_5_XATTENTION")
+    monkeypatch.delenv("GR_QWEN3_5_ONELA")
+    assert not enabled()
+
+
 def test_worker_history_isolation(config: NS) -> None:
     spec = resolve_beam_model(config)
     assert spec is not None
@@ -289,6 +320,27 @@ def _hybrid_request(
         _gr_hybrid_kv_rpc=Mock(return_value=[True]),
     )
     return scheduler, batch, ref
+
+
+def test_hybrid_user_history_checks_effective_stage_k(
+    config: NS, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from msgspec.structs import replace
+
+    from vllm_gr.v1.beam.batch_contracts import GRAdmissionError
+    from vllm_gr.v1.core.sched.beam_async_scheduler import add_gr_session
+
+    monkeypatch.setenv("GR_QWEN3_5_USER_KV", "1")
+    monkeypatch.delenv("GR_QWEN3_5_XATTENTION", raising=False)
+    scheduler, batch, ref = _hybrid_request(config, "reuse")
+    params = replace(batch.beam_params, dynamic_beam_widths=(4, 2, 4), candidate_width=4)
+    # Scalar K is not clamped. An explicit schedule overrides it and is clamped to W.
+    for schedule in (None, (4, 1, 4)):
+        invalid = replace(params, per_parent_beam_widths=schedule)
+        with pytest.raises(GRAdmissionError, match="matching per-stage K and W"):
+            add_gr_session(scheduler, replace(batch, beam_params=invalid))
+    valid = replace(params, per_parent_beam_widths=(4, 3, 4))
+    assert add_gr_session(scheduler, replace(batch, beam_params=valid)).hybrid_user_kv == ref
 
 
 @_parametrize("enforce_eager", [True, False], ids=["eager", "graph"])
