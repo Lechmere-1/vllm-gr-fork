@@ -931,11 +931,12 @@ def test_async_client_rejects_beam_before_registration():
 
     from vllm.exceptions import VLLMValidationError
 
+    from tests.helpers.beam_requests import make_mp_client
     from tests.v1.engine.test_inproc_engine_client import _frontend_engine
     from vllm_gr.entrypoints.beam_search.client import AsyncBeamSearchClient
     from vllm_gr.v1.engine.beam_session_client import submit_gr_session_async
 
-    engine, routes = _frontend_engine(AsyncMock())
+    engine, routes = _frontend_engine(make_mp_client(online=True))
     engine.vllm_config = SimpleNamespace(additional_config={})
     engine.submit_gr_session = lambda request: submit_gr_session_async(engine, request)
     engine.abort_gr_session = AsyncMock()
@@ -944,7 +945,7 @@ def test_async_client_rejects_beam_before_registration():
     with pytest.raises(VLLMValidationError, match="gr.beam_width"):
         asyncio.run(client.submit_once(make_batch_request()))
     assert not routes
-    engine.engine_core.submit_gr_session_async.assert_not_called()
+    engine.engine_core._send_input.assert_not_called()
     engine.abort_gr_session.assert_not_called()
     engine.release_gr_session.assert_not_called()
 
@@ -956,11 +957,12 @@ def test_sync_mp_duplicate_preserves_original_route(collision):
 
     from vllm.exceptions import VLLMValidationError
 
+    from tests.helpers.beam_requests import make_mp_client
     from tests.v1.engine.test_inproc_engine_client import _frontend_engine
     from vllm_gr.entrypoints.beam_search.client import BeamSearchClient
     from vllm_gr.v1.engine.beam_session_client import submit_gr_session_sync
 
-    engine, routes = _frontend_engine(Mock())
+    engine, routes = _frontend_engine(make_mp_client(online=False))
     engine.submit_gr_session = lambda request: submit_gr_session_sync(engine, request)
     engine.abort_gr_session = Mock()
     engine.release_gr_session = Mock()
@@ -978,7 +980,8 @@ def test_sync_mp_duplicate_preserves_original_route(collision):
     with pytest.raises(VLLMValidationError, match="already exists"):
         frontend.submit_once(duplicate)
     assert routes[request.batch_id] is owner
-    engine.engine_core.submit_gr_session.assert_called_once_with(request)
+    engine.engine_core._send_input.assert_called_once()
+    assert engine.engine_core._send_input.call_args.args[1] is request
     engine.abort_gr_session.assert_not_called()
 
 
@@ -991,14 +994,17 @@ def test_async_mp_duplicate_preserves_original_route(core, cancel, member):
 
     from vllm.exceptions import VLLMValidationError
 
+    from tests.helpers.beam_requests import make_mp_client
     from tests.v1.engine.test_inproc_engine_client import _frontend_engine
     from vllm_gr.entrypoints.beam_search.client import AsyncBeamSearchClient
     from vllm_gr.v1.engine.beam_session_client import submit_gr_session_async
 
     async def run():
-        engine, routes = _frontend_engine(AsyncMock())
+        engine, routes = _frontend_engine(make_mp_client(online=True))
         engine.vllm_config = core.vllm_config
-        engine.engine_core.submit_gr_session_async.side_effect = core.submit_gr_session
+        engine.engine_core._send_input.side_effect = lambda kind, batch: core.submit_gr_session(
+            batch
+        )
         engine.submit_gr_session = lambda request: submit_gr_session_async(engine, request)
         engine.abort_gr_session = AsyncMock(side_effect=lambda sid: core.abort_requests([sid]))
         engine.release_gr_session = AsyncMock()
@@ -1026,7 +1032,8 @@ def test_async_mp_duplicate_preserves_original_route(core, cancel, member):
             with pytest.raises(VLLMValidationError, match="already exists"):
                 await frontend.submit_once(duplicate)
         assert routes[request.batch_id] is owner
-        engine.engine_core.submit_gr_session_async.assert_awaited_once_with(request)
+        engine.engine_core._send_input.assert_awaited_once()
+        assert engine.engine_core._send_input.await_args.args[1] is request
         engine.abort_gr_session.assert_not_called()
         assert set(core.scheduler.requests) == {item.request.request_id for item in request.items}
         complete(core, request.batch_id)

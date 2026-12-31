@@ -77,7 +77,8 @@ def publish_test_limits(config: Any, device: str) -> None:
             hf_config=SimpleNamespace(
                 num_key_value_heads=getattr(hf, "num_key_value_heads", 8),
                 head_dim=getattr(hf, "head_dim", 128),
-            )
+            ),
+            get_head_size=lambda: getattr(hf, "head_dim", 128),
         )
         limits_config = SimpleNamespace(
             model_config=model,
@@ -112,7 +113,9 @@ def config_host(
         scheduler_config=SchedulerConfigStub(async_scheduling=True, max_num_batched_tokens=8192),
         cache_config=SimpleNamespace(block_size=16, user_specified_block_size=False),
         model_config=SimpleNamespace(
-            is_hybrid=False, hf_config=SimpleNamespace(num_key_value_heads=8, head_dim=128)
+            is_hybrid=False,
+            hf_config=SimpleNamespace(num_key_value_heads=8, head_dim=128),
+            get_head_size=lambda: 128,
         ),
         use_v2_model_runner=device == "npu",
     )

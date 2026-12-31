@@ -1,0 +1,418 @@
+{
+  "schema_version": 2,
+  "metric_scale": "fraction",
+  "sample_selection": "pandas sample(n=1000, random_state=42) on source row IDs",
+  "sample_ids_file": "beam_v1_recall_sample_ids.json",
+  "batch_size": 4,
+  "beam_width": 128,
+  "temperature": 0.6,
+  "sample_count_per_task": 1000,
+  "execution_groups": [
+    [
+      "video",
+      "ad",
+      "label_cond",
+      "interactive"
+    ],
+    [
+      "product"
+    ]
+  ],
+  "graph_profile": {
+    "backend": "ascend_v2",
+    "decode_batch_size": 4,
+    "decode_width": 128,
+    "prefill_graph_enabled": false
+  },
+  "engine_policy": {
+    "async_scheduling": true,
+    "enable_prefix_caching": true,
+    "enable_chunked_prefill": false,
+    "max_num_seqs": 128,
+    "max_logprobs": 256,
+    "enforce_eager": false,
+    "dtype": "auto",
+    "seed": 0
+  },
+  "tasks": {
+    "video": {
+      "source_sha256": "66079915e3c3daab7df3487f9babb658df99ec1672c3ef42d7893d87cef2e6d8",
+      "constraint_workload_digest": "sha256:52fb53aedeb78e099188f6641e1b4bb6880a5e0db4b7b83c2209902ca902627a",
+      "prompt_workload_digest": "sha256:d5c4f205a44f5e4af2a89b291b18ffdea809e59a3a15d3a0a11e90441860ae6c",
+      "interactive_tailcut_count": 0,
+      "model_revision": "cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b",
+      "engine_config": {
+        "max_model_len": 8192,
+        "max_num_batched_tokens": 22912
+      }
+    },
+    "ad": {
+      "source_sha256": "d671fb497eb5495d05705688980db57a7bf5640eb7c18b9ab0cc89c76193e6c8",
+      "constraint_workload_digest": "sha256:52fb53aedeb78e099188f6641e1b4bb6880a5e0db4b7b83c2209902ca902627a",
+      "prompt_workload_digest": "sha256:48ee531ea3a96bfd9137a05a446d91b58303cd50fc523fc2a7515b6e0f6bcb66",
+      "interactive_tailcut_count": 0,
+      "model_revision": "cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b",
+      "engine_config": {
+        "max_model_len": 8192,
+        "max_num_batched_tokens": 22912
+      }
+    },
+    "product": {
+      "source_sha256": "355dd1807995a62af6bd33fe28eefbe9b267e836b4a76f081d8e92eb3996d5bb",
+      "constraint_workload_digest": "sha256:34250a5bbcd00fe907b42aaff4018b174c6f8963131f86e921962617eaf346c8",
+      "prompt_workload_digest": "sha256:148f6e91fea0b687e1dd0cadeaffeb56099cb48cf77ef3887b4aa6f226836491",
+      "interactive_tailcut_count": 0,
+      "model_revision": "cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b",
+      "engine_config": {
+        "max_model_len": 8192,
+        "max_num_batched_tokens": 8192
+      }
+    },
+    "label_cond": {
+      "source_sha256": "b339ea60a1acfae625822b1e865dde170cd65ad75d9cd770838b625323373c8f",
+      "constraint_workload_digest": "sha256:52fb53aedeb78e099188f6641e1b4bb6880a5e0db4b7b83c2209902ca902627a",
+      "prompt_workload_digest": "sha256:8687003735d488723ea070033c00aaab15f821018d75c8a52aa755a957757700",
+      "interactive_tailcut_count": 0,
+      "model_revision": "cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b",
+      "engine_config": {
+        "max_model_len": 8192,
+        "max_num_batched_tokens": 22912
+      }
+    },
+    "interactive": {
+      "source_sha256": "1ebcd2a20fa54430daba3600df2fe9bd2ddbbbcbe38601ca81211a78eed16a25",
+      "constraint_workload_digest": "sha256:52fb53aedeb78e099188f6641e1b4bb6880a5e0db4b7b83c2209902ca902627a",
+      "prompt_workload_digest": "sha256:b6fe75bce64d69c76d43865d5b00aaee5d1d38faa9d851d89e0f4e26f8100758",
+      "interactive_tailcut_count": 26,
+      "model_revision": "cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b",
+      "engine_config": {
+        "max_model_len": 8192,
+        "max_num_batched_tokens": 22912
+      }
+    }
+  },
+  "hardware_baselines": {
+    "Ascend910B3": {
+      "commit": "41c30b48c1cbe00f83c72f46b9f0cb4648d202f2",
+      "runtime_provenance": {
+        "accelerator": "Ascend910B3",
+        "torch_npu": "2.14.0",
+        "runner_classes": [
+          "vllm_gr.platforms.npu.model_runner.AscendModelRunner"
+        ],
+        "worker_identities": [
+          {
+            "runner": "vllm_gr.platforms.npu.model_runner.AscendModelRunner",
+            "device": "npu:0",
+            "native_v2": true
+          }
+        ],
+        "torch": "2.14.0+cpu",
+        "vllm": "0.36.0+empty",
+        "python": "3.12.13"
+      },
+      "tasks": {
+        "video": {
+          "recall@32": 0.03732777777777785,
+          "pid_recall@32": 0.03665833333333339,
+          "artifact_digest": "sha256:def20dc0b6fddf991a7855dc40d5561c9f9d0c2a01c434f7362aaabbaf46dd86",
+          "tokenizer_digest": "sha256:cf2892b388c73aa920128be39fe39bee4aeebbf14d55251756022d4faa267e7a"
+        },
+        "ad": {
+          "recall@32": 0.07249404761904767,
+          "pid_recall@32": 0.06806111111111117,
+          "artifact_digest": "sha256:def20dc0b6fddf991a7855dc40d5561c9f9d0c2a01c434f7362aaabbaf46dd86",
+          "tokenizer_digest": "sha256:cf2892b388c73aa920128be39fe39bee4aeebbf14d55251756022d4faa267e7a"
+        },
+        "product": {
+          "recall@32": 0.06752896825396836,
+          "pid_recall@32": 0.03774206349206351,
+          "artifact_digest": "sha256:0addebd9dcaca02548de4424c992236e8830938691cf590d653e25370ae5ed67",
+          "tokenizer_digest": "sha256:cf2892b388c73aa920128be39fe39bee4aeebbf14d55251756022d4faa267e7a"
+        },
+        "label_cond": {
+          "recall@32": 0.024846825396825388,
+          "pid_recall@32": 0.024430158730158722,
+          "artifact_digest": "sha256:def20dc0b6fddf991a7855dc40d5561c9f9d0c2a01c434f7362aaabbaf46dd86",
+          "tokenizer_digest": "sha256:cf2892b388c73aa920128be39fe39bee4aeebbf14d55251756022d4faa267e7a"
+        },
+        "interactive": {
+          "recall@32": 0.207677380952381,
+          "pid_recall@32": 0.1953968253968254,
+          "artifact_digest": "sha256:def20dc0b6fddf991a7855dc40d5561c9f9d0c2a01c434f7362aaabbaf46dd86",
+          "tokenizer_digest": "sha256:cf2892b388c73aa920128be39fe39bee4aeebbf14d55251756022d4faa267e7a"
+        }
+      },
+      "source_ci": {
+        "repository": "vllm-project/vllm-gr",
+        "build_url": "https://buildkite.com/vllm/vllm-gr/builds/974",
+        "commit": "41c30b48c1cbe00f83c72f46b9f0cb4648d202f2",
+        "reference_jobs": {
+          "ready": {
+            "build_url": "https://buildkite.com/vllm/vllm-gr/builds/974",
+            "job_id": "01a2c57d-c74c-4881-b677-45704976fe77",
+            "commit": "41c30b48c1cbe00f83c72f46b9f0cb4648d202f2",
+            "step_url": "https://buildkite.com/vllm/vllm-gr/builds/974/list?sid=01a2c57d-c722-4ec8-8322-e9d9346c2b04",
+            "rounds": 1,
+            "metrics_artifacts": {
+              "video": [
+                {
+                  "number": 1,
+                  "artifact_id": "01a2c594-b83a-4ca6-bcf1-dd7c4e04d373",
+                  "sha256": "3933e93538599dec3e743a4880ec85bd1e4475d7bb2645a3465b2d6301e36572",
+                  "artifact_path": "v1_recall_results_npu/ready/runs/run-01/video/cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b_video_bw128_bs4_1000.json",
+                  "job_id": "01a2c57d-c74c-4881-b677-45704976fe77"
+                }
+              ]
+            }
+          },
+          "merge": {
+            "build_url": "https://buildkite.com/vllm/vllm-gr/builds/974",
+            "job_id": "01a2c57d-c875-4278-aeb8-70671037010b",
+            "commit": "41c30b48c1cbe00f83c72f46b9f0cb4648d202f2",
+            "step_url": "https://buildkite.com/vllm/vllm-gr/builds/974/list?sid=01a2c57d-c858-4514-bc3c-84eb2d36e47e",
+            "rounds": 1,
+            "metrics_artifacts": {
+              "ad": [
+                {
+                  "number": 1,
+                  "artifact_id": "01a2c59d-ed72-4eac-8f97-78f35f7d03f3",
+                  "sha256": "3574fd9d65e22d8288598e563b36eed3eeee32e1a6e8aec54ff8de024b8b017b",
+                  "artifact_path": "v1_recall_results_npu/merge/runs/run-01/ad/cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b_ad_bw128_bs4_1000.json",
+                  "job_id": "01a2c57d-c875-4278-aeb8-70671037010b"
+                }
+              ],
+              "product": [
+                {
+                  "number": 1,
+                  "artifact_id": "01a2c59d-ed74-4aed-880f-b6475b536e2e",
+                  "sha256": "a7af693d87e3b201539b3750634b8b53bdcd273dfed60dfc888a7aaa391c0729",
+                  "artifact_path": "v1_recall_results_npu/merge/runs/run-01/product/cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b_product_bw128_bs4_1000.json",
+                  "job_id": "01a2c57d-c875-4278-aeb8-70671037010b"
+                }
+              ]
+            }
+          },
+          "nightly": {
+            "build_url": "https://buildkite.com/vllm/vllm-gr/builds/974",
+            "job_id": "01a2c57d-ca7f-431f-bde4-27db21491c3e",
+            "commit": "41c30b48c1cbe00f83c72f46b9f0cb4648d202f2",
+            "step_url": "https://buildkite.com/vllm/vllm-gr/builds/974/list?sid=01a2c57d-ca64-4bd4-ae6c-173770c4b094",
+            "rounds": 3,
+            "metrics_artifacts": {
+              "label_cond": [
+                {
+                  "number": 1,
+                  "artifact_id": "01a2c5a8-a846-44ac-9462-70947bbf44fc",
+                  "sha256": "20b640b8a1a16dce9851ffdaa04c6899433c691f394407c252a05f017b476302",
+                  "artifact_path": "v1_recall_results_npu/nightly/runs/run-01/label_cond/cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b_label_cond_bw128_bs4_1000.json",
+                  "job_id": "01a2c57d-ca7f-431f-bde4-27db21491c3e"
+                },
+                {
+                  "number": 2,
+                  "artifact_id": "01a2c5a8-a847-4f89-81da-82e52a335641",
+                  "sha256": "663fc1f8f747665fc4f5c28a625ff98e0648f6fcb5984a540b2f3fdab6d0b7b5",
+                  "artifact_path": "v1_recall_results_npu/nightly/runs/run-02/label_cond/cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b_label_cond_bw128_bs4_1000.json",
+                  "job_id": "01a2c57d-ca7f-431f-bde4-27db21491c3e"
+                },
+                {
+                  "number": 3,
+                  "artifact_id": "01a2c5a8-a849-49e2-b211-224652380ae5",
+                  "sha256": "24e18b4f200e4f2ed5971b11d8494912e80e876cedea8af38bd4c611aff5c348",
+                  "artifact_path": "v1_recall_results_npu/nightly/runs/run-03/label_cond/cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b_label_cond_bw128_bs4_1000.json",
+                  "job_id": "01a2c57d-ca7f-431f-bde4-27db21491c3e"
+                }
+              ],
+              "interactive": [
+                {
+                  "number": 1,
+                  "artifact_id": "01a2c5a8-a845-41ca-b505-827b51438122",
+                  "sha256": "fd7ab9fdadd6bd3251571af77d02f0fc6a8c9699efb2b899e2ee88bfcef15504",
+                  "artifact_path": "v1_recall_results_npu/nightly/runs/run-01/interactive/cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b_interactive_bw128_bs4_1000.json",
+                  "job_id": "01a2c57d-ca7f-431f-bde4-27db21491c3e"
+                },
+                {
+                  "number": 2,
+                  "artifact_id": "01a2c5a8-a847-4408-98a1-0344f81a97d8",
+                  "sha256": "8295d51ac7672266785911a3af9644f04a18f5ced544fb8b08011b09b14176a0",
+                  "artifact_path": "v1_recall_results_npu/nightly/runs/run-02/interactive/cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b_interactive_bw128_bs4_1000.json",
+                  "job_id": "01a2c57d-ca7f-431f-bde4-27db21491c3e"
+                },
+                {
+                  "number": 3,
+                  "artifact_id": "01a2c5a8-a848-42af-a5f3-ef5a947a6f0d",
+                  "sha256": "61b4bba6a2647d610a7104ed49306ba8823b7a6f0d3ffa56a8e96f2f844b3fb3",
+                  "artifact_path": "v1_recall_results_npu/nightly/runs/run-03/interactive/cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b_interactive_bw128_bs4_1000.json",
+                  "job_id": "01a2c57d-ca7f-431f-bde4-27db21491c3e"
+                }
+              ]
+            }
+          }
+        },
+        "calibration_repeats": 3,
+        "calibration_runs": [
+          {
+            "number": 1,
+            "commit": "71209cf21ab2c826113ed82fe39553fd9ef998ca",
+            "build_url": "https://buildkite.com/vllm/vllm-gr/builds/889",
+            "job_id": "01a2c07e-1314-42b7-852d-838f05dcff70",
+            "metrics_artifacts": {
+              "video": {
+                "artifact_id": "01a2c0a6-8513-421c-9217-3b607e2e0fbe",
+                "sha256": "9183824535eee0bef95af56b741ac84a3d742b955d1500221c5a68c736356240",
+                "artifact_path": "v1_recall_results_npu/runs/run-01/video/cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b_video_bw128_bs4_1000.json",
+                "job_id": "01a2c07e-1314-42b7-852d-838f05dcff70"
+              },
+              "ad": {
+                "artifact_id": "01a2c0a6-8510-4f8a-a375-42045f3169f8",
+                "sha256": "7883a9e6fe27680e0e88c93534d3a0de866d66943f0c90b84d6a9c1cecec15f1",
+                "artifact_path": "v1_recall_results_npu/runs/run-01/ad/cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b_ad_bw128_bs4_1000.json",
+                "job_id": "01a2c07e-1314-42b7-852d-838f05dcff70"
+              },
+              "product": {
+                "artifact_id": "01a2c0a6-8512-457f-8eb0-09374bd17c49",
+                "sha256": "2a115af4daaa4928bd843da299691c6d5586f93884bcd28e11f7dfa3e765955c",
+                "artifact_path": "v1_recall_results_npu/runs/run-01/product/cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b_product_bw128_bs4_1000.json",
+                "job_id": "01a2c07e-1314-42b7-852d-838f05dcff70"
+              },
+              "label_cond": {
+                "artifact_id": "01a2c0a6-8511-41fd-a8b6-8b28305109b8",
+                "sha256": "732fc4bc8b17a09901c3b58de8d576a68d7d50ae58f9a82e1a11be5f42bf3092",
+                "artifact_path": "v1_recall_results_npu/runs/run-01/label_cond/cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b_label_cond_bw128_bs4_1000.json",
+                "job_id": "01a2c07e-1314-42b7-852d-838f05dcff70"
+              },
+              "interactive": {
+                "artifact_id": "01a2c0a6-8511-431a-b3af-975210e4bc95",
+                "sha256": "d68611b4c29204d58695ed88ca7d0cff2cd87b5b86abce75e2bbd80a6aac63d9",
+                "artifact_path": "v1_recall_results_npu/runs/run-01/interactive/cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b_interactive_bw128_bs4_1000.json",
+                "job_id": "01a2c07e-1314-42b7-852d-838f05dcff70"
+              }
+            }
+          },
+          {
+            "number": 2,
+            "commit": "71209cf21ab2c826113ed82fe39553fd9ef998ca",
+            "build_url": "https://buildkite.com/vllm/vllm-gr/builds/889",
+            "job_id": "01a2c07e-1314-42b7-852d-838f05dcff70",
+            "metrics_artifacts": {
+              "video": {
+                "artifact_id": "01a2c0a6-8623-4071-9f60-b1791936a050",
+                "sha256": "b379ef6a6a93ce3135f647d0a8fd5e4240dc696a962c4546a8fad31d663de1ee",
+                "artifact_path": "v1_recall_results_npu/runs/run-02/video/cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b_video_bw128_bs4_1000.json",
+                "job_id": "01a2c07e-1314-42b7-852d-838f05dcff70"
+              },
+              "ad": {
+                "artifact_id": "01a2c0a6-8513-45c8-b696-29335b5dd006",
+                "sha256": "3f131b6a3cce823ecff87fceecf17bef2a3a8ca8c9ae180e66b87912d81fe326",
+                "artifact_path": "v1_recall_results_npu/runs/run-02/ad/cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b_ad_bw128_bs4_1000.json",
+                "job_id": "01a2c07e-1314-42b7-852d-838f05dcff70"
+              },
+              "product": {
+                "artifact_id": "01a2c0a6-8622-4831-911b-7b793b270c90",
+                "sha256": "074768b1a3dcb01e3ff67c3e7c905dc2768f15abd8e9d810f3639d2bc22a8310",
+                "artifact_path": "v1_recall_results_npu/runs/run-02/product/cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b_product_bw128_bs4_1000.json",
+                "job_id": "01a2c07e-1314-42b7-852d-838f05dcff70"
+              },
+              "label_cond": {
+                "artifact_id": "01a2c0a6-8515-4886-95b4-cc1a3de3f3da",
+                "sha256": "d340ae1a7e4d89bb2c88efdde4cb96bc15bd6e0adec38b456489e727de357f6d",
+                "artifact_path": "v1_recall_results_npu/runs/run-02/label_cond/cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b_label_cond_bw128_bs4_1000.json",
+                "job_id": "01a2c07e-1314-42b7-852d-838f05dcff70"
+              },
+              "interactive": {
+                "artifact_id": "01a2c0a6-8514-48ee-aced-b74b90cd9042",
+                "sha256": "3e3c19eee83c61879ef182251a60197a14528fe4dd4da1f33b7b0003f362bc43",
+                "artifact_path": "v1_recall_results_npu/runs/run-02/interactive/cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b_interactive_bw128_bs4_1000.json",
+                "job_id": "01a2c07e-1314-42b7-852d-838f05dcff70"
+              }
+            }
+          },
+          {
+            "number": 3,
+            "commit": "71209cf21ab2c826113ed82fe39553fd9ef998ca",
+            "build_url": "https://buildkite.com/vllm/vllm-gr/builds/889",
+            "job_id": "01a2c07e-1314-42b7-852d-838f05dcff70",
+            "metrics_artifacts": {
+              "video": {
+                "artifact_id": "01a2c0a6-8627-4f38-b033-cf72649dd1a6",
+                "sha256": "846a481d01711cb36daefe01cf8f98a3afd9b1e0a6b880984203d64dcc5a7018",
+                "artifact_path": "v1_recall_results_npu/runs/run-03/video/cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b_video_bw128_bs4_1000.json",
+                "job_id": "01a2c07e-1314-42b7-852d-838f05dcff70"
+              },
+              "ad": {
+                "artifact_id": "01a2c0a6-8623-47dd-8b41-2971060c4486",
+                "sha256": "75d6d39deb3865cca6dabae834bdd6976c4f574cebfb8ad94d25ba2702169f8e",
+                "artifact_path": "v1_recall_results_npu/runs/run-03/ad/cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b_ad_bw128_bs4_1000.json",
+                "job_id": "01a2c07e-1314-42b7-852d-838f05dcff70"
+              },
+              "product": {
+                "artifact_id": "01a2c0a6-8626-421f-949e-3c38804115cf",
+                "sha256": "5b0aff741c8d9a256aca483080742f2f1ec2fec5de92866a2be4568db82aa498",
+                "artifact_path": "v1_recall_results_npu/runs/run-03/product/cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b_product_bw128_bs4_1000.json",
+                "job_id": "01a2c07e-1314-42b7-852d-838f05dcff70"
+              },
+              "label_cond": {
+                "artifact_id": "01a2c0a6-8625-4c66-985d-35680325c0b1",
+                "sha256": "9ba97ccedcf3c43469ad2e54e35b5644ebf3e2c1ad4368ec5cdd556fa39bafbe",
+                "artifact_path": "v1_recall_results_npu/runs/run-03/label_cond/cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b_label_cond_bw128_bs4_1000.json",
+                "job_id": "01a2c07e-1314-42b7-852d-838f05dcff70"
+              },
+              "interactive": {
+                "artifact_id": "01a2c0a6-8625-4301-ab5b-2e5edec10114",
+                "sha256": "01899537472c6a98a15ca5317052d02d6fd9d33f6e1dc1d2b020d2814da65198",
+                "artifact_path": "v1_recall_results_npu/runs/run-03/interactive/cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b_interactive_bw128_bs4_1000.json",
+                "job_id": "01a2c07e-1314-42b7-852d-838f05dcff70"
+              }
+            }
+          }
+        ],
+        "calibration_selection": "All three full five-task runs from Buildkite #889. Build #974 supplies the reference SID and PID scores. Its nine measurements are checked separately and do not add calibration samples."
+      },
+      "calibration_sid_recall32": {
+        "video": [
+          0.03732777777777785,
+          0.03732777777777785,
+          0.03732777777777785
+        ],
+        "ad": [
+          0.07249404761904767,
+          0.07249404761904767,
+          0.07249404761904767
+        ],
+        "product": [
+          0.06752896825396836,
+          0.06752896825396836,
+          0.06752896825396836
+        ],
+        "label_cond": [
+          0.024846825396825388,
+          0.024846825396825388,
+          0.024846825396825388
+        ],
+        "interactive": [
+          0.207677380952381,
+          0.207677380952381,
+          0.207677380952381
+        ]
+      },
+      "sid_recall32_floor_overrides": {},
+      "environment_binding": {
+        "hardware": {
+          "name": "Ascend910B3"
+        },
+        "graph_profile": {
+          "backend": "ascend_v2",
+          "decode_batch_size": 4,
+          "decode_width": 128,
+          "prefill_graph_enabled": false
+        },
+        "fingerprint_derivation": "Taken from native Ascend metric artifacts. Verified ordered input IDs, task digests, model revision, graph evidence and scheduler settings for the two builds."
+      }
+    }
+  },
+  "workload_fingerprint_provenance": {
+    "source_build": "https://buildkite.com/vllm/vllm-gr/builds/974",
+    "derivation": "Use the observed NPU task identities from Ready, Merge and Nightly. No metric is filled from a GPU run.",
+    "constraint_verification": "All 24 recordings matched the fixed workload after applying the native scheduler alignment."
+  }
+}

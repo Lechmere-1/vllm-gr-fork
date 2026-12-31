@@ -238,29 +238,11 @@ class HybridUserCache:
             return True
         return self.all_suffixes and family in entry.corrections
 
-    def extend_pending(self, graphs, ids: torch.Tensor, positions: torch.Tensor) -> None:
-        """Attach corrections only to an unpublished, complete 1K checkpoint."""
-        from .history_delta import HistoryDelta
-
-        if not self.all_suffixes or self.pending is None:
+    def extend_pending(self, base: History, corrections: dict[int, "HistoryDelta"]) -> None:
+        """Attach corrections only to the checkpoint they were built against."""
+        if self.pending is None or self.pending[1] is not base or base.corrections:
             return
-        key, base = self.pending
-        source = self.suffix_routes.get(base.prompt_length)
-        if base.ref.history_length != SUFFIX_CHECKPOINT or source is None or base.corrections:
-            return
-        families = {self.prefix_classes.get(n, n) for n in self.suffix_routes.values()}
-        families.discard(self.prefix_classes.get(source, source))
-        if len(families) != 2 or any(n not in graphs or not graphs[n].history[4] for n in families):
-            return
-        corrections = {}
-        for family in sorted(families):
-            graph = graphs[family]
-            graph.user_input.update_history(ids, positions, base.length)
-            graph.graph.replay()
-            self.extra_prefills += 1
-            # Export the state at the boundary, never the padded final state.
-            _, gqa, _, _, gdn = graph.history
-            corrections[family] = HistoryDelta.encode(base, gdn, gqa)
+        key, _ = self.pending
         entry = replace(base, corrections=corrections)
         if entry.nbytes > self.max_bytes:
             self.budget_skips += 1

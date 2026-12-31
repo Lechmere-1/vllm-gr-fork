@@ -138,29 +138,25 @@ def _update_result(path: Path, result: dict[str, Any]) -> None:
         raise
 
 
-def test_beam_v1_performance(tmp_path: Path) -> None:
-    if not (output := os.environ.get("V1_PERF_OUTPUT_DIR", "")):
-        pytest.skip("Set V1_PERF_OUTPUT_DIR to opt in to the Beam V1 benchmark")
-
-    output_dir = Path(output).resolve()
-    baseline_file = get_baseline_path(
-        BASELINE_FILENAME, override=os.environ.get("V1_PERF_BASELINE_FILE")
-    )
-    if baseline_file.is_relative_to(output_dir):
-        pytest.fail("The accepted baseline must be outside the measurement output directory")
+def _candidate_path(output: str) -> Path:
     candidate_file = Path(output) / BASELINE_FILENAME
-    if candidate_file.resolve() == get_baseline_path(BASELINE_FILENAME):
+    resolved = candidate_file.resolve()
+    if resolved == get_baseline_path(BASELINE_FILENAME):
         pytest.fail("The candidate must not replace the checked-in baseline")
+    override = os.environ.get("V1_PERF_BASELINE_FILE")
+    if override and resolved == get_baseline_path(BASELINE_FILENAME, override=override):
+        pytest.fail("The candidate must not replace the configured baseline")
     # Never publish an old candidate when a retry fails during measurement.
     candidate_file.unlink(missing_ok=True)
-    output_dir.mkdir(parents=True, exist_ok=True)
-    model = str(FIXED_WORKLOAD["model"])
-    result_file = get_result_path(output_dir, model, "beam_v1_performance")
+    return candidate_file
+
+
+def _cuda_runtime() -> dict[str, Any]:
     import torch
 
     assert torch.cuda.is_available(), "Beam performance requires a visible CUDA device"
     # The pinned text model uses the native V2 runner in the CUDA GR worker.
-    runtime = {
+    return {
         "python": platform.python_version(),
         "torch": torch.__version__,
         "cuda": torch.version.cuda,
@@ -171,6 +167,50 @@ def test_beam_v1_performance(tmp_path: Path) -> None:
         "beam_graph_enabled": True,
         "graph_replay_verified": False,
     }
+
+
+def _finish_calibration(
+    candidate_file: Path,
+    runs: list[dict[str, Any]],
+    tmp_path: Path,
+    triples: Path,
+    runtime: dict[str, Any],
+) -> None:
+    for number in range(len(runs) + 1, CANDIDATE_RUNS + 1):
+        run = _run_measurement(tmp_path / f"run-{number}", triples, runtime)
+        if runs and run["commit"] != runs[0]["commit"]:
+            raise ValueError("Candidate measurements must come from the same commit")
+        runs.append(run)
+    _write_baseline_candidate(candidate_file, runs)
+    print(f"Performance baseline candidate: {candidate_file}", flush=True)
+
+
+def test_beam_h100_calibration(tmp_path: Path) -> None:
+    """Collect a reviewable candidate without requiring an accepted H100 profile."""
+    if not (output := os.environ.get("V1_PERF_H100_OUTPUT_DIR", "")):
+        pytest.skip("Set V1_PERF_H100_OUTPUT_DIR to opt in to H100 calibration")
+    candidate_file = _candidate_path(output)
+    runtime = _cuda_runtime()
+    assert "H100" in runtime["device"], f"Expected H100, got {runtime['device']}"
+    triples = prepare_triples(tmp_path)
+    _finish_calibration(candidate_file, [], tmp_path, triples, runtime)
+
+
+def test_beam_v1_performance(tmp_path: Path) -> None:
+    if not (output := os.environ.get("V1_PERF_OUTPUT_DIR", "")):
+        pytest.skip("Set V1_PERF_OUTPUT_DIR to opt in to the Beam V1 benchmark")
+
+    output_dir = Path(output).resolve()
+    baseline_file = get_baseline_path(
+        BASELINE_FILENAME, override=os.environ.get("V1_PERF_BASELINE_FILE")
+    )
+    if baseline_file.is_relative_to(output_dir):
+        pytest.fail("The accepted baseline must be outside the measurement output directory")
+    candidate_file = _candidate_path(output)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    model = str(FIXED_WORKLOAD["model"])
+    result_file = get_result_path(output_dir, model, "beam_v1_performance")
+    runtime = _cuda_runtime()
     triples = prepare_triples(tmp_path)
     measurement = _run_measurement(output_dir, triples, runtime)
     result = make_baseline(measurement)
@@ -198,13 +238,7 @@ def test_beam_v1_performance(tmp_path: Path) -> None:
     runs = [measurement]
     calibration_failure: str | None = None
     try:
-        for number in range(2, CANDIDATE_RUNS + 1):
-            run = _run_measurement(tmp_path / f"run-{number}", triples, runtime)
-            if run["commit"] != measurement["commit"]:
-                raise ValueError("Candidate measurements must come from the same commit")
-            runs.append(run)
-        _write_baseline_candidate(candidate_file, runs)
-        print(f"Performance baseline candidate: {candidate_file}", flush=True)
+        _finish_calibration(candidate_file, runs, tmp_path, triples, runtime)
     except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
         calibration_failure = str(error)
         print(f"Performance baseline candidate failed: {error}", flush=True)

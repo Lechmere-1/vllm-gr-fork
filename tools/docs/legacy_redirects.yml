@@ -233,6 +233,7 @@ configuration/README.md:
 contributing/README.md:
   sections:
     contributing/README.md#find-a-contributor-guide: [developer-guide]
+    contributing/README.md#committer-appointments: [committer-nominations]
     contributing/ci/pr_merge_loop.md#before-merging: [before-submitting]
 contributing/agent_instructions.md:
   sections:

@@ -1,0 +1,132 @@
+{
+  "schema_version": 1,
+  "metric_scale": "fraction",
+  "sample_selection": "full test split",
+  "model": "OpenOneRec/OneRec-1.7B",
+  "model_revision": "cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b",
+  "dataset": "OpenOneRec/OpenOneRec-RecIF",
+  "dataset_revision": "8f7cf2ee0b949e955a87a708d02024687be232c8",
+  "modelscope_revision": "5ca672bdab869c5a67ced449dd69943cce8a202c",
+  "vllm_gr_commit": "deff1b62ffb427e200b41cade2a138b6af6948a9",
+  "runtime": {
+    "device": "NVIDIA H20-3e",
+    "cuda": "13.0",
+    "torch": "2.14.0+cu130",
+    "vllm": "0.34.0",
+    "entrypoint": "GRLLM.beam_search",
+    "gpu_memory_utilization": 0.9,
+    "dtype": "bfloat16"
+  },
+  "settings": {
+    "beam_width": 128,
+    "candidate_width": 128,
+    "sid_steps": 3,
+    "max_tokens": 5,
+    "temperature": 0,
+    "length_penalty": 1.0,
+    "max_model_len": 40960,
+    "max_num_batched_tokens": 65536,
+    "ignore_eos": true,
+    "seed": 0,
+    "batch_sizes": [
+      4,
+      2,
+      1
+    ],
+    "tensor_parallel_size": 1,
+    "enable_prefix_caching": true,
+    "async_scheduling": true,
+    "enable_chunked_prefill": false,
+    "enforce_eager": true,
+    "beam_graph_enabled": false,
+    "prefill_graph_enabled": false,
+    "input_truncation": false,
+    "sid_stage_vocab": false
+  },
+  "item_mapping": "Maximum count_after_downsample, then smallest numeric item ID on ties.",
+  "item_mapping_digests": {
+    "PID": "sha256:e93bddc60034eb1465c868395c1bdeadf1f7b2b545c0cdd1e669bfc23c3aff78",
+    "IID": "sha256:7da908ca1f048df87be471ad7400d8faca43483086f555e8819fef775ef2cae3"
+  },
+  "constraint_table_digests": {
+    "PID": {
+      "artifact": "sha256:def20dc0b6fddf991a7855dc40d5561c9f9d0c2a01c434f7362aaabbaf46dd86",
+      "tokenizer": "sha256:cf2892b388c73aa920128be39fe39bee4aeebbf14d55251756022d4faa267e7a"
+    },
+    "IID": {
+      "artifact": "sha256:0addebd9dcaca02548de4424c992236e8830938691cf590d653e25370ae5ed67",
+      "tokenizer": "sha256:cf2892b388c73aa920128be39fe39bee4aeebbf14d55251756022d4faa267e7a"
+    }
+  },
+  "constraint_workload_digests": {
+    "PID": "sha256:52fb53aedeb78e099188f6641e1b4bb6880a5e0db4b7b83c2209902ca902627a",
+    "IID": "sha256:34250a5bbcd00fe907b42aaff4018b174c6f8963131f86e921962617eaf346c8"
+  },
+  "tasks": {
+    "video": {
+      "sample_count": 38781,
+      "item_type": "PID",
+      "prompt_workload_digest": "sha256:50cd6f423e732930142c82092dafdd9133058553364573f73838206b06271de8",
+      "constrained": {
+        "sid_recall@32": 0.041326887286890567,
+        "item_recall@32": 0.04033178986764231
+      },
+      "unconstrained": {
+        "sid_recall@32": 0.037264064836198596,
+        "item_recall@32": 0.03637862879179314
+      }
+    },
+    "ad": {
+      "sample_count": 27677,
+      "item_type": "PID",
+      "prompt_workload_digest": "sha256:7c0b5fecc5e2573949ed6c9c6a39eddb30a6c3416fffd63cedf22250b666e822",
+      "constrained": {
+        "sid_recall@32": 0.08501569408098272,
+        "item_recall@32": 0.08003952625840809
+      },
+      "unconstrained": {
+        "sid_recall@32": 0.0847968142707455,
+        "item_recall@32": 0.07985627571113686
+      }
+    },
+    "product": {
+      "sample_count": 27910,
+      "item_type": "IID",
+      "prompt_workload_digest": "sha256:ec54510a208c693ea2c8eb60c291c52601ab1798d1f4e9e79426c5d164926cb3",
+      "constrained": {
+        "sid_recall@32": 0.07138330120056875,
+        "item_recall@32": 0.03825931423566654
+      },
+      "unconstrained": {
+        "sid_recall@32": 0.07133848594973415,
+        "item_recall@32": 0.03823777391047161
+      }
+    },
+    "label_cond": {
+      "sample_count": 34891,
+      "item_type": "PID",
+      "prompt_workload_digest": "sha256:5382510a05601485b29df153e5b9161ca97e1aa8f650ec035f8631e3b8df8708",
+      "constrained": {
+        "sid_recall@32": 0.026315263908052975,
+        "item_recall@32": 0.02577758033749558
+      },
+      "unconstrained": {
+        "sid_recall@32": 0.02553278168336501,
+        "item_recall@32": 0.025019698535075078
+      }
+    },
+    "interactive": {
+      "sample_count": 1000,
+      "item_type": "PID",
+      "prompt_workload_digest": "sha256:78c81e72ed1bac5e86219db0003d372afa79417414e0ac7c8f3cf3d203e901c9",
+      "constrained": {
+        "sid_recall@32": 0.222513888888889,
+        "item_recall@32": 0.21216706349206357
+      },
+      "unconstrained": {
+        "sid_recall@32": 0.20811904761904762,
+        "item_recall@32": 0.19785396825396828
+      }
+    }
+  }
+}
