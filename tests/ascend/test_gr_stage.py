@@ -127,6 +127,72 @@ def test_session_inputs_share_one_buffer(
         assert tensor.untyped_storage().data_ptr() == temperature.untyped_storage().data_ptr()
 
 
+def test_minionerec_uses_resolved_head_size(native: SimpleNamespace) -> None:
+    from vllm_gr.config import GRConfig
+    from vllm_gr.config.models import DeploymentOptions
+
+    # Qwen2 does not serialize head_dim. vLLM resolves 1536 / 12 to 128.
+    hf = SimpleNamespace(model_type="qwen2", num_hidden_layers=28, num_key_value_heads=2)
+    model = SimpleNamespace(
+        architecture="Qwen2ForCausalLM",
+        runner_type="generate",
+        convert_type="none",
+        hf_config=hf,
+        get_head_size=lambda: 128,
+        dtype=torch.bfloat16,
+        quantization=None,
+    )
+    config = SimpleNamespace(
+        model_config=model,
+        scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=1024),
+    )
+    runner = native.AscendModelRunner(config, torch.device("cpu"))
+    runner._validate_model()
+    assert native.AscendGRPlatform().beam_kv_geometry(config) == (2, 128)
+    gr = GRConfig(
+        beam_max_width=50,
+        beam_max_decode_steps=3,
+        deployment=DeploymentOptions(beam_batch_sizes=(1, 4)),
+    )
+    execution = native.AscendBeamExecution(runner, gr, {})
+    # K and V, two banks, 28 layers, 4 x 50 rows, 2 KV heads, 2 suffix steps, BF16.
+    kv_bytes = 2 * 2 * 28 * 4 * 50 * 2 * 2 * 128 * 2
+    offsets = 4 * 8  # One int64 offset per request. Scratch holds only KV data.
+    assert execution.suffix_memory_bytes() == kv_bytes + offsets
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("architecture", "runner_type", "convert_type", "quantization"),
+    [
+        ("Qwen2ForRewardModel", "generate", "none", None),
+        ("Qwen2ForSequenceClassification", "generate", "none", None),
+        ("Qwen2ForCausalLM", "generate", "none", "awq"),
+        ("Qwen2ForCausalLM", "pooling", "embed", None),
+        ("Qwen2ForCausalLM", "pooling", "classify", None),
+        ("Qwen2ForCausalLM", "pooling", "none", None),
+        ("Qwen2ForCausalLM", "generate", "embed", None),
+    ],
+)
+def test_unsupported_qwen2_variants(
+    native: SimpleNamespace,
+    architecture: str,
+    runner_type: str,
+    convert_type: str,
+    quantization: str | None,
+) -> None:
+    model = SimpleNamespace(
+        architecture=architecture,
+        runner_type=runner_type,
+        convert_type=convert_type,
+        hf_config=SimpleNamespace(model_type="qwen2"),
+        dtype=torch.bfloat16,
+        quantization=quantization,
+    )
+    runner = native.AscendModelRunner(SimpleNamespace(model_config=model), torch.device("cpu"))
+    with pytest.raises(NotImplementedError, match="unquantized Qwen2ForCausalLM"):
+        runner._validate_model()
+
+
 def test_native_gr_worker_platform_uses_upstream_attention_seam(
     native: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -245,7 +311,8 @@ def test_platform_limits_and_eager_stage_receipts(
     config = SimpleNamespace(
         additional_config={},
         model_config=SimpleNamespace(
-            hf_config=SimpleNamespace(num_key_value_heads=1, head_dim=128),
+            hf_config=SimpleNamespace(num_key_value_heads=1),
+            get_head_size=lambda: 128,
             enforce_eager=True,
             max_model_len=512,
             get_vocab_size=lambda: 8,
@@ -1101,6 +1168,7 @@ def test_startup_suffix_budget_covers_eager_decode_fallback(
         max_model_len=512,
         dtype=torch.bfloat16,
         hf_config=SimpleNamespace(num_hidden_layers=16, num_key_value_heads=8, head_dim=128),
+        get_head_size=lambda: 128,
     )
     scheduler = SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=512)
     ids = ("a", "b", "c", "d")

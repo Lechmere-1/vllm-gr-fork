@@ -7,12 +7,18 @@ import json
 import os
 import runpy
 import subprocess
+from functools import cache
 from pathlib import Path
 
 import yaml
 
 DIRECTORY = Path(__file__).resolve().parents[2]
 PIPELINES = {"vllm-gr-cuda-comment": "cuda", "vllm-gr-npu-comment": "npu"}
+
+RECALL_LABELS = {
+    "decode-benchmark": "Decode benchmark",
+    "npu-decode-benchmark": "NPU Decode benchmark",
+}
 
 
 def request(event, env, checkout):
@@ -82,7 +88,10 @@ def select_jobs(device, selectors, uploader):
     for tier in ("ready", "merge", "nightly"):
         name = f"test-{device}-{tier}.yml"
         for job in commands(read(name)["steps"]):
-            for alias in {job.get("key"), job.get("label")} - {None}:
+            aliases = {job.get("key"), job.get("label")} - {None}
+            if job.get("key") in RECALL_LABELS:
+                aliases.add(RECALL_LABELS[job["key"]])
+            for alias in aliases:
                 index.setdefault(alias, []).append((job, name))
                 index.setdefault(f"{tier}/{alias}", []).append((job, name))
             if tier == "merge" and job.get("key") == uploader["READY_E2E"][device]:
@@ -115,6 +124,28 @@ def check_dependencies(job, name, bootstrap, image_key):
         raise ValueError("Job requires other steps or conditions")
 
 
+@cache
+def legacy_recall_gate(commit):
+    """Inspect the pinned checkout as data. Never import a PR's selector or gate."""
+    gate = subprocess.check_output(["git", "show", f"{commit}:tests/e2e/beam_recall_gate.py"])
+    for line in gate.splitlines():
+        if b"".join(line.partition(b"#")[0].split()) == b"RECALL_GATE_TIERS=1":
+            return None
+    return gate
+
+
+def apply_legacy_recall_settings(job, commit):
+    gate = legacy_recall_gate(commit)
+    if gate is None:
+        return
+    # Only tier-aware gates can use the shorter timeout.
+    job["timeout_in_minutes"] = 360
+    if job["key"] == "npu-decode-benchmark" and b"V1_RECALL_NPU_CALIBRATE" in gate:
+        baseline = "tests/baseline/beam_v1_recall_npu.json"
+        if not subprocess.check_output(["git", "ls-tree", "--name-only", commit, "--", baseline]):
+            job["env"]["V1_RECALL_NPU_CALIBRATE"] = "1"
+
+
 def pipeline(device, selectors, commit):
     if device not in PIPELINES.values() or not selectors:
         raise ValueError("Expected a known platform and at least one job")
@@ -124,11 +155,26 @@ def pipeline(device, selectors, commit):
     # The dedicated pipeline has already authorized this run independently of PR labels.
     image.pop("if", None)
     uploader = runpy.run_path(str(DIRECTORY / "common/scripts/upload_pipeline.py"))
+    # Before the split, the Ready job ran the entire L4 gate.
+    key = "decode-benchmark" if device == "cuda" else "npu-decode-benchmark"
+    old_ready = {f"ready/{key}", f"ready/{RECALL_LABELS[key]}"}
+    if old_ready.intersection(selectors):
+        ready = f"l2-{key}" if legacy_recall_gate(commit) is None else key
+        selectors = [ready if name in old_ready else name for name in selectors]
     jobs = []
     for job, name in select_jobs(device, selectors, uploader):
         check_dependencies(job, name, bootstrap, image_key)
         job["depends_on"] = image_key
         jobs.append(job)
+    # A manual run can pair the trusted templates with an older Recall gate.
+    for job in jobs:
+        if job["key"] in (f"l2-{key}", f"l3-{key}") and legacy_recall_gate(commit) is not None:
+            raise ValueError(
+                f"{job['key']} requires tiered Recall. "
+                f"Use /ci-{device} {key} for the full gate on this checkout."
+            )
+        if job["key"] == key:
+            apply_legacy_recall_settings(job, commit)
     uploader["expand_steps"](jobs, read("common/ci_mirror_hardwares.yml")["mirror_hardwares"])
     # Guard the final shell command before any checkout-provided wrappers run.
     steps = [image, *jobs]

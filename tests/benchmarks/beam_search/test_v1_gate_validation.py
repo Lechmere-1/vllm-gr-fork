@@ -18,6 +18,7 @@ from benchmarks.beam_search.measure_onerec_recall import (
     recall_gr_config,
     recall_prefill_buckets,
     recall_runtime_prefill_buckets,
+    select_source_ids,
 )
 from benchmarks.beam_search.recall_diagnostics import (
     effective_attention,
@@ -73,6 +74,18 @@ def test_recall_rejects_malformed_or_truncated_beam_after_rank_32() -> None:
         output.sequences[-1].token_ids = tuple(suffix)
         with pytest.raises(RuntimeError, match="SID"):
             infer_batch(llm, Tokenizer(), [[99]], params)
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_recall_uses_ordered_source_ids() -> None:
+    fixed = {"video": [7, 0, 5, 2], "ad": [3, 1, 2, 0]}
+    assert select_source_ids("video", 8, 4, fixed) == [7, 0, 5, 2]
+    assert select_source_ids("ad", 4, 4, fixed) == [3, 1, 2, 0]
+    assert select_source_ids("ad", 4, None, None) == [0, 1, 2, 3]
+    with pytest.raises(ValueError, match="requested 3 samples"):
+        select_source_ids("video", 8, 3, fixed)
+    with pytest.raises(ValueError, match="outside the source dataset"):
+        select_source_ids("video", 7, 4, fixed)
 
 
 @pytest.mark.l1  # type: ignore[misc]
@@ -280,7 +293,7 @@ def test_recall_rejects_full_batch_after_tail() -> None:
 def test_recall_gr_config_preserves_calibrated_b4_capture(tmp_path: Path) -> None:
     from vllm_gr.config import gr_config_from_mapping
 
-    baseline_path = get_baseline_path("beam_v1_recall.json")
+    baseline_path = get_baseline_path("beam_v1_recall_gpu.json")
     profile = json.loads(baseline_path.read_text(encoding="utf-8"))["graph_profile"]
     assert ",".join(map(str, RECALL_PREFILL_BUCKETS)) == profile["prefill_bucket_grid"]
     token_budget = 22808

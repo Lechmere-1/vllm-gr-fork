@@ -1,0 +1,139 @@
+{
+  "schema_version": 1,
+  "metric_scale": "fraction",
+  "sample_selection": "full test split",
+  "model": "OpenOneRec/OneRec-1.7B",
+  "model_revision": "cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b",
+  "dataset": "OpenOneRec/OpenOneRec-RecIF",
+  "dataset_revision": "8f7cf2ee0b949e955a87a708d02024687be232c8",
+  "modelscope_revision": "5ca672bdab869c5a67ced449dd69943cce8a202c",
+  "vllm_gr_commit": "50e460c4ef3c6af731fa8ad532880fb00590d3e9",
+  "runtime": {
+    "device": "Ascend910B4",
+    "torch_npu": "2.14.0",
+    "worker_identities": [
+      {
+        "runner": "vllm_gr.platforms.npu.model_runner.AscendModelRunner",
+        "device": "npu:0",
+        "native_v2": true
+      }
+    ],
+    "torch": "2.14.0+cpu",
+    "vllm": "0.36.0+empty",
+    "entrypoint": "GRLLM.beam_search",
+    "dtype": "bfloat16",
+    "gpu_memory_utilization": 0.5
+  },
+  "settings": {
+    "beam_width": 128,
+    "candidate_width": 128,
+    "sid_steps": 3,
+    "max_tokens": 5,
+    "temperature": 0,
+    "length_penalty": 1,
+    "max_model_len": 40960,
+    "max_num_batched_tokens": 65536,
+    "ignore_eos": true,
+    "seed": 0,
+    "batch_sizes": [
+      4,
+      2,
+      1
+    ],
+    "tensor_parallel_size": 1,
+    "enable_prefix_caching": true,
+    "async_scheduling": true,
+    "enable_chunked_prefill": false,
+    "enforce_eager": true,
+    "beam_graph_enabled": false,
+    "prefill_graph_enabled": false,
+    "input_truncation": false,
+    "sid_stage_vocab": false
+  },
+  "item_mapping": "Maximum count_after_downsample, then smallest numeric item ID on ties.",
+  "item_mapping_digests": {
+    "PID": "sha256:e93bddc60034eb1465c868395c1bdeadf1f7b2b545c0cdd1e669bfc23c3aff78",
+    "IID": "sha256:7da908ca1f048df87be471ad7400d8faca43483086f555e8819fef775ef2cae3"
+  },
+  "constraint_table_digests": {
+    "PID": {
+      "artifact": "sha256:def20dc0b6fddf991a7855dc40d5561c9f9d0c2a01c434f7362aaabbaf46dd86",
+      "tokenizer": "sha256:cf2892b388c73aa920128be39fe39bee4aeebbf14d55251756022d4faa267e7a"
+    },
+    "IID": {
+      "artifact": "sha256:0addebd9dcaca02548de4424c992236e8830938691cf590d653e25370ae5ed67",
+      "tokenizer": "sha256:cf2892b388c73aa920128be39fe39bee4aeebbf14d55251756022d4faa267e7a"
+    }
+  },
+  "constraint_workload_digests": {
+    "PID": "sha256:52fb53aedeb78e099188f6641e1b4bb6880a5e0db4b7b83c2209902ca902627a",
+    "IID": "sha256:34250a5bbcd00fe907b42aaff4018b174c6f8963131f86e921962617eaf346c8"
+  },
+  "tasks": {
+    "video": {
+      "item_type": "PID",
+      "sample_count": 38781,
+      "prompt_workload_digest": "sha256:50cd6f423e732930142c82092dafdd9133058553364573f73838206b06271de8",
+      "constrained": {
+        "sid_recall@32": 0.041309512553807506,
+        "item_recall@32": 0.04031534628927687
+      },
+      "unconstrained": {
+        "sid_recall@32": 0.03725639048413088,
+        "item_recall@32": 0.03635545224854422
+      }
+    },
+    "ad": {
+      "item_type": "PID",
+      "sample_count": 27677,
+      "prompt_workload_digest": "sha256:7c0b5fecc5e2573949ed6c9c6a39eddb30a6c3416fffd63cedf22250b666e822",
+      "constrained": {
+        "sid_recall@32": 0.08499413013269261,
+        "item_recall@32": 0.08009138583351802
+      },
+      "unconstrained": {
+        "sid_recall@32": 0.08491104297821045,
+        "item_recall@32": 0.07999926590814306
+      }
+    },
+    "label_cond": {
+      "item_type": "PID",
+      "sample_count": 34891,
+      "prompt_workload_digest": "sha256:5382510a05601485b29df153e5b9161ca97e1aa8f650ec035f8631e3b8df8708",
+      "constrained": {
+        "sid_recall@32": 0.026084545384651516,
+        "item_recall@32": 0.025532531471025723
+      },
+      "unconstrained": {
+        "sid_recall@32": 0.025478917790688813,
+        "item_recall@32": 0.024972999813933087
+      }
+    },
+    "interactive": {
+      "item_type": "PID",
+      "sample_count": 1000,
+      "prompt_workload_digest": "sha256:78c81e72ed1bac5e86219db0003d372afa79417414e0ac7c8f3cf3d203e901c9",
+      "constrained": {
+        "sid_recall@32": 0.22449642857142862,
+        "item_recall@32": 0.2141813492063492
+      },
+      "unconstrained": {
+        "sid_recall@32": 0.20873174603174605,
+        "item_recall@32": 0.19846666666666665
+      }
+    },
+    "product": {
+      "item_type": "IID",
+      "sample_count": 27910,
+      "prompt_workload_digest": "sha256:ec54510a208c693ea2c8eb60c291c52601ab1798d1f4e9e79426c5d164926cb3",
+      "constrained": {
+        "sid_recall@32": 0.07162823531419002,
+        "item_recall@32": 0.03849721042125194
+      },
+      "unconstrained": {
+        "sid_recall@32": 0.07165627328203451,
+        "item_recall@32": 0.03850552797256483
+      }
+    }
+  }
+}

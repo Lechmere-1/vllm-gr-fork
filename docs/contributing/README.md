@@ -47,15 +47,30 @@ documentation and examples, then fill in the [PR template](../../.github/PULL_RE
 2. In **Test Plan**, identify the behavior to cover and the hardware it requires.
 3. In **Test Result**, give the commands you ran and their outcomes, including failures, skips and outstanding checks. For performance or accuracy comparisons, include the revisions, model, device, workload and configuration.
 
-## Committer nominations
+## Committer appointments
 
-| Nominee | Proposed review areas |
+| Committer | Review areas |
 | --- | --- |
 | [@parallel-star8](https://github.com/parallel-star8) | Engine integration, Beam scheduling, Worker and ModelRunner V2 |
 | [@candanzg](https://github.com/candanzg) | Constrained decoding, Ascend NPU support (including Beam Search), CI and regression testing |
 
-Both nominees would review changes to the Ascend NPU Worker.
-See [CODEOWNERS](../../.github/CODEOWNERS) for the paths assigned to each reviewer.
+[PR #1296](https://github.com/vllm-project/vllm-gr/pull/1296) assigned both
+committers to review the Ascend NPU Worker.
+
+## Ascend NPU maintainer nomination
+
+[PR #1399](https://github.com/vllm-project/vllm-gr/pull/1399) nominates
+[@Lechmere-1](https://github.com/Lechmere-1) to maintain the
+[native Ascend backend](../../vllm_ascend_native/),
+[GR integration](../../vllm_gr/platforms/npu/) and
+[Ascend regression tests](../../tests/ascend/). The proposed scope covers
+Beam Search, KV cache management, graph replay and performance.
+The nominee would join both committers in reviewing changes to
+[`AscendWorker`](../../vllm_ascend_native/worker/worker.py) and
+[`AscendGRWorker`](../../vllm_gr/platforms/npu/gr/worker.py).
+
+[CODEOWNERS](../../.github/CODEOWNERS) lists reviewers by path.
+It does not confer project roles or grant write or merge access.
 
 <a id="ai-coding-tools"></a>
 

@@ -4,9 +4,12 @@
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+from benchmarks.baseline import select_hardware_baseline
+from benchmarks.beam_search import compare_recall_baseline
 from benchmarks.beam_search.compare_recall_baseline import TASKS
 
 
@@ -106,6 +109,52 @@ def make_repeated_results(
             (task_dir / f"model_{task}_bw128_bs4_1000.json").write_text(
                 json.dumps(metrics), encoding="utf-8"
             )
+
+
+def install_l4_reference(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, workload: dict[str, Any]
+) -> None:
+    """Give the CLI and the gate the same fixed inputs and per-task L4 floors."""
+    path = tmp_path / "tests/baseline/beam_v1_recall_gpu.json"
+    profile = {
+        "runtime_provenance": {"accelerator": "NVIDIA L4"},
+        "source_ci": {"calibration_repeats": 3},
+        "calibration_sid_recall32": {
+            task: [workload["tasks"][task]["recall@32"]] * 3 for task in TASKS
+        },
+        "sid_recall32_floor_overrides": {"label_cond": 0.02},
+    }
+    reference = {**workload, "schema_version": 2, "hardware_baselines": {"NVIDIA L4": profile}}
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(reference), encoding="utf-8")
+    monkeypatch.setattr(compare_recall_baseline, "GPU_RECALL_BASELINE", path)
+    monkeypatch.delenv("V1_RECALL_BASELINE_FILE", raising=False)
+
+
+def check_profile_only_replay(
+    root: Path, monkeypatch: pytest.MonkeyPatch, device: str, accelerator: str
+) -> None:
+    """Replay the same recording with inline and external IDs in a schema 2 override."""
+    compare = compare_recall_baseline
+    reference = compare.read_recall_baseline(compare.recall_baseline_path(device))
+    profile, _ = select_hardware_baseline(reference, accelerator)
+    document = {"schema_version": 2, "hardware_baselines": {accelerator: profile}}
+    path = root / "override.json"
+    monkeypatch.setenv("V1_RECALL_BASELINE_FILE", str(path))
+    path.write_text(json.dumps(document), encoding="utf-8")
+    _, inline, _, failures = compare.summarize(
+        root, 1, compare.recall_baseline_path(device), device=device
+    )
+    assert not failures and not inline["confirmation_required"]
+    samples = {task: data.pop("sample_ids") for task, data in profile["tasks"].items()}
+    shared = root / compare.RECALL_SAMPLE_IDS.name
+    shared.write_text(json.dumps(samples), encoding="utf-8")
+    path.write_text(json.dumps({**document, "sample_ids_file": shared.name}), encoding="utf-8")
+    _, expanded, _, failures = compare.summarize(
+        root, 1, compare.recall_baseline_path(device), device=device
+    )
+    assert not failures and not expanded["confirmation_required"]
+    assert expanded["baseline_sid_recall32_floors"] == inline["baseline_sid_recall32_floors"]
 
 
 def set_sid_recall(root: Path, run: int, task: str, recall: float) -> None:

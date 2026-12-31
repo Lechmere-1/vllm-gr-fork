@@ -813,6 +813,7 @@ def test_mixed_batch_queue_rejection_is_atomic_and_service_recovers(
     from vllm.v1.engine import EngineCoreOutputs
     from vllm.v1.engine.output_processor import OutputProcessor
 
+    from tests.helpers.beam_requests import make_mp_client
     from tests.v1.engine.test_gr_admission_queue import enqueue_gr_batch, worker_receipt
     from vllm_gr.v1.beam.dispatch import GR_BATCH_RESULT_ATTR
     from vllm_gr.v1.engine.beam_session_client import (
@@ -867,10 +868,9 @@ def test_mixed_batch_queue_rejection_is_atomic_and_service_recovers(
             backend._run_output_handler = lambda: None
             delivered = []
 
-            async def send(request: Any) -> None:
+            async def send(kind: Any, request: Any) -> None:
+                assert kind.value == b"\x0a"
                 submitted.append(request)
-                for item in request.items:
-                    item.request.client_index = 3
                 enqueue_gr_batch(core, request)
                 core._process_input_queue()
                 if core.scheduler.has_requests():
@@ -891,7 +891,8 @@ def test_mixed_batch_queue_rejection_is_atomic_and_service_recovers(
             async def wait(session_id: str, handle: Any) -> Any:
                 return await wait_gr_session_async(backend, session_id, handle)
 
-            backend.engine_core = SimpleNamespace(submit_gr_session_async=send)
+            backend.engine_core = make_mp_client(online=True, client_index=3)
+            backend.engine_core._send_input.side_effect = send
             backend.submit_gr_session = submit
             backend.wait_gr_session = wait
             original_close = servicer.client.close

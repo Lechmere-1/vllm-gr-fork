@@ -22,6 +22,10 @@ if TYPE_CHECKING:
 _UserKey = tuple[str, str | None, str]
 
 
+class UserKVPrefillUnavailable(ValueError):
+    """No exact managed Prefill capture covers the requested geometry."""
+
+
 class UserKVGraphPolicy(Protocol):
     """Validate the execution shapes available to a managed request."""
 
@@ -47,10 +51,15 @@ class UserKVSessionState:
     pending: _History | None = None
     retry_cold_prefill: bool = False
     prompt_length: int = 0
+    fallback_history: _History | None = None
 
     @property
     def computed_tokens(self) -> int:
         return self.plan.cached_tokens if self.plan else 0
+
+    @property
+    def protected_history(self) -> _History | None:
+        return self.source or self.fallback_history
 
 
 class UserKVCache:
@@ -108,6 +117,7 @@ class UserKVCache:
         source = None if state.retry_cold_prefill else history
         pages = min(len(source.blocks), (prompt_length - 1) // self.block_size) if source else 0
         computed = pages * self.block_size
+        fallback_history = None
         if state.ref.operation == "populate":
             # Keep the provenance of the original cold fill. A later hit only
             # computes a suffix and must never become the source of the pages.
@@ -122,10 +132,24 @@ class UserKVCache:
             ):
                 computed = 0
         else:
-            self.graph_policy.validate_prefill(prompt_length - computed, prompt_length)
+            try:
+                self.graph_policy.validate_prefill(prompt_length - computed, prompt_length)
+            except UserKVPrefillUnavailable as warm_error:
+                if not pages:
+                    raise
+                try:
+                    self.graph_policy.validate_prefill(prompt_length, prompt_length)
+                except UserKVPrefillUnavailable as cold_error:
+                    raise UserKVPrefillUnavailable(
+                        f"Warm Prefill unavailable: {warm_error}. "
+                        f"Cold Prefill fallback unavailable: {cold_error}"
+                    ) from cold_error
+                # Keep the directory pin, but give this cold request its own pages.
+                fallback_history, source, computed = source, None, 0
         state.epoch = self.epoch
         state.prompt_length = prompt_length
         state.source = source if computed else None
+        state.fallback_history = fallback_history
         state.plan = UserKVPrefillPlan(state.ref.operation, computed)
         return state.plan
 
@@ -239,6 +263,7 @@ class UserKVCache:
     def release(self, state: UserKVSessionState) -> None:
         self._release_pending(state)
         state.source = None
+        state.fallback_history = None
 
     def reset(self, reset_native: Callable[[], bool]) -> bool:
         """Release directory pins for an idle native reset and commit on success."""

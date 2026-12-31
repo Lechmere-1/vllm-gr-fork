@@ -715,6 +715,7 @@ def test_suffix_budget_uses_reachable_transitions_and_history(tmp_path: Path) ->
         head_dtype=None,
         get_vocab_size=lambda: 512,
         hf_config=SimpleNamespace(num_hidden_layers=16, num_key_value_heads=8, head_dim=128),
+        get_head_size=lambda: 128,
     )
 
     def execution(
@@ -1000,6 +1001,7 @@ def test_reload_checks_decode_peak_before_switch(
             head_dtype=None,
             get_vocab_size=lambda: 512,
             hf_config=SimpleNamespace(num_hidden_layers=16, num_key_value_heads=8, head_dim=128),
+            get_head_size=lambda: 128,
         ),
         scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=512),
     )
@@ -1108,6 +1110,7 @@ def test_reload_reuses_retiring_eager_suffix_budget(monkeypatch: pytest.MonkeyPa
         head_dtype=None,
         get_vocab_size=lambda: 512,
         hf_config=SimpleNamespace(num_hidden_layers=16, num_key_value_heads=8, head_dim=128),
+        get_head_size=lambda: 128,
     )
     runner = SimpleNamespace(
         device=torch.device("cpu"),
@@ -1532,6 +1535,7 @@ def test_reload_checks_scoring_capacity_before_publication(
             enforce_eager=True,
             get_vocab_size=lambda: 12288,
             hf_config=SimpleNamespace(num_hidden_layers=1, num_key_value_heads=1, head_dim=1),
+            get_head_size=lambda: 1,
         ),
         scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=rows),
     )
