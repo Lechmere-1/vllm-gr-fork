@@ -1,0 +1,486 @@
+{
+  "schema_version": 2,
+  "metric_scale": "fraction",
+  "sample_selection": "pandas sample(n=1000, random_state=42) on source row IDs",
+  "sample_ids_file": "beam_v1_recall_sample_ids.json",
+  "batch_size": 4,
+  "beam_width": 128,
+  "temperature": 0.6,
+  "sample_count_per_task": 1000,
+  "execution_groups": [
+    [
+      "video",
+      "ad",
+      "label_cond",
+      "interactive"
+    ],
+    [
+      "product"
+    ]
+  ],
+  "graph_profile": {
+    "prefill_bucket_grid": "16,32,48,64,80,96,112,128,144,160,176,192,208,224,240,256,320,384,448,512,576,640,704,768,832,896,960,1024,1152,1280,1408,1536,1664,1792,1920,2048,2176,2304,2432,2560,2688,2816,2944,3072,3200,3328,3456,3584,3712,3840,3968,4096,4352,4608,4864,5120,5376,5632,5888,6144,6400,6656,6912,7168,7424,7680,7936,8192,8448,8704,8960,9216,9472,9728,9984,10240,10496,10752,11008,11264,11520,11776,12032,12288,12544,12800,13056,13312,13568,13824,14080,14336,14592,14848,15104,15360,15616,15872,16128,16384,16896,17408,17920,18432,18944,19456,19968,20480,20992,21504,22016,22528,23040,23552,24064,24576,25088,25600,26112,26624,27136,27648,28160,28672,29184,29696,30208,30720,31232,31744,32256,32768",
+    "prefill_capture_num_reqs": "4",
+    "prefill_kv_bound": "8192",
+    "v1_startup_capture_batch_size": "4"
+  },
+  "engine_policy": {
+    "async_scheduling": true,
+    "enable_prefix_caching": true,
+    "enable_chunked_prefill": false,
+    "max_num_seqs": 128,
+    "max_logprobs": 256,
+    "enforce_eager": false,
+    "dtype": "auto",
+    "seed": 0
+  },
+  "tasks": {
+    "video": {
+      "source_sha256": "66079915e3c3daab7df3487f9babb658df99ec1672c3ef42d7893d87cef2e6d8",
+      "interactive_tailcut_count": 0,
+      "model_revision": "cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b",
+      "prefill_graph_buckets": "16,32,48,64,80,96,112,128,144,160,176,192,208,224,240,256,320,384,448,512,576,640,704,768,832,896,960,1024,1152,1280,1408,1536,1664,1792,1920,2048,2176,2304,2432,2560,2688,2816,2944,3072,3200,3328,3456,3584,3712,3840,3968,4096,4352,4608,4864,5120,5376,5632,5888,6144,6400,6656,6912,7168,7424,7680,7936,8192,8448,8704,8960,9216,9472,9728,9984,10240,10496,10752,11008,11264,11520,11776,12032,12288,12544,12800,13056,13312,13568,13824,14080,14336,14592,14848,15104,15360,15616,15872,16128,16384,16896,17408,17920,18432,18944,19456,19968,20480,20992,21504,22016,22528,23040",
+      "prefill_graph_capture_num_reqs": "4",
+      "v1_startup_capture_batch_size": "4",
+      "engine_config": {
+        "max_model_len": 8192,
+        "max_num_batched_tokens": 22808
+      },
+      "constraint_workload_digest": "sha256:52fb53aedeb78e099188f6641e1b4bb6880a5e0db4b7b83c2209902ca902627a",
+      "prompt_workload_digest": "sha256:d5c4f205a44f5e4af2a89b291b18ffdea809e59a3a15d3a0a11e90441860ae6c"
+    },
+    "ad": {
+      "source_sha256": "d671fb497eb5495d05705688980db57a7bf5640eb7c18b9ab0cc89c76193e6c8",
+      "interactive_tailcut_count": 0,
+      "model_revision": "cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b",
+      "prefill_graph_buckets": "16,32,48,64,80,96,112,128,144,160,176,192,208,224,240,256,320,384,448,512,576,640,704,768,832,896,960,1024,1152,1280,1408,1536,1664,1792,1920,2048,2176,2304,2432,2560,2688,2816,2944,3072,3200,3328,3456,3584,3712,3840,3968,4096,4352,4608,4864,5120,5376,5632,5888,6144,6400,6656,6912,7168,7424,7680,7936,8192,8448,8704,8960,9216,9472,9728,9984,10240,10496,10752,11008,11264,11520,11776,12032,12288,12544,12800,13056,13312,13568,13824,14080,14336,14592,14848,15104,15360,15616,15872,16128,16384,16896,17408,17920,18432,18944,19456,19968,20480,20992,21504,22016,22528,23040",
+      "prefill_graph_capture_num_reqs": "4",
+      "v1_startup_capture_batch_size": "4",
+      "engine_config": {
+        "max_model_len": 8192,
+        "max_num_batched_tokens": 22808
+      },
+      "constraint_workload_digest": "sha256:52fb53aedeb78e099188f6641e1b4bb6880a5e0db4b7b83c2209902ca902627a",
+      "prompt_workload_digest": "sha256:48ee531ea3a96bfd9137a05a446d91b58303cd50fc523fc2a7515b6e0f6bcb66"
+    },
+    "product": {
+      "source_sha256": "355dd1807995a62af6bd33fe28eefbe9b267e836b4a76f081d8e92eb3996d5bb",
+      "interactive_tailcut_count": 0,
+      "model_revision": "cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b",
+      "prefill_graph_buckets": "16,32,48,64,80,96,112,128,144,160,176,192,208,224,240,256,320,384,448,512,576,640,704,768,832,896,960,1024,1152,1280,1408,1536,1664,1792,1920,2048,2176,2304,2432,2560,2688,2816,2944,3072,3200,3328,3456,3584,3712,3840,3968,4096,4352",
+      "prefill_graph_capture_num_reqs": "4",
+      "v1_startup_capture_batch_size": "4",
+      "engine_config": {
+        "max_model_len": 8192,
+        "max_num_batched_tokens": 8192
+      },
+      "constraint_workload_digest": "sha256:34250a5bbcd00fe907b42aaff4018b174c6f8963131f86e921962617eaf346c8",
+      "prompt_workload_digest": "sha256:148f6e91fea0b687e1dd0cadeaffeb56099cb48cf77ef3887b4aa6f226836491"
+    },
+    "label_cond": {
+      "source_sha256": "b339ea60a1acfae625822b1e865dde170cd65ad75d9cd770838b625323373c8f",
+      "interactive_tailcut_count": 0,
+      "model_revision": "cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b",
+      "prefill_graph_buckets": "16,32,48,64,80,96,112,128,144,160,176,192,208,224,240,256,320,384,448,512,576,640,704,768,832,896,960,1024,1152,1280,1408,1536,1664,1792,1920,2048,2176,2304,2432,2560,2688,2816,2944,3072,3200,3328,3456,3584,3712,3840,3968,4096,4352,4608,4864,5120,5376,5632,5888,6144,6400,6656,6912,7168,7424,7680,7936,8192,8448,8704,8960,9216,9472,9728,9984,10240,10496,10752,11008,11264,11520,11776,12032,12288,12544,12800,13056,13312,13568,13824,14080,14336,14592,14848,15104,15360,15616,15872,16128,16384,16896,17408,17920,18432,18944,19456,19968,20480,20992,21504,22016,22528,23040",
+      "prefill_graph_capture_num_reqs": "4",
+      "v1_startup_capture_batch_size": "4",
+      "engine_config": {
+        "max_model_len": 8192,
+        "max_num_batched_tokens": 22808
+      },
+      "constraint_workload_digest": "sha256:52fb53aedeb78e099188f6641e1b4bb6880a5e0db4b7b83c2209902ca902627a",
+      "prompt_workload_digest": "sha256:8687003735d488723ea070033c00aaab15f821018d75c8a52aa755a957757700"
+    },
+    "interactive": {
+      "source_sha256": "1ebcd2a20fa54430daba3600df2fe9bd2ddbbbcbe38601ca81211a78eed16a25",
+      "interactive_tailcut_count": 26,
+      "model_revision": "cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b",
+      "prefill_graph_buckets": "16,32,48,64,80,96,112,128,144,160,176,192,208,224,240,256,320,384,448,512,576,640,704,768,832,896,960,1024,1152,1280,1408,1536,1664,1792,1920,2048,2176,2304,2432,2560,2688,2816,2944,3072,3200,3328,3456,3584,3712,3840,3968,4096,4352,4608,4864,5120,5376,5632,5888,6144,6400,6656,6912,7168,7424,7680,7936,8192,8448,8704,8960,9216,9472,9728,9984,10240,10496,10752,11008,11264,11520,11776,12032,12288,12544,12800,13056,13312,13568,13824,14080,14336,14592,14848,15104,15360,15616,15872,16128,16384,16896,17408,17920,18432,18944,19456,19968,20480,20992,21504,22016,22528,23040",
+      "prefill_graph_capture_num_reqs": "4",
+      "v1_startup_capture_batch_size": "4",
+      "engine_config": {
+        "max_model_len": 8192,
+        "max_num_batched_tokens": 22808
+      },
+      "constraint_workload_digest": "sha256:52fb53aedeb78e099188f6641e1b4bb6880a5e0db4b7b83c2209902ca902627a",
+      "prompt_workload_digest": "sha256:b6fe75bce64d69c76d43865d5b00aaee5d1d38faa9d851d89e0f4e26f8100758"
+    }
+  },
+  "hardware_baselines": {
+    "NVIDIA A100-PCIE-40GB": {
+      "commit": "b7eacec7466a85e50b31ff24dc51e475df3c0ae9",
+      "runtime_provenance": {
+        "accelerator": "NVIDIA A100-PCIE-40GB",
+        "cuda": "13.0",
+        "torch": "2.13.0+cu130",
+        "vllm": "0.30.0",
+        "python": "3.11.12"
+      },
+      "tasks": {
+        "video": {
+          "recall@32": 0.037521031746031816,
+          "pid_recall@32": 0.03687658730158736,
+          "artifact_digest": "sha256:def20dc0b6fddf991a7855dc40d5561c9f9d0c2a01c434f7362aaabbaf46dd86",
+          "tokenizer_digest": "sha256:cf2892b388c73aa920128be39fe39bee4aeebbf14d55251756022d4faa267e7a"
+        },
+        "ad": {
+          "recall@32": 0.07055753968253972,
+          "pid_recall@32": 0.06637460317460321,
+          "artifact_digest": "sha256:def20dc0b6fddf991a7855dc40d5561c9f9d0c2a01c434f7362aaabbaf46dd86",
+          "tokenizer_digest": "sha256:cf2892b388c73aa920128be39fe39bee4aeebbf14d55251756022d4faa267e7a"
+        },
+        "product": {
+          "recall@32": 0.06690277777777791,
+          "pid_recall@32": 0.03888452380952384,
+          "artifact_digest": "sha256:0addebd9dcaca02548de4424c992236e8830938691cf590d653e25370ae5ed67",
+          "tokenizer_digest": "sha256:cf2892b388c73aa920128be39fe39bee4aeebbf14d55251756022d4faa267e7a"
+        },
+        "label_cond": {
+          "recall@32": 0.024146825396825392,
+          "pid_recall@32": 0.023980158730158723,
+          "artifact_digest": "sha256:def20dc0b6fddf991a7855dc40d5561c9f9d0c2a01c434f7362aaabbaf46dd86",
+          "tokenizer_digest": "sha256:cf2892b388c73aa920128be39fe39bee4aeebbf14d55251756022d4faa267e7a"
+        },
+        "interactive": {
+          "recall@32": 0.2103289682539683,
+          "pid_recall@32": 0.19792341269841274,
+          "artifact_digest": "sha256:def20dc0b6fddf991a7855dc40d5561c9f9d0c2a01c434f7362aaabbaf46dd86",
+          "tokenizer_digest": "sha256:cf2892b388c73aa920128be39fe39bee4aeebbf14d55251756022d4faa267e7a"
+        }
+      },
+      "source_ci": {
+        "repository": "JiusiServe/vllm-gr",
+        "workflow_run_id": 41385992758,
+        "job_id": 125102640554,
+        "artifact_id": 13119065345,
+        "artifact_sha256": "7a2e0446724a628eb176916a68c6d0d9b81d83f43c1a4137001e4d60c1136286",
+        "head_sha": "809028ade945e5935be0b92dde6291b797f41d32",
+        "base_sha": "33a1fdb2e39dea9e30f648405bd263eb62b15323",
+        "calibration_repeats": 3
+      },
+      "calibration_sid_recall32": {
+        "video": [
+          0.037521031746031816,
+          0.037521031746031816,
+          0.037521031746031816
+        ],
+        "ad": [
+          0.07055753968253972,
+          0.07055753968253972,
+          0.07055753968253972
+        ],
+        "product": [
+          0.06690277777777791,
+          0.06640277777777791,
+          0.06640277777777791
+        ],
+        "label_cond": [
+          0.024146825396825392,
+          0.024146825396825392,
+          0.024146825396825392
+        ],
+        "interactive": [
+          0.2103289682539683,
+          0.2103289682539683,
+          0.2103289682539683
+        ]
+      }
+    },
+    "NVIDIA L4": {
+      "commit": "838f853d7b3dbefdfb5a9aa16ab448a57815e799",
+      "runtime_provenance": {
+        "accelerator": "NVIDIA L4",
+        "cuda": "13.0",
+        "torch": "2.13.0+cu130",
+        "vllm": "0.30.0",
+        "python": "3.12.3"
+      },
+      "tasks": {
+        "video": {
+          "recall@32": 0.037159920634920705,
+          "pid_recall@32": 0.036404365079365134,
+          "artifact_digest": "sha256:b376ab54977d0554c20401738c5b9a56e8f19576c67c7c88bd557564ebc56aa9",
+          "tokenizer_digest": "sha256:fc1a1519ffec0c8606438ff011ef76ad3be32e0e0cf17c4f2079d0e4125dbe78"
+        },
+        "ad": {
+          "recall@32": 0.0702757936507937,
+          "pid_recall@32": 0.06659285714285719,
+          "artifact_digest": "sha256:b376ab54977d0554c20401738c5b9a56e8f19576c67c7c88bd557564ebc56aa9",
+          "tokenizer_digest": "sha256:fc1a1519ffec0c8606438ff011ef76ad3be32e0e0cf17c4f2079d0e4125dbe78"
+        },
+        "product": {
+          "recall@32": 0.06673452380952394,
+          "pid_recall@32": 0.03727976190476192,
+          "artifact_digest": "sha256:fde1c2fccf9567f2d72220d0ff98425981ebf066520ad2caded17dcfbdb8b4c4",
+          "tokenizer_digest": "sha256:fc1a1519ffec0c8606438ff011ef76ad3be32e0e0cf17c4f2079d0e4125dbe78"
+        },
+        "label_cond": {
+          "recall@32": 0.024930158730158723,
+          "pid_recall@32": 0.02434682539682539,
+          "artifact_digest": "sha256:b376ab54977d0554c20401738c5b9a56e8f19576c67c7c88bd557564ebc56aa9",
+          "tokenizer_digest": "sha256:fc1a1519ffec0c8606438ff011ef76ad3be32e0e0cf17c4f2079d0e4125dbe78"
+        },
+        "interactive": {
+          "recall@32": 0.21047182539682546,
+          "pid_recall@32": 0.19804841269841275,
+          "artifact_digest": "sha256:b376ab54977d0554c20401738c5b9a56e8f19576c67c7c88bd557564ebc56aa9",
+          "tokenizer_digest": "sha256:fc1a1519ffec0c8606438ff011ef76ad3be32e0e0cf17c4f2079d0e4125dbe78"
+        }
+      },
+      "source_ci": {
+        "repository": "vllm-project/vllm-gr",
+        "build_url": "https://buildkite.com/vllm/vllm-gr/builds/125",
+        "commit": "838f853d7b3dbefdfb5a9aa16ab448a57815e799",
+        "calibration_repeats": 4,
+        "calibration_runs": [
+          {
+            "number": 1,
+            "job_id": "01a23c59-e6c7-4060-91e8-7fb1d432c298",
+            "metrics_artifacts": {
+              "video": {
+                "artifact_id": "01a23c71-a3af-4d9f-9155-bdef85b2291f",
+                "sha256": "248c1556f1d9554cfca7091d78b09ac741b76fb2e84cfd18b90489007cfa9e67"
+              },
+              "ad": {
+                "artifact_id": "01a23c71-a3ae-4d73-a26d-a92fef2e7cd0",
+                "sha256": "c5ed00ada580c97282623b366ae6aba3b06b9dcfd2838bb29c02d1bf50637bfc"
+              },
+              "product": {
+                "artifact_id": "01a23c71-a3af-4c79-8e85-1a2af64b0fef",
+                "sha256": "ee9d308b2523f039eed04ed25a951f516f7101516d6c23cde2edc5f2d364e612"
+              },
+              "label_cond": {
+                "artifact_id": "01a23c71-a3af-4db8-a32a-63e90c28965c",
+                "sha256": "f9a79d21077500e26ce6cdd5009c6a43d3f807bffdb4c2c56f06d3fed55d6ac7"
+              },
+              "interactive": {
+                "artifact_id": "01a23c71-a3af-49e0-9eb0-2b9f1713d95a",
+                "sha256": "831d1a0f545ce1e77636a7db437b085dc0e8c77549276a92862fd2dc413c1e3f"
+              }
+            },
+            "fingerprint_source_artifacts": {
+              "video": {
+                "artifact_id": "01a23c71-a3b0-47a1-94ef-ebc7eab4f3e3",
+                "sha256": "8bb85dea57ab90004ed92db066275c8d01412048d67a394e9965870f7480c367"
+              },
+              "ad": {
+                "artifact_id": "01a23c71-a3b0-43c5-b4f3-2c6f7b61c329",
+                "sha256": "9d92ddc7299de7067f62baafef25fa1944543828e92d40a9b43d072a4814311b"
+              },
+              "product": {
+                "artifact_id": "01a23c71-a3b0-466c-a6ee-bf65131274b8",
+                "sha256": "824bb0e4bc7d136e2ea3e1b31c2d2bf7a8116f48022e63e1765ea1697335c481"
+              },
+              "label_cond": {
+                "artifact_id": "01a23c71-a3b0-487f-b993-1fbf29eea472",
+                "sha256": "84b313ef1985b780933de24b4d40dae098f4649f1ef9b916a8206677d931f6f2"
+              },
+              "interactive": {
+                "artifact_id": "01a23c71-a3b0-49f8-9a01-9d07ff9825ee",
+                "sha256": "388bf37218b3be6a82687fcd07e272fae00d9c12c52cb8ebdcac9a659065bbd3"
+              }
+            }
+          },
+          {
+            "number": 2,
+            "job_id": "01a23c99-33fd-480c-894e-20e941f3218a",
+            "metrics_artifacts": {
+              "video": {
+                "artifact_id": "01a23cb1-63d9-4b55-ba4b-866a73c58b87",
+                "sha256": "4db55b00618006fd0793538f925cebf2a802c20880573dd483a462855c74604a"
+              },
+              "ad": {
+                "artifact_id": "01a23cb1-63d8-49e4-8d3e-091695031108",
+                "sha256": "c6473141f4ad7b85dedb20e04056b5fc159eac2fb0bffe44a9f269b064816f46"
+              },
+              "product": {
+                "artifact_id": "01a23cb1-63d9-4827-b4dd-2e6fd31efc51",
+                "sha256": "0996b3ad62bd091a2df0fb833583a57737f60f8122df0b7e7ba33ffdfba85a12"
+              },
+              "label_cond": {
+                "artifact_id": "01a23cb1-63d9-40d3-8f6f-329bc296c241",
+                "sha256": "ed3ecd7f4ee5b83bc4fdbf3043a7ef53db958a41c997833c8b892fd7fec7ff46"
+              },
+              "interactive": {
+                "artifact_id": "01a23cb1-63d9-45e4-ae6e-99aa2bf25d45",
+                "sha256": "48a202210533d5ba7d03102715486671d3faf59cce13390a9552215061bc2562"
+              }
+            },
+            "fingerprint_source_artifacts": {
+              "video": {
+                "artifact_id": "01a23cb1-63da-4221-9d05-9b3d33b441b0",
+                "sha256": "29162f5799c026280f018265abd94be52d12b7f037eb1064262a74e5dadb9c74"
+              },
+              "ad": {
+                "artifact_id": "01a23cb1-63da-43d0-8a76-4b922f5f9681",
+                "sha256": "08da19da3346e4728c2a5829c2a0ddd5d526c7a6147b640d28d08330be2ab583"
+              },
+              "product": {
+                "artifact_id": "01a23cb1-63da-4080-8943-2331a28eabcb",
+                "sha256": "a6cdccd9cfb7d4c1f5a9fa63f7ff7d0e9da3b3d17e6c67761d9594da68496021"
+              },
+              "label_cond": {
+                "artifact_id": "01a23cb1-63da-4f77-ae77-e1263e4b4b6a",
+                "sha256": "5cd3cf8ea9dd22e7cde6a371cfcc978ceb29f5e53d7ecbe17437e8c1b03420be"
+              },
+              "interactive": {
+                "artifact_id": "01a23cb1-63da-4863-99c8-c0ec7df50973",
+                "sha256": "76845b02972c7017861d4ec83063a3df38ed9ad0bc3ca8ae24fdc62f761e8925"
+              }
+            }
+          },
+          {
+            "number": 3,
+            "job_id": "01a23cb1-c240-4887-be98-e3a6539fdfca",
+            "metrics_artifacts": {
+              "video": {
+                "artifact_id": "01a23cca-4ef2-4f29-af20-77650c93aa79",
+                "sha256": "ac258940e0a1fbd4187f666e2695d3cc266a01b36207f9b4cd0b414492fc5420"
+              },
+              "ad": {
+                "artifact_id": "01a23cca-4ef2-421c-b493-d62fab6c1fba",
+                "sha256": "f4bc4cdce12f8bcd54f11a9804868b493ba7cba4119fc7910a0102ddd6e261c9"
+              },
+              "product": {
+                "artifact_id": "01a23cca-4ef1-4d14-9399-3ba6d7541527",
+                "sha256": "98e3bbedd813c1ba16d36dae735ab8fe27e4600a39f1297bd019b713fb7c4e52"
+              },
+              "label_cond": {
+                "artifact_id": "01a23cca-4ef0-48b4-a8d3-e32e742b0cfe",
+                "sha256": "63b55e43f1b0ebacb59889f9638077b4c2fa330c7a22e9096630e398e1d13468"
+              },
+              "interactive": {
+                "artifact_id": "01a23cca-4ef1-4da0-b638-8e2a0d4f8b58",
+                "sha256": "eeea1300151644dafbc34e31e6b53d41b56ec9f65af7bc742ce5bef289bed440"
+              }
+            },
+            "fingerprint_source_artifacts": {
+              "video": {
+                "artifact_id": "01a23cca-4ef2-436b-bf16-53d5320a69c9",
+                "sha256": "2556cdd63e875e16f1a6a6396acaa0b04e814a84187d34d925a6dc72a16956be"
+              },
+              "ad": {
+                "artifact_id": "01a23cca-4ef2-4703-9997-9e8ca10c11f0",
+                "sha256": "ec49aba34a1052e202f6fffc0181ebb342ca32ab36fc3d3142c6268fb66a6441"
+              },
+              "product": {
+                "artifact_id": "01a23cca-4ef2-4fa4-9fdc-e5230f2a94fc",
+                "sha256": "22cb9451b58e3ababbb6486e5df65051a8562d81c71dbad9219de9a79e6388ca"
+              },
+              "label_cond": {
+                "artifact_id": "01a23cca-4ef2-4089-aa16-4ad77c5777de",
+                "sha256": "775e631b753adc3aa76d6766808a096b11b2df5419c917daeec097054282246c"
+              },
+              "interactive": {
+                "artifact_id": "01a23cca-4ef2-4f6a-a7d3-bc9b1dade2d6",
+                "sha256": "c30ec0ba6eb2b8508929e0f09e22fbcc485ecf720e0180b965b960a3d2897bbf"
+              }
+            }
+          },
+          {
+            "number": 4,
+            "build_url": "https://buildkite.com/vllm/vllm-gr/builds/129",
+            "commit": "618c7df2085139d50a5b11a0fb76def9596b17fd",
+            "job_id": "01a23ef8-1edb-451a-be13-0111206be1b0",
+            "attempt": 1,
+            "metrics_artifacts": {
+              "video": {
+                "artifact_id": "01a23f0e-447e-457d-9c9b-3140e4a2c6dd",
+                "sha256": "7934d880c383f5d980d5689179fb98608118e9eabbf0781e67ebf08f74d63207"
+              },
+              "ad": {
+                "artifact_id": "01a23f0e-447c-4689-928e-5f057b0968d0",
+                "sha256": "6d35e05d9704434520d79a0668c42290896636e91637d04117f65f0bb15a9fbf"
+              },
+              "product": {
+                "artifact_id": "01a23f0e-447e-447c-8783-94a97aee43eb",
+                "sha256": "2d02070d8b0ef4905d1494b27cae6404034f5ced6c217d3e5494da2c277636d7"
+              },
+              "label_cond": {
+                "artifact_id": "01a23f0e-447e-4703-8d4e-9f8b7c2573e1",
+                "sha256": "b66a92ca9cc5ec8b4a4a6ef919abe70e31ab1d4f1f6d09f2ff885b708dab9761"
+              },
+              "interactive": {
+                "artifact_id": "01a23f0e-447d-4046-8a82-c13355b62bde",
+                "sha256": "26823b662006fa6ff42075526d969b4535c69ebd2c5859aa1ad94c7a82e6befe"
+              }
+            },
+            "fingerprint_source_artifacts": {
+              "video": {
+                "artifact_id": "01a23f0e-447e-457d-9c9b-3140e4a2c6dd",
+                "sha256": "7934d880c383f5d980d5689179fb98608118e9eabbf0781e67ebf08f74d63207"
+              },
+              "ad": {
+                "artifact_id": "01a23f0e-447c-4689-928e-5f057b0968d0",
+                "sha256": "6d35e05d9704434520d79a0668c42290896636e91637d04117f65f0bb15a9fbf"
+              },
+              "product": {
+                "artifact_id": "01a23f0e-447e-447c-8783-94a97aee43eb",
+                "sha256": "2d02070d8b0ef4905d1494b27cae6404034f5ced6c217d3e5494da2c277636d7"
+              },
+              "label_cond": {
+                "artifact_id": "01a23f0e-447e-4703-8d4e-9f8b7c2573e1",
+                "sha256": "b66a92ca9cc5ec8b4a4a6ef919abe70e31ab1d4f1f6d09f2ff885b708dab9761"
+              },
+              "interactive": {
+                "artifact_id": "01a23f0e-447d-4046-8a82-c13355b62bde",
+                "sha256": "26823b662006fa6ff42075526d969b4535c69ebd2c5859aa1ad94c7a82e6befe"
+              }
+            },
+            "fingerprint_derivation": "Stable workload fingerprints are recorded directly in the task metrics artifacts."
+          }
+        ]
+      },
+      "calibration_sid_recall32": {
+        "video": [
+          0.037159920634920705,
+          0.037159920634920705,
+          0.037159920634920705,
+          0.037159920634920705
+        ],
+        "ad": [
+          0.0702757936507937,
+          0.0702757936507937,
+          0.0702757936507937,
+          0.0702757936507937
+        ],
+        "product": [
+          0.06673452380952394,
+          0.06673452380952394,
+          0.06673452380952394,
+          0.06673452380952394
+        ],
+        "label_cond": [
+          0.024930158730158723,
+          0.024930158730158723,
+          0.024930158730158723,
+          0.024930158730158723
+        ],
+        "interactive": [
+          0.21047182539682546,
+          0.21047182539682546,
+          0.21047182539682546,
+          0.21047182539682546
+        ]
+      },
+      "sid_recall32_floor_overrides": {
+        "label_cond": 0.02464682539682539
+      },
+      "environment_binding": {
+        "hardware": {
+          "name": "NVIDIA L4",
+          "memory.total [MiB]": "23034 MiB",
+          "driver_version": "580.178.04"
+        },
+        "gpu_memory_utilization": 0.6,
+        "fingerprint_format": "Constraint metadata and tensors excluding tokenizer metadata; ordered prompt token hashes including SID begin/end token IDs. Original file and tokenizer digests remain runtime provenance.",
+        "fingerprint_derivation": "The first three calibration measurements from Buildkite build 125 were reconstructed independently from input-token diagnostics and constraint artifacts. The fourth measurement from build 129 directly records the same stable fingerprints in its metrics artifacts. Sources are recorded in source_ci.calibration_runs."
+      }
+    }
+  },
+  "workload_fingerprint_provenance": {
+    "source_build": "https://buildkite.com/vllm/vllm-gr/builds/125",
+    "derivation": "Prompt fingerprints are reconstructed from the first three L4 attempts (Buildkite build 125) recorded in hardware_baselines.NVIDIA L4.source_ci.calibration_runs. The historical A100 baseline has the same pinned model revision, dataset digests, sample IDs and request settings. Its original raw artifact and tokenizer digests are retained in the A100 profile.",
+    "constraint_verification": "Restoring only the historical tokenizer_digest in each L4 constraint artifact reproduces the original A100 whole-file SHA256. Their constraint payloads and remaining metadata are identical."
+  }
+}

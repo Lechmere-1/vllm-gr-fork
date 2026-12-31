@@ -16,7 +16,7 @@ from vllm_ascend_native.graph.manager import AscendGraphManager
 from vllm_gr.logger import init_logger
 
 from ..beam.base import BeamStagePlan
-from .user_cache import LayerPairs
+from .user_cache import HybridUserCache, LayerPairs
 
 logger = init_logger(__name__)
 
@@ -193,6 +193,38 @@ class HybridGraphManager(AscendGraphManager):
         if entry is None or not entry.history[4]:
             return None
         return capacity
+
+    def extend_pending_history(
+        self, cache: HybridUserCache, ids: torch.Tensor, positions: torch.Tensor
+    ) -> None:
+        """Export the other projection families before Decode starts."""
+        from .history_delta import HistoryDelta
+        from .user_cache import SUFFIX_CHECKPOINT
+
+        if not cache.all_suffixes or cache.pending is None:
+            return
+        _, base = cache.pending
+        source = self._suffix_routes.get(base.prompt_length)
+        if base.ref.history_length != SUFFIX_CHECKPOINT or source is None or base.corrections:
+            return
+        families = {self._prefix_classes.get(n, n) for n in self._suffix_routes.values()}
+        families.discard(self._prefix_classes.get(source, source))
+        if len(families) != 2:
+            return
+        groups = self._prefill_groups
+        if any(n not in groups or not groups[n].history[4] for n in families):
+            return
+
+        corrections = {}
+        for family in sorted(families):
+            entry = groups[family]
+            entry.user_input.update_history(ids, positions, base.length)
+            entry.graph.replay()
+            cache.extra_prefills += 1
+            # Encode the boundary state before the next replay overwrites the shared slot.
+            _, gqa, _, _, gdn = entry.history
+            corrections[family] = HistoryDelta.encode(base, gdn, gqa)
+        cache.extend_pending(base, corrections)
 
     def _select_chain(self, key: StageKey, plan: BeamStagePlan) -> Any:
         variant = plan.graph_variant

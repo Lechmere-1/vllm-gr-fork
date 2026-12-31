@@ -447,17 +447,7 @@ def test_npu_spawn_patch_forces_spawn_only_when_npu_initialized(
     assert "VLLM_WORKER_MULTIPROC_METHOD" not in os.environ
 
 
-@pytest.mark.parametrize(
-    ("class_name", "method_name"),
-    [
-        ("AsyncMPClient", "submit_gr_session_async"),
-        ("SyncMPClient", "submit_gr_session"),
-        ("EngineCoreClient", "make_client"),
-    ],
-)  # type: ignore[misc]
-def test_client_validator_rejects_missing_client_patch(
-    monkeypatch: pytest.MonkeyPatch, class_name: str, method_name: str
-) -> None:
+def test_client_validator_rejects_missing_client_patch(monkeypatch: pytest.MonkeyPatch) -> None:
     from vllm.v1.engine import core_client
 
     from vllm_gr.v1.engine.core_client_patch import (
@@ -467,8 +457,10 @@ def test_client_validator_rejects_missing_client_patch(
 
     apply_engine_client_patches()
     assert validate_engine_clients_patch() is None
-    monkeypatch.delattr(getattr(core_client, class_name), method_name)
-    assert validate_engine_clients_patch() == "EngineCore client methods are not fully installed"
+    assert not hasattr(core_client.AsyncMPClient, "submit_gr_session_async")
+    assert not hasattr(core_client.SyncMPClient, "submit_gr_session")
+    monkeypatch.delattr(core_client.EngineCoreClient, "make_client")
+    assert validate_engine_clients_patch() == "EngineCoreClient.make_client is not installed"
 
 
 @pytest.mark.parametrize(

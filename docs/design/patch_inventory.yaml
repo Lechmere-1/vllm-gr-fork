@@ -115,7 +115,7 @@ patches:
   process_roles:
   - main
   - api_server
-  target: EngineCoreClient.make_client, multiprocess Beam submission, AsyncLLM, and OutputProcessor queue counts, finish, and abort methods
+  target: EngineCoreClient.make_client, AsyncLLM, and OutputProcessor queue counts, finish, and abort methods
   risk: critical
   contract: Ordinary ADD refusals use native RequestError routing. Only Beam sessions carry gr_batch_result.
   removal_condition: vLLM exposes stable grouped request, control-message, and routing hooks

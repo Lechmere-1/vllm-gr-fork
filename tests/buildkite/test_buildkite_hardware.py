@@ -16,6 +16,10 @@ L4_IMAGE = (
     "${VLLM_GR_CI_IMAGE_REPOSITORY:-public.ecr.aws/q9t5s3a7/vllm-ci-test-repo}"
     ":vllm-gr-${BUILDKITE_COMMIT?}"
 )
+H100_IMAGE = (
+    "${VLLM_GR_CI_IMAGE_REPOSITORY:-936637512419.dkr.ecr.us-west-2.amazonaws.com/"
+    "vllm-ci-pull-through-cache/q9t5s3a7/vllm-ci-test-repo}:vllm-gr-${BUILDKITE_COMMIT?}"
+)
 SCOPED_HF_SECRET = {
     "name": "VLLM_CI_HF_TOKEN",
     "valueFrom": {"secretKeyRef": {"name": "hf-readonly-token", "key": "token"}},
@@ -40,8 +44,47 @@ def _pod(preset: dict[str, Any]) -> dict[str, Any]:
     return cast(dict[str, Any], preset["plugins"][0]["kubernetes"]["podSpec"])
 
 
-def test_hardware_presets_cover_l4_and_ascend_only(uploader: dict[str, Any]) -> None:
-    assert set(_presets(uploader)) == {"l4_1", "a2b3_npu_1"}
+def test_hardware_presets_cover_cuda_and_ascend(uploader: dict[str, Any]) -> None:
+    assert set(_presets(uploader)) == {"l4_1", "h100_1", "a2b3_npu_1"}
+
+
+def _assert_cuda_isolation(pod: dict[str, Any]) -> None:
+    container = pod["containers"][0]
+    assert pod["automountServiceAccountToken"] is False
+    assert pod["hostNetwork"] is False
+    assert pod["securityContext"] == {"seccompProfile": {"type": "RuntimeDefault"}}
+    assert container["securityContext"]["allowPrivilegeEscalation"] is False
+    assert container["securityContext"]["capabilities"]["drop"] == ["ALL"]
+    assert container["securityContext"]["capabilities"]["add"] == ["IPC_LOCK", "SYS_RESOURCE"]
+    assert all("emptyDir" in volume and "hostPath" not in volume for volume in pod["volumes"])
+    assert [item for item in container["env"] if "secretKeyRef" in item.get("valueFrom", {})] == [
+        SCOPED_HF_SECRET
+    ]
+    assert all(item.get("name") != "HF_TOKEN" for item in container["env"])
+
+
+@pytest.mark.parametrize("layered", [False, True])  # type: ignore[misc]
+def test_h100_preset_uses_isolated_pool_and_gr_image(
+    uploader: dict[str, Any], monkeypatch: pytest.MonkeyPatch, layered: bool
+) -> None:
+    if layered:
+        monkeypatch.setenv("VLLM_GR_CUDA_CI_LAYERED", "1")
+    else:
+        monkeypatch.delenv("VLLM_GR_CUDA_CI_LAYERED", raising=False)
+    step: dict[str, Any] = {"mirror_hardwares": "h100_1", "command": "pytest"}
+    uploader["expand_steps"]([step], _presets(uploader))
+    pod = _pod(step)
+    _assert_cuda_isolation(pod)
+    assert step["agents"] == {"queue": "mithril-h100-pool"}
+    assert pod["serviceAccountName"] == "h100-job"
+    assert pod["nodeSelector"] == {"vllm.ai/ci-pool": "h100-isolated"}
+    assert pod["runtimeClassName"] == "nvidia"
+    assert pod["imagePullSecrets"] == [{"name": "k8s-ecr-login-renew-docker-secret"}]
+    assert [volume["name"] for volume in pod["volumes"]] == ["devshm", "hf-cache"]
+    container = pod["containers"][0]
+    assert container["resources"]["limits"]["nvidia.com/gpu"] == 1
+    assert container["image"] == H100_IMAGE + ("-layered" if layered else "")
+    assert step["command"].startswith(uploader["HF_TOKEN_EXPORT"])
 
 
 def test_l4_preset_uses_isolated_pool_and_scoped_token(uploader: dict[str, Any]) -> None:
@@ -49,11 +92,9 @@ def test_l4_preset_uses_isolated_pool_and_scoped_token(uploader: dict[str, Any])
     pod = _pod(preset)
     container = pod["containers"][0]
 
+    _assert_cuda_isolation(pod)
     assert preset["agents"] == {"queue": "l4-k8s"}
     assert pod["serviceAccountName"] == "l4-job"
-    assert pod["automountServiceAccountToken"] is False
-    assert pod["hostNetwork"] is False
-    assert pod["securityContext"] == {"seccompProfile": {"type": "RuntimeDefault"}}
     assert pod["nodeSelector"] == {"vllm.ai/ci-pool": "l4-isolated"}
     assert "runtimeClassName" not in pod
     assert "imagePullSecrets" not in pod
@@ -61,15 +102,7 @@ def test_l4_preset_uses_isolated_pool_and_scoped_token(uploader: dict[str, Any])
     assert container["resources"]["limits"]["nvidia.com/gpu"] == 1
     assert container["resources"]["requests"]["cpu"] == "10"
     assert container["resources"]["requests"]["memory"] == "40Gi"
-    assert container["securityContext"]["allowPrivilegeEscalation"] is False
-    assert container["securityContext"]["capabilities"]["drop"] == ["ALL"]
-    assert container["securityContext"]["capabilities"]["add"] == ["IPC_LOCK", "SYS_RESOURCE"]
-    assert all("emptyDir" in volume and "hostPath" not in volume for volume in pod["volumes"])
     assert [volume["name"] for volume in pod["volumes"]] == ["devshm"]
-    assert [item for item in container["env"] if "secretKeyRef" in item.get("valueFrom", {})] == [
-        SCOPED_HF_SECRET
-    ]
-    assert all(item.get("name") != "HF_TOKEN" for item in container["env"])
     assert "HF_HOME" not in {item.get("name") for item in container["env"]}
 
 
@@ -134,7 +167,7 @@ def test_l4_upload_restores_hf_token_after_buildkite_env_merge(
 
 def test_unknown_hardware_preset_is_rejected(uploader: dict[str, Any]) -> None:
     with pytest.raises(ValueError, match="Unknown mirror_hardwares preset"):
-        uploader["expand_steps"]([{"mirror_hardwares": "h100_1"}], _presets(uploader))
+        uploader["expand_steps"]([{"mirror_hardwares": "unknown_gpu"}], _presets(uploader))
 
 
 def test_checked_in_test_pipelines_expand(uploader: dict[str, Any]) -> None:
@@ -149,7 +182,7 @@ def test_checked_in_test_pipelines_expand(uploader: dict[str, Any]) -> None:
         uploader["expand_steps"](steps, presets)
 
 
-@pytest.mark.parametrize("preset", ["l4_1", "a2b3_npu_1"])  # type: ignore[misc]
+@pytest.mark.parametrize("preset", ["l4_1", "h100_1", "a2b3_npu_1"])  # type: ignore[misc]
 def test_diagnostics_preserve_cpu_monitor_and_artifacts(
     uploader: dict[str, Any], preset: str
 ) -> None:

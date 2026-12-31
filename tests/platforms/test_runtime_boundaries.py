@@ -187,6 +187,54 @@ worker.destroy_distributed_environment.assert_called_once_with()
     )
 
 
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("model_type", "architecture", "expected"),
+    [
+        ("qwen2", "Qwen2ForCausalLM", True),
+        ("qwen2", "Qwen2ForRewardModel", False),
+        ("qwen2", "Qwen2ForSequenceClassification", False),
+        ("qwen2", None, False),
+        ("unknown", "Qwen2ForCausalLM", False),
+    ],
+)
+def test_qwen2_causal_lm_uses_resolved_architecture(
+    model_type: str, architecture: str | None, expected: bool
+) -> None:
+    from vllm_ascend_native.models import is_qwen2_causal_lm
+
+    # The checkpoint label alone cannot authorize a reward or scoring head.
+    hf = SimpleNamespace(model_type=model_type, architectures=["Qwen2ForCausalLM"])
+    config = SimpleNamespace(
+        hf_config=hf, architecture=architecture, runner_type="generate", convert_type="none"
+    )
+    assert is_qwen2_causal_lm(config) is expected
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("checkpoint", "expected"),
+    [
+        ("Qwen2ForCausalLM", True),
+        ("Qwen2ForRewardModel", False),
+        ("Qwen2ForSequenceClassification", False),
+        (None, False),
+    ],
+)
+def test_qwen2_transformers_requires_causal_checkpoint(
+    checkpoint: str | None, expected: bool
+) -> None:
+    from vllm_ascend_native.models import is_qwen2_causal_lm
+
+    hf = SimpleNamespace(model_type="qwen2", architectures=[checkpoint] if checkpoint else None)
+    config = SimpleNamespace(
+        hf_config=hf,
+        model_impl="transformers",
+        architecture="TransformersForCausalLM",
+        runner_type="generate",
+        convert_type="none",
+    )
+    assert is_qwen2_causal_lm(config) is expected
+
+
 def test_native_ascend_owns_model_admission() -> None:
     import torch
 
@@ -205,3 +253,16 @@ def test_native_ascend_owns_model_admission() -> None:
     model.quantization = "awq"
     with pytest.raises(NotImplementedError):
         runner._validate_model()
+
+    model.hf_config.model_type = "qwen2"
+    model.quantization = None
+    with pytest.raises(NotImplementedError):
+        runner._validate_model()
+    model.architecture = "Qwen2ForCausalLM"
+    model.runner_type = "generate"
+    model.convert_type = "none"
+    model.dtype = torch.float32
+    with pytest.raises(ValueError, match="FP16 or BF16"):
+        runner._validate_model()
+    model.dtype = torch.float16
+    runner._validate_model()

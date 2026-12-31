@@ -18,6 +18,7 @@ pytest.importorskip("vllm")
 from vllm.v1.engine.core_client import EngineCoreClient, InprocClient  # noqa: E402
 from vllm.v1.engine.exceptions import EngineDeadError  # noqa: E402
 
+from tests.helpers.beam_requests import make_mp_client
 from tests.helpers.gr_config import worker_config
 from vllm_gr.config import GRConfig
 from vllm_gr.v1.engine.core_client import GRInprocClient, inproc_engine_failure
@@ -206,10 +207,9 @@ def _dead_inproc_client() -> Any:
 
 
 def _dead_mp_client() -> Any:
-    def send(batch_request: Any) -> None:
-        raise EngineDeadError()
-
-    return SimpleNamespace(submit_gr_session=send)
+    client = make_mp_client(online=False)
+    client._send_input.side_effect = EngineDeadError()
+    return client
 
 
 @pytest.mark.parametrize("make_core", [_dead_inproc_client, _dead_mp_client])  # type: ignore[misc]
@@ -228,10 +228,9 @@ def test_a_rejected_async_submission_leaves_no_frontend_state() -> None:
     from tests.helpers.beam_requests import make_batch_request
     from vllm_gr.v1.engine.beam_session_client import submit_gr_session_async
 
-    async def dead(batch_request: Any) -> None:
-        raise EngineDeadError()
-
-    engine, states = _frontend_engine(SimpleNamespace(submit_gr_session_async=dead))
+    client = make_mp_client(online=True)
+    client._send_input.side_effect = EngineDeadError()
+    engine, states = _frontend_engine(client)
 
     async def run() -> None:
         for _ in range(3):
@@ -243,7 +242,7 @@ def test_a_rejected_async_submission_leaves_no_frontend_state() -> None:
 
 
 def test_async_beam_queue_admission_counts_all_members(monkeypatch: pytest.MonkeyPatch) -> None:
-    from unittest.mock import AsyncMock, Mock
+    from unittest.mock import Mock
 
     from vllm.exceptions import MaxQueuedTokensError, QueueOverflowError
     from vllm.v1.engine.async_llm import AsyncLLM
@@ -264,7 +263,8 @@ def test_async_beam_queue_admission_counts_all_members(monkeypatch: pytest.Monke
     stats = Mock()
     processor = OutputProcessor(None, collect_stats=False, admission_stats=stats)
     scheduler = SimpleNamespace(max_num_queued_reqs=3, max_num_queued_tokens=4)
-    send = AsyncMock()
+    client = make_mp_client(online=True)
+    send = client._send_input
     engine = SimpleNamespace(
         output_processor=processor,
         scheduler_config=scheduler,
@@ -274,7 +274,7 @@ def test_async_beam_queue_admission_counts_all_members(monkeypatch: pytest.Monke
         get_num_queued_tokens=processor.get_num_queued_tokens,
         _record_admission_rejection=lambda _: None,
         _run_output_handler=lambda: None,
-        engine_core=SimpleNamespace(submit_gr_session_async=send),
+        engine_core=client,
     )
     engine.check_admission = lambda count, request_id: AsyncLLM.check_admission(
         engine, count, request_id
@@ -304,6 +304,12 @@ def test_async_beam_queue_admission_counts_all_members(monkeypatch: pytest.Monke
             assert processor.get_num_unfinished_requests() == processor.get_num_queued_tokens() == 0
 
         leader.data_parallel_rank = batch.items[1].request.data_parallel_rank = 0
+        with pytest.raises(ValueError, match="data_parallel_size=1"):
+            await submit_gr_session_async(engine, batch)
+        send.assert_not_awaited()
+        assert not processor.request_states
+        parallel.local_engines_only = False
+        parallel.data_parallel_size = 1
         # Native admission permits a whole batch when the queue is empty.
         await submit_gr_session_async(engine, batch)
         assert processor.get_num_unfinished_requests() == 2
@@ -337,7 +343,8 @@ def test_async_beam_queue_admission_counts_all_members(monkeypatch: pytest.Monke
         scheduler.max_num_queued_reqs = 4
         with pytest.raises(MaxQueuedTokensError):
             await submit_gr_session_async(engine, other)
-        send.assert_awaited_once_with(batch)
+        send.assert_awaited_once()
+        assert send.await_args.args[1] is batch
         stats.set_num_requests.reset_mock()
         processor.abort_requests([leader.external_req_id], internal=False)
         assert not processor._gr_beam_members

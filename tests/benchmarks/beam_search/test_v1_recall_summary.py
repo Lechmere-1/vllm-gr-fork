@@ -10,8 +10,14 @@ from pathlib import Path
 
 import pytest
 
-from benchmarks.beam_search.compare_recall_baseline import TASKS, main, summarize
+from benchmarks.beam_search.compare_recall_baseline import (
+    TASKS,
+    main,
+    read_recall_baseline,
+    summarize,
+)
 from tests.benchmarks.beam_search.beam_recall import (
+    install_l4_reference,
     make_repeated_results,
     set_sid_recall,
 )
@@ -20,8 +26,8 @@ from tests.helpers.paths import REPO_ROOT
 
 
 def test_committed_baseline_uses_measured_upgrade_calibration() -> None:
-    path = get_baseline_path("beam_v1_recall.json")
-    document = json.loads(path.read_text(encoding="utf-8"))
+    path = get_baseline_path("beam_v1_recall_gpu.json")
+    document = read_recall_baseline(path)
     assert len(document["hardware_baselines"]) > 1
     for model in document["hardware_baselines"]:
         baseline, selected = select_hardware_baseline(document, model)
@@ -54,10 +60,11 @@ def test_committed_baseline_uses_measured_upgrade_calibration() -> None:
 def test_cli_writes_repeat_artifacts_and_step_summary(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    make_repeated_results(tmp_path, monkeypatch)
+    make_repeated_results(tmp_path, monkeypatch, accelerator="NVIDIA L4", native_v2=True)
+    workload, _, _, _ = summarize(tmp_path, 1)
+    install_l4_reference(tmp_path, monkeypatch, workload)
     step_summary = tmp_path / "github-summary.md"
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(step_summary))
-    monkeypatch.delenv("V1_RECALL_BASELINE_FILE", raising=False)
     monkeypatch.delenv("V1_RECALL_PREFILL_TOKEN_BUCKETS", raising=False)
     monkeypatch.setattr(
         sys, "argv", ["compare_recall_baseline", "--result-dir", str(tmp_path), "--repeats", "10"]
@@ -65,6 +72,7 @@ def test_cli_writes_repeat_artifacts_and_step_summary(
     main()
     assert (tmp_path / "b4_baseline_candidate.json").exists()
     repeated = json.loads((tmp_path / "b4_repeat_summary.json").read_text(encoding="utf-8"))
+    assert repeated["baseline_hardware"] == "NVIDIA L4"
     assert repeated["repeat_count"] == 10
     assert len(repeated["runs"]) == 10
     assert "All 10 repeats wall time: 1050 s." in step_summary.read_text(encoding="utf-8")
@@ -73,7 +81,7 @@ def test_cli_writes_repeat_artifacts_and_step_summary(
 def test_cli_confirmed_failure_preserves_reports(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    make_repeated_results(tmp_path, monkeypatch)
+    make_repeated_results(tmp_path, monkeypatch, native_v2=True)
     candidate, result, _, _ = summarize(tmp_path, 10)
     candidate["calibration_sid_recall32"] = {
         task: [run["tasks"][task]["recall@32"] for run in result["runs"]] for task in TASKS
@@ -121,7 +129,7 @@ def _run_summary_cli(root: Path, baseline: Path, repeats: int) -> subprocess.Com
 def test_cli_exit_status_separates_pass_pending_and_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    make_repeated_results(tmp_path, monkeypatch)
+    make_repeated_results(tmp_path, monkeypatch, native_v2=True)
     candidate, result, _, _ = summarize(tmp_path, 3)
     candidate["source_ci"] = {"calibration_repeats": 3}
     candidate["calibration_sid_recall32"] = {
