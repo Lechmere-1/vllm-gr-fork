@@ -181,6 +181,7 @@ def _group_beam_outputs_kernel(
     scratch_stride,
     WRITE_FLAT_INDICES: tl.constexpr,
     BLOCK: tl.constexpr,
+    LOCAL_PARENT_IDS: tl.constexpr = False,
 ):
     request = tl.program_id(0)
     rank = tl.arange(0, BLOCK)
@@ -216,9 +217,10 @@ def _group_beam_outputs_kernel(
 
     output = request * beam_width + rank
     tl.store(out_token_ids + output, token, mask=rank < beam_width)
+    parent_value = grouped_parent if LOCAL_PARENT_IDS else request * beam_width + grouped_parent
     tl.store(
         out_parent_indices + output,
-        tl.where(grouped_valid, request * beam_width + grouped_parent, -1),
+        tl.where(grouped_valid, parent_value, -1),
         mask=rank < beam_width,
     )
     tl.store(out_scores + output, grouped_score, mask=rank < beam_width)
@@ -247,6 +249,7 @@ def _bootstrap_beam_outputs_kernel(
     WRITE_FLAT_INDICES: tl.constexpr,
     BLOCK: tl.constexpr,
     REUSE_ORDERED_CANDIDATES: tl.constexpr = False,
+    LOCAL_PARENT_IDS: tl.constexpr = False,
 ):
     """Expand the first live parent of every request from one beam to W."""
 
@@ -292,9 +295,10 @@ def _bootstrap_beam_outputs_kernel(
     )
     output = request * beam_width + rank
     tl.store(out_token_ids + output, token, mask=rank < beam_width)
+    root_parent = 0 if LOCAL_PARENT_IDS else request * beam_width
     tl.store(
         out_parent_indices + output,
-        tl.where(selected_valid, request * beam_width, -1),
+        tl.where(selected_valid, root_parent, -1),
         mask=rank < beam_width,
     )
     tl.store(out_scores + output, unpack_score(selected), mask=rank < beam_width)
@@ -719,6 +723,7 @@ def bootstrap_beam_outputs_out(
     candidate_width: int,
     compact_input: bool,
     reuse_ordered_candidates: bool = False,
+    local_parent_ids: bool = False,
     num_warps: int = 4,
 ) -> None:
     """Expand the first parent of each request into caller-owned Beam outputs."""
@@ -738,6 +743,7 @@ def bootstrap_beam_outputs_out(
         WRITE_FLAT_INDICES=out_grouped_flat_indices is not None,
         BLOCK=triton.next_power_of_2(max(beam_width, candidate_width)),
         REUSE_ORDERED_CANDIDATES=reuse_ordered_candidates,
+        LOCAL_PARENT_IDS=local_parent_ids,
         num_warps=num_warps,
     )
 

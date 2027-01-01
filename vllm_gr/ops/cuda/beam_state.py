@@ -147,22 +147,28 @@ def _prepare_candidates_kernel(
     row_counts,
     row_errors,
     row_valid_counts,
+    scores_batch_stride,
+    stops_batch_stride,
+    ROWS: tl.constexpr,
+    WIDTH: tl.constexpr,
     CANDIDATE_WIDTH: tl.constexpr,
     BLOCK: tl.constexpr,
     PREFILL: tl.constexpr,
 ):
-    parent = tl.program_id(0)
+    b = tl.program_id(0)
+    parent = tl.program_id(1)
     rank = tl.arange(0, BLOCK)
     lane = rank < CANDIDATE_WIDTH
+    row_idx = b * ROWS + parent
     if PREFILL:
         base = 0.0
         live = True
         step = 0
     else:
-        base = tl.load(beam_scores + parent)
-        live = tl.load(active_mask + parent)
-        step = tl.load(generated)
-    offset = parent * CANDIDATE_WIDTH + rank
+        base = tl.load(beam_scores + b * scores_batch_stride + parent)
+        live = tl.load(active_mask + b * WIDTH + parent)
+        step = tl.load(generated + b)
+    offset = row_idx * CANDIDATE_WIDTH + rank
     valid = lane & live & tl.load(valid_mask + offset, mask=lane, other=False)
     token = tl.load(tokens + offset, mask=valid, other=0)
     local = tl.load(logprobs + offset, mask=valid, other=0.0)
@@ -175,20 +181,21 @@ def _prepare_candidates_kernel(
         | (total != total)
     )
     stop = tl.full((BLOCK,), False, tl.int1)
-    if not tl.load(ignore_stops):
-        for index in range(tl.load(num_stops)):
-            stop = stop | (token == tl.load(stops + index))
-    last = step + 1 >= tl.load(max_tokens)
+    if not tl.load(ignore_stops + b):
+        stops_base = stops + b * stops_batch_stride
+        for index in range(tl.load(num_stops + b)):
+            stop = stop | (token == tl.load(stops_base + index))
+    last = step + 1 >= tl.load(max_tokens + b)
     terminal = valid & (stop | last)
     reason = tl.where(terminal, tl.where(stop, _FINISH_STOP, _FINISH_LENGTH), 0)
-    tl.store(parent_scores + parent, base)
+    tl.store(parent_scores + row_idx, base)
     tl.store(selection_mask + offset, valid & ~terminal, mask=lane)
     tl.store(terminal_ranks + offset, tl.cumsum(terminal.to(tl.int32)) - 1, mask=lane)
     tl.store(finish_reasons + offset, reason, mask=lane)
     tl.store(cumulative_scores + offset, total, mask=lane)
-    tl.store(row_counts + parent, tl.sum(terminal.to(tl.int32)))
-    tl.store(row_errors + parent, tl.sum(bad.to(tl.int32)))
-    tl.store(row_valid_counts + parent, tl.sum(valid.to(tl.int32)))
+    tl.store(row_counts + row_idx, tl.sum(terminal.to(tl.int32)))
+    tl.store(row_errors + row_idx, tl.sum(bad.to(tl.int32)))
+    tl.store(row_valid_counts + row_idx, tl.sum(valid.to(tl.int32)))
 
 
 @triton.jit
@@ -214,17 +221,19 @@ def _validate_step_kernel(
     PREFILL: tl.constexpr,
     FINAL_DECODE: tl.constexpr = False,
 ):
+    b = tl.program_id(0)
     row = tl.arange(0, BLOCK)
-    counts = tl.load(row_counts + row, mask=row < ROWS, other=0)
+    row_base = b * ROWS
+    counts = tl.load(row_counts + row_base + row, mask=row < ROWS, other=0)
     offsets = tl.cumsum(counts) - counts
-    previous = tl.load(completed)
+    previous = tl.load(completed + b)
     next_count = previous + tl.sum(counts)
-    valid_count = tl.sum(tl.load(row_valid_counts + row, mask=row < ROWS, other=0))
-    bad = tl.sum(tl.load(row_errors + row, mask=row < ROWS, other=0)) > 0
-    old_error = tl.load(error)
-    init = tl.load(initialized)
-    done = tl.load(finished)
-    step = tl.load(generated)
+    valid_count = tl.sum(tl.load(row_valid_counts + row_base + row, mask=row < ROWS, other=0))
+    bad = tl.sum(tl.load(row_errors + row_base + row, mask=row < ROWS, other=0)) > 0
+    old_error = tl.load(error + b)
+    init = tl.load(initialized + b)
+    done = tl.load(finished + b)
+    step = tl.load(generated + b)
     code = tl.full((), 0, tl.int32)
     if PREFILL:
         code = tl.where(init, _ERROR_ALREADY_INITIALIZED, code)
@@ -236,22 +245,22 @@ def _validate_step_kernel(
         enabled = (old_error == 0) & ~done
     capacity_bad = next_count > CAPACITY
     if not PREFILL:
-        capacity_bad = capacity_bad | (step < 1) | (step >= tl.load(max_tokens))
-        capacity_bad = capacity_bad | (tl.load(decode_steps) != step - 1)
-        capacity_bad = capacity_bad | (tl.load(decode_steps) >= KV_CAPACITY)
+        capacity_bad = capacity_bad | (step < 1) | (step >= tl.load(max_tokens + b))
+        capacity_bad = capacity_bad | (tl.load(decode_steps + b) != step - 1)
+        capacity_bad = capacity_bad | (tl.load(decode_steps + b) >= KV_CAPACITY)
         if FINAL_DECODE:
             # A host dispatch hint must never discard live device candidates.
-            capacity_bad = capacity_bad | (step + 1 != tl.load(max_tokens))
+            capacity_bad = capacity_bad | (step + 1 != tl.load(max_tokens + b))
     code = tl.where((code == 0) & capacity_bad, _ERROR_CAPACITY, code)
     code = tl.where((code == 0) & bad, _ERROR_INVALID_CANDIDATE, code)
     code = tl.where((code == 0) & (valid_count == 0) & (previous == 0), _ERROR_NO_CANDIDATES, code)
     run = enabled & (code == 0)
-    tl.store(error, code, mask=enabled & (code != 0))
-    tl.store(execute, run)
+    tl.store(error + b, code, mask=enabled & (code != 0))
+    tl.store(execute + b, run)
     # This is a step-entry latch. Commit writes finished only after KV.
-    tl.store(reorder, run & ~PREFILL & (valid_count > tl.sum(counts)))
-    tl.store(next_completed, next_count)
-    tl.store(row_offsets + row, previous + offsets, mask=row < ROWS)
+    tl.store(reorder + b, run & ~PREFILL & (valid_count > tl.sum(counts)))
+    tl.store(next_completed + b, next_count)
+    tl.store(row_offsets + row_base + row, previous + offsets, mask=row < ROWS)
 
 
 @triton.jit
@@ -269,19 +278,26 @@ def _append_completed_kernel(
     completed_lengths,
     completed_reasons,
     completed_ties,
+    ROWS: tl.constexpr,
     WIDTH: tl.constexpr,
+    CAPACITY: tl.constexpr,
     BLOCK: tl.constexpr,
     PREFILL: tl.constexpr,
 ):
-    parent = tl.program_id(0)
+    b = tl.program_id(0)
+    parent = tl.program_id(1)
     rank = tl.arange(0, BLOCK)
-    offset = parent * WIDTH + rank
+    row_idx = b * ROWS + parent
+    offset = row_idx * WIDTH + rank
+    local_offset = parent * WIDTH + rank
     reason = tl.load(finish_reasons + offset, mask=rank < WIDTH, other=0)
-    valid = (rank < WIDTH) & (reason != 0) & tl.load(execute)
-    dest = tl.load(row_offsets + parent) + tl.load(
-        terminal_ranks + offset, mask=rank < WIDTH, other=0
+    valid = (rank < WIDTH) & (reason != 0) & tl.load(execute + b)
+    dest = (
+        b * CAPACITY
+        + tl.load(row_offsets + row_idx)
+        + tl.load(terminal_ranks + offset, mask=rank < WIDTH, other=0)
     )
-    length = 1 if PREFILL else tl.load(generated) + 1
+    length = 1 if PREFILL else tl.load(generated + b) + 1
     token = tl.load(tokens + offset, mask=valid, other=0)
     score = tl.load(cumulative_scores + offset, mask=valid, other=0.0)
     tl.store(completed_tokens + dest, token, mask=valid)
@@ -289,7 +305,7 @@ def _append_completed_kernel(
     tl.store(completed_parents + dest, parent, mask=valid)
     tl.store(completed_lengths + dest, length, mask=valid)
     tl.store(completed_reasons + dest, reason, mask=valid)
-    tl.store(completed_ties + dest, offset, mask=valid)
+    tl.store(completed_ties + dest, local_offset, mask=valid)
 
 
 @triton.jit
@@ -301,28 +317,31 @@ def _stage_sequence_kernel(
     next_sequence,
     generated,
     execute,
+    seq_batch_stride,
     WIDTH: tl.constexpr,
     SEQUENCE_STRIDE: tl.constexpr,
     OUT_STRIDE: tl.constexpr,
     BLOCK: tl.constexpr,
     PREFILL: tl.constexpr,
 ):
-    child = tl.program_id(0)
+    b = tl.program_id(0)
+    child = tl.program_id(1)
     column = tl.arange(0, BLOCK)
-    step = 0 if PREFILL else tl.load(generated)
-    live = tl.load(selected_flat + child) >= 0
-    parent = tl.where(live, tl.load(selected_parents + child), 0)
-    token = tl.load(selected_tokens + child)
+    step = 0 if PREFILL else tl.load(generated + b)
+    sel_idx = b * WIDTH + child
+    live = tl.load(selected_flat + sel_idx) >= 0
+    parent = tl.where(live, tl.load(selected_parents + sel_idx), 0)
+    token = tl.load(selected_tokens + sel_idx)
     old = tl.load(
-        sequence + parent * SEQUENCE_STRIDE + column,
+        sequence + b * seq_batch_stride + parent * SEQUENCE_STRIDE + column,
         mask=live & (column < step) & (column < SEQUENCE_STRIDE),
         other=0,
     )
     value = tl.where(column < step, old, tl.where(live & (column == step), token, 0))
     tl.store(
-        next_sequence + child * OUT_STRIDE + column,
+        next_sequence + sel_idx * OUT_STRIDE + column,
         value,
-        mask=(column < SEQUENCE_STRIDE) & tl.load(execute),
+        mask=(column < SEQUENCE_STRIDE) & tl.load(execute + b),
     )
 
 
@@ -343,6 +362,9 @@ def _commit_beams_kernel(
     history_parents,
     generated,
     execute,
+    seq_batch_stride,
+    scores_batch_stride,
+    history_batch_stride,
     WIDTH: tl.constexpr,
     SEQUENCE_STRIDE: tl.constexpr,
     NEXT_STRIDE: tl.constexpr,
@@ -350,10 +372,12 @@ def _commit_beams_kernel(
     PREFILL: tl.constexpr,
     FINAL_DECODE: tl.constexpr = False,
 ):
-    child = tl.program_id(0)
+    b = tl.program_id(0)
+    child = tl.program_id(1)
     column = tl.arange(0, BLOCK)
-    run = tl.load(execute)
-    step = 0 if PREFILL else tl.load(generated)
+    run = tl.load(execute + b)
+    sel_idx = b * WIDTH + child
+    step = 0 if PREFILL else tl.load(generated + b)
     if FINAL_DECODE:
         # All valid candidates were appended to completed paths. Preserve the
         # empty live-beam state without reading selection scratch from a prior step.
@@ -363,23 +387,74 @@ def _commit_beams_kernel(
         score = -float("inf")
         value = tl.full((BLOCK,), 0, tl.int32)
     else:
-        live = tl.load(selected_flat + child) >= 0
-        parent = tl.where(live, tl.load(selected_parents + child), 0)
-        token = tl.where(live, tl.load(selected_tokens + child), 0)
-        score = tl.where(live, tl.load(selected_scores + child), -float("inf"))
+        live = tl.load(selected_flat + sel_idx) >= 0
+        parent = tl.where(live, tl.load(selected_parents + sel_idx), 0)
+        token = tl.where(live, tl.load(selected_tokens + sel_idx), 0)
+        score = tl.where(live, tl.load(selected_scores + sel_idx), -float("inf"))
         value = tl.load(
-            next_sequence + child * NEXT_STRIDE + column, mask=column < SEQUENCE_STRIDE, other=0
+            next_sequence + sel_idx * NEXT_STRIDE + column, mask=column < SEQUENCE_STRIDE, other=0
         )
     tl.store(
-        sequence + child * SEQUENCE_STRIDE + column, value, mask=run & (column < SEQUENCE_STRIDE)
+        sequence + b * seq_batch_stride + child * SEQUENCE_STRIDE + column,
+        value,
+        mask=run & (column < SEQUENCE_STRIDE),
     )
-    tl.store(scores + child, score, mask=run)
-    tl.store(input_ids + child, token, mask=run)
-    tl.store(parent_ids + child, parent, mask=run)
-    tl.store(active_mask + child, live, mask=run)
-    tl.store(lengths + child, tl.where(live, step + 1, 0), mask=run)
-    tl.store(history_tokens + step * WIDTH + child, token, mask=run)
-    tl.store(history_parents + step * WIDTH + child, parent, mask=run)
+    tl.store(scores + b * scores_batch_stride + child, score, mask=run)
+    tl.store(input_ids + sel_idx, token, mask=run)
+    tl.store(parent_ids + sel_idx, parent, mask=run)
+    tl.store(active_mask + sel_idx, live, mask=run)
+    tl.store(lengths + sel_idx, tl.where(live, step + 1, 0), mask=run)
+    hist_off = b * history_batch_stride + step * WIDTH + child
+    tl.store(history_tokens + hist_off, token, mask=run)
+    tl.store(history_parents + hist_off, parent, mask=run)
+
+
+@triton.jit
+def _commit_prefill_beams_kernel(
+    selected_tokens,
+    selected_parents,
+    selected_scores,
+    selected_flat,
+    sequence,
+    scores,
+    input_ids,
+    parent_ids,
+    active_mask,
+    lengths,
+    history_tokens,
+    history_parents,
+    execute,
+    seq_batch_stride,
+    scores_batch_stride,
+    history_batch_stride,
+    WIDTH: tl.constexpr,
+    SEQUENCE_STRIDE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Fused prefill stage+commit: step=0 needs no parent sequence copy or next_sequence scratch."""
+    b = tl.program_id(0)
+    child = tl.program_id(1)
+    column = tl.arange(0, BLOCK)
+    run = tl.load(execute + b)
+    sel_idx = b * WIDTH + child
+    live = tl.load(selected_flat + sel_idx) >= 0
+    parent = tl.where(live, tl.load(selected_parents + sel_idx), 0)
+    token = tl.where(live, tl.load(selected_tokens + sel_idx), 0)
+    score = tl.where(live, tl.load(selected_scores + sel_idx), -float("inf"))
+    value = tl.where(live & (column == 0), token, 0)
+    tl.store(
+        sequence + b * seq_batch_stride + child * SEQUENCE_STRIDE + column,
+        value,
+        mask=run & (column < SEQUENCE_STRIDE),
+    )
+    tl.store(scores + b * scores_batch_stride + child, score, mask=run)
+    tl.store(input_ids + sel_idx, token, mask=run)
+    tl.store(parent_ids + sel_idx, parent, mask=run)
+    tl.store(active_mask + sel_idx, live, mask=run)
+    tl.store(lengths + sel_idx, tl.where(live, 1, 0), mask=run)
+    hist_off = b * history_batch_stride + child
+    tl.store(history_tokens + hist_off, token, mask=run)
+    tl.store(history_parents + hist_off, parent, mask=run)
 
 
 @triton.jit
@@ -397,17 +472,20 @@ def _commit_step_kernel(
     BLOCK: tl.constexpr,
     PREFILL: tl.constexpr,
 ):
+    b = tl.program_id(0)
     rank = tl.arange(0, BLOCK)
-    count = tl.sum(tl.load(active_mask + rank, mask=rank < WIDTH, other=False).to(tl.int32))
-    run = tl.load(execute)
-    step = 1 if PREFILL else tl.load(generated) + 1
-    decode = 0 if PREFILL else tl.load(decode_steps) + 1
-    tl.store(generated, step, mask=run)
-    tl.store(decode_steps, decode, mask=run)
-    tl.store(num_active, count, mask=run)
-    tl.store(completed, tl.load(next_completed), mask=run)
-    tl.store(initialized, True, mask=run)
-    tl.store(finished, count == 0, mask=run)
+    count = tl.sum(
+        tl.load(active_mask + b * WIDTH + rank, mask=rank < WIDTH, other=False).to(tl.int32)
+    )
+    run = tl.load(execute + b)
+    step = 1 if PREFILL else tl.load(generated + b) + 1
+    decode = 0 if PREFILL else tl.load(decode_steps + b) + 1
+    tl.store(generated + b, step, mask=run)
+    tl.store(decode_steps + b, decode, mask=run)
+    tl.store(num_active + b, count, mask=run)
+    tl.store(completed + b, tl.load(next_completed + b), mask=run)
+    tl.store(initialized + b, True, mask=run)
+    tl.store(finished + b, count == 0, mask=run)
 
 
 @triton.jit

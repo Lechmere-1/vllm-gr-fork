@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -35,6 +36,274 @@ try:
     from torch._C._dynamo.guards import TensorGuards as _TensorGuards
 except ImportError:
     _TensorGuards = None  # type: ignore[assignment,misc]
+
+
+@dataclass(frozen=True, slots=True)
+class _BeamStepViews:
+    """Fixed-address tensor views and static launch metadata for one Beam step."""
+
+    batch_size: int
+    width: int
+    candidate_width: int
+    block: int
+    candidate_block: int
+    seq_extent: int
+    seq_block: int
+    completed_capacity: int
+    kv_capacity: int
+    max_decode_steps: int
+    beam_scores_batch_stride: int
+    stop_batch_stride: int
+    seq_batch_stride: int
+    history_batch_stride: int
+    local_parent_ids: bool
+    state: dict[str, torch.Tensor]
+    scratch: dict[str, torch.Tensor]
+    selected_tokens: torch.Tensor
+    selected_parents: torch.Tensor
+    selected_scores: torch.Tensor
+    selected_flat: torch.Tensor
+    next_sequence: torch.Tensor
+
+
+def _build_batch_scratch_views(
+    scratch: ops.BeamStateScratch,
+    total_rows: int,
+    candidate_width: int,
+) -> dict[str, torch.Tensor]:
+    """Build fixed-address flattened scratch views once for batched steps."""
+    total_candidates = total_rows * candidate_width
+    return {
+        "parent_scores": scratch.parent_scores.view(-1)[:total_rows],
+        "selection_mask": scratch.selection_mask.view(-1)[:total_candidates].view(
+            total_rows, candidate_width
+        ),
+        "terminal_ranks": scratch.terminal_ranks.view(-1)[:total_candidates],
+        "finish_reasons": scratch.finish_reasons.view(-1)[:total_candidates],
+        "cumulative_scores": scratch.cumulative_scores.view(-1)[:total_candidates],
+        "row_counts": scratch.row_counts.view(-1)[:total_rows],
+        "row_errors": scratch.row_errors.view(-1)[:total_rows],
+        "row_valid_counts": scratch.row_valid_counts.view(-1)[:total_rows],
+        "row_offsets": scratch.row_offsets.view(-1)[:total_rows],
+        "execute": scratch.execute,
+        "reorder": scratch.reorder,
+        "next_completed": scratch.next_completed,
+    }
+
+
+def _launch_beam_step(
+    views: _BeamStepViews,
+    token_ids: torch.Tensor,
+    logprobs: torch.Tensor,
+    valid_mask: torch.Tensor,
+    *,
+    rows: int,
+    prefill: bool,
+    final_decode: bool,
+    select_candidates: Callable[
+        [torch.Tensor, torch.Tensor, torch.Tensor, int, bool],
+        tuple[torch.Tensor, torch.Tensor, int],
+    ],
+    reorder_kv: Callable[[], None],
+) -> None:
+    """Shared Beam step launch sequence for single-request and batched paths."""
+    batch_size = views.batch_size
+    width = views.width
+    candidate_width = views.candidate_width
+    s = views.state
+    w = views.scratch
+    ops._prepare_candidates_kernel[(batch_size, rows)](
+        token_ids,
+        logprobs,
+        valid_mask,
+        s["beam_scores"],
+        s["active_mask"],
+        s["num_generated_tokens"],
+        s["max_new_tokens_tensor"],
+        s["stop_token_ids"],
+        s["num_stop_tokens"],
+        s["ignore_stop_tokens"],
+        w["parent_scores"],
+        w["selection_mask"],
+        w["terminal_ranks"],
+        w["finish_reasons"],
+        w["cumulative_scores"],
+        w["row_counts"],
+        w["row_errors"],
+        w["row_valid_counts"],
+        views.beam_scores_batch_stride,
+        views.stop_batch_stride,
+        ROWS=rows,
+        WIDTH=width,
+        CANDIDATE_WIDTH=candidate_width,
+        BLOCK=views.candidate_block,
+        PREFILL=prefill,
+    )
+    ops._validate_step_kernel[(batch_size,)](
+        s["is_initialized"],
+        s["is_finished"],
+        s["error_code"],
+        s["num_generated_tokens"],
+        s["num_decode_steps"],
+        s["max_new_tokens_tensor"],
+        s["num_completed"],
+        w["row_counts"],
+        w["row_errors"],
+        w["row_valid_counts"],
+        w["row_offsets"],
+        w["execute"],
+        w["reorder"],
+        w["next_completed"],
+        ROWS=rows,
+        BLOCK=views.block,
+        CAPACITY=views.completed_capacity,
+        KV_CAPACITY=views.kv_capacity,
+        PREFILL=prefill,
+        FINAL_DECODE=final_decode,
+    )
+    if prefill and candidate_width == width:
+        bootstrap_beam_outputs_out(
+            w["parent_scores"],
+            token_ids,
+            logprobs,
+            w["selection_mask"],
+            views.selected_tokens,
+            views.selected_parents,
+            views.selected_scores,
+            views.selected_flat,
+            batch_size=batch_size,
+            beam_width=width,
+            candidate_width=candidate_width,
+            compact_input=True,
+            reuse_ordered_candidates=True,
+            local_parent_ids=views.local_parent_ids,
+        )
+    elif not final_decode:
+        selected_scores, selected_flat, stride = select_candidates(
+            w["parent_scores"],
+            logprobs,
+            w["selection_mask"],
+            rows,
+            prefill,
+        )
+        _group_beam_outputs_kernel[(batch_size,)](
+            selected_scores,
+            selected_flat,
+            token_ids,
+            views.selected_tokens,
+            views.selected_parents,
+            views.selected_scores,
+            views.selected_flat,
+            width,
+            candidate_width,
+            stride,
+            WRITE_FLAT_INDICES=True,
+            BLOCK=views.block,
+            LOCAL_PARENT_IDS=views.local_parent_ids,
+        )
+    ops._append_completed_kernel[(batch_size, rows)](
+        token_ids,
+        w["terminal_ranks"],
+        w["finish_reasons"],
+        w["cumulative_scores"],
+        w["row_offsets"],
+        s["num_generated_tokens"],
+        w["execute"],
+        s["completed_token_ids"],
+        s["completed_scores"],
+        s["completed_parent_ids"],
+        s["completed_lengths"],
+        s["completed_finish_reasons"],
+        s["completed_tie_break_indices"],
+        # This kernel walks the per-parent candidate columns, so its
+        # stride is the candidate width K, not the beam width W.
+        ROWS=rows,
+        WIDTH=candidate_width,
+        CAPACITY=views.completed_capacity,
+        BLOCK=views.candidate_block,
+        PREFILL=prefill,
+    )
+    if prefill:
+        ops._commit_prefill_beams_kernel[(batch_size, width)](
+            views.selected_tokens,
+            views.selected_parents,
+            views.selected_scores,
+            views.selected_flat,
+            s["sequence"],
+            s["beam_scores"],
+            s["input_ids"],
+            s["parent_ids"],
+            s["active_mask"],
+            s["sequence_lengths"],
+            s["history_token_ids"],
+            s["history_parent_ids"],
+            w["execute"],
+            views.seq_batch_stride,
+            views.beam_scores_batch_stride,
+            views.history_batch_stride,
+            WIDTH=width,
+            SEQUENCE_STRIDE=views.seq_extent,
+            BLOCK=views.seq_block,
+        )
+    else:
+        if not final_decode:
+            ops._stage_sequence_kernel[(batch_size, width)](
+                s["sequence"],
+                views.selected_tokens,
+                views.selected_parents,
+                views.selected_flat,
+                views.next_sequence,
+                s["num_generated_tokens"],
+                w["execute"],
+                views.seq_batch_stride,
+                WIDTH=width,
+                SEQUENCE_STRIDE=views.seq_extent,
+                OUT_STRIDE=views.max_decode_steps,
+                BLOCK=views.seq_block,
+                PREFILL=False,
+            )
+        ops._commit_beams_kernel[(batch_size, width)](
+            views.selected_tokens,
+            views.selected_parents,
+            views.selected_scores,
+            views.selected_flat,
+            views.next_sequence,
+            s["sequence"],
+            s["beam_scores"],
+            s["input_ids"],
+            s["parent_ids"],
+            s["active_mask"],
+            s["sequence_lengths"],
+            s["history_token_ids"],
+            s["history_parent_ids"],
+            s["num_generated_tokens"],
+            w["execute"],
+            views.seq_batch_stride,
+            views.beam_scores_batch_stride,
+            views.history_batch_stride,
+            WIDTH=width,
+            SEQUENCE_STRIDE=views.seq_extent,
+            NEXT_STRIDE=views.max_decode_steps,
+            BLOCK=views.seq_block,
+            PREFILL=False,
+            FINAL_DECODE=final_decode,
+        )
+        if not final_decode:
+            reorder_kv()
+    ops._commit_step_kernel[(batch_size,)](
+        s["active_mask"],
+        s["num_generated_tokens"],
+        s["num_decode_steps"],
+        s["num_active_beams"],
+        s["num_completed"],
+        s["is_initialized"],
+        s["is_finished"],
+        w["next_completed"],
+        w["execute"],
+        WIDTH=width,
+        BLOCK=views.block,
+        PREFILL=prefill,
+    )
 
 
 def _bound_resource_tensors(context: Any, workspace: BeamPostprocessWorkspace) -> tuple[Any, ...]:
@@ -192,6 +461,32 @@ class BeamSearchRunner:
         self._refresh_kv_vec4(first.shape[4], first.shape[2], slot_off, aux_k_addr, aux_v_addr)
         self._session_reset: tuple[Any, ...] | None = None
         self._scratch_owner = scratch
+        candidate_width = workspace.key.top_k
+        seq_extent = state.sequence.shape[2]
+        self._step_views = _BeamStepViews(
+            batch_size=1,
+            width=width,
+            candidate_width=candidate_width,
+            block=triton.next_power_of_2(width),
+            candidate_block=triton.next_power_of_2(candidate_width),
+            seq_extent=seq_extent,
+            seq_block=triton.next_power_of_2(seq_extent),
+            completed_capacity=state.completed_capacity,
+            kv_capacity=self._kv_capacity,
+            max_decode_steps=workspace.max_decode_steps,
+            beam_scores_batch_stride=0,
+            stop_batch_stride=0,
+            seq_batch_stride=0,
+            history_batch_stride=0,
+            local_parent_ids=False,
+            state=self._state,
+            scratch=self._scratch,
+            selected_tokens=self._selected_tokens,
+            selected_parents=self._selected_parents,
+            selected_scores=self._selected_scores,
+            selected_flat=self._selected_flat,
+            next_sequence=self._next_sequence,
+        )
 
     def _refresh_kv_vec4(
         self, head_dim: int, num_heads: int, slot_off: int, aux_k_addr: int, aux_v_addr: int
@@ -510,6 +805,44 @@ class BeamSearchRunner:
         self.session.end_session()
         self._closed = True
 
+    def _select_candidates(
+        self,
+        parent_scores: torch.Tensor,
+        logprobs: torch.Tensor,
+        selection_mask: torch.Tensor,
+        rows: int,
+        prefill: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, int]:
+        width = self._step_views.width
+        candidate_width = self._step_views.candidate_width
+        select_inputs = (parent_scores, logprobs, selection_mask)
+        radix_scratch = self.workspace.radix_scratch
+        if not prefill and radix_scratch is not None:
+            graph = self.workspace.radix_graphs.get(self.workspace_index)
+            selected = (
+                graph.replay(*select_inputs, selection_width=width) if graph is not None else None
+            )
+            if selected is not None:
+                return selected
+            return beam_radix_topk_out(
+                *select_inputs,
+                1,
+                rows,
+                candidate_width,
+                width,
+                radix_scratch,
+                mask_invalid_indices=True,
+            )
+        return _hierarchical_topk_out(
+            *select_inputs,
+            1,
+            rows,
+            candidate_width,
+            width,
+            self.workspace.selection_scratch,
+            mask_invalid_indices=True,
+        )
+
     def _advance(
         self,
         token_ids: torch.Tensor,
@@ -518,221 +851,52 @@ class BeamSearchRunner:
         *,
         prefill: bool,
         final_decode: bool = False,
+        _check_owner: bool = True,
+        _validate_inputs: bool = True,
     ) -> None:
-        if self._closed:
-            raise RuntimeError("Beam runner's session has been released")
-        for owner in (
-            getattr(self.session.context, "_gr_execution_owner", None),
-            self.workspace.execution_owner,
-        ):
-            owner_beam = getattr(owner, "beam", None)
-            if (
-                owner is not None
-                and owner_beam is not self
-                and self not in getattr(owner_beam, "runners", ())
+        if _check_owner:
+            if self._closed:
+                raise RuntimeError("Beam runner's session has been released")
+            for owner in (
+                getattr(self.session.context, "_gr_execution_owner", None),
+                self.workspace.execution_owner,
             ):
-                raise RuntimeError("another runner owns the shared Beam execution scratch")
-        width = self.state.beam_width
+                owner_beam = getattr(owner, "beam", None)
+                if (
+                    owner is not None
+                    and owner_beam is not self
+                    and self not in getattr(owner_beam, "runners", ())
+                ):
+                    raise RuntimeError("another runner owns the shared Beam execution scratch")
+        views = self._step_views
         # Candidate geometry is (rows, K): K is the workspace's column extent.
-        candidate_width = self.workspace.key.top_k
-        rows = 1 if prefill else width
-        for name, tensor, dtype in (
-            ("token_ids", token_ids, torch.int32),
-            ("logprobs", logprobs, torch.float32),
-            ("valid_mask", valid_mask, torch.bool),
-        ):
-            if (
-                tensor.shape != (rows, candidate_width)
-                or tensor.dtype != dtype
-                or tensor.device != self.state.device
-                or not tensor.is_contiguous()
+        rows = 1 if prefill else views.width
+        if _validate_inputs:
+            candidate_width = views.candidate_width
+            for name, tensor, dtype in (
+                ("token_ids", token_ids, torch.int32),
+                ("logprobs", logprobs, torch.float32),
+                ("valid_mask", valid_mask, torch.bool),
             ):
-                raise ValueError(
-                    f"{name} must be contiguous CUDA {dtype} [{rows}, {candidate_width}]"
-                )
-        s, w = self._state, self._scratch
-        block = triton.next_power_of_2(width)
-        candidate_block = triton.next_power_of_2(candidate_width)
-        ops._prepare_candidates_kernel[(rows,)](
+                if (
+                    tensor.shape != (rows, candidate_width)
+                    or tensor.dtype != dtype
+                    or tensor.device != self.state.device
+                    or not tensor.is_contiguous()
+                ):
+                    raise ValueError(
+                        f"{name} must be contiguous CUDA {dtype} [{rows}, {candidate_width}]"
+                    )
+        _launch_beam_step(
+            views,
             token_ids,
             logprobs,
             valid_mask,
-            s["beam_scores"],
-            s["active_mask"],
-            s["num_generated_tokens"],
-            s["max_new_tokens_tensor"],
-            s["stop_token_ids"],
-            s["num_stop_tokens"],
-            s["ignore_stop_tokens"],
-            w["parent_scores"],
-            w["selection_mask"],
-            w["terminal_ranks"],
-            w["finish_reasons"],
-            w["cumulative_scores"],
-            w["row_counts"],
-            w["row_errors"],
-            w["row_valid_counts"],
-            CANDIDATE_WIDTH=candidate_width,
-            BLOCK=candidate_block,
-            PREFILL=prefill,
-        )
-        ops._validate_step_kernel[(1,)](
-            s["is_initialized"],
-            s["is_finished"],
-            s["error_code"],
-            s["num_generated_tokens"],
-            s["num_decode_steps"],
-            s["max_new_tokens_tensor"],
-            s["num_completed"],
-            w["row_counts"],
-            w["row_errors"],
-            w["row_valid_counts"],
-            w["row_offsets"],
-            w["execute"],
-            w["reorder"],
-            w["next_completed"],
-            ROWS=rows,
-            BLOCK=block,
-            CAPACITY=self.state.completed_capacity,
-            KV_CAPACITY=self._kv_capacity,
-            PREFILL=prefill,
-            FINAL_DECODE=final_decode,
-        )
-        if prefill and candidate_width == width:
-            bootstrap_beam_outputs_out(
-                w["parent_scores"],
-                token_ids,
-                logprobs,
-                w["selection_mask"],
-                self._selected_tokens,
-                self._selected_parents,
-                self._selected_scores,
-                self._selected_flat,
-                batch_size=1,
-                beam_width=width,
-                candidate_width=candidate_width,
-                compact_input=True,
-                reuse_ordered_candidates=True,
-            )
-        elif not final_decode:
-            select_inputs = (w["parent_scores"], logprobs, w["selection_mask"])
-            radix_scratch = self.workspace.radix_scratch
-            if not prefill and radix_scratch is not None:
-                graph = self.workspace.radix_graphs.get(self.workspace_index)
-                selected = (
-                    graph.replay(*select_inputs, selection_width=width)
-                    if graph is not None
-                    else None
-                )
-                if selected is None:
-                    selected = beam_radix_topk_out(
-                        *select_inputs,
-                        1,
-                        rows,
-                        candidate_width,
-                        width,
-                        radix_scratch,
-                        mask_invalid_indices=True,
-                    )
-            else:
-                selected = _hierarchical_topk_out(
-                    *select_inputs,
-                    1,
-                    rows,
-                    candidate_width,
-                    width,
-                    self.workspace.selection_scratch,
-                    mask_invalid_indices=True,
-                )
-            selected_scores, selected_flat, stride = selected
-            _group_beam_outputs_kernel[(1,)](
-                selected_scores,
-                selected_flat,
-                token_ids,
-                self._selected_tokens,
-                self._selected_parents,
-                self._selected_scores,
-                self._selected_flat,
-                width,
-                candidate_width,
-                stride,
-                WRITE_FLAT_INDICES=True,
-                BLOCK=block,
-            )
-        ops._append_completed_kernel[(rows,)](
-            token_ids,
-            w["terminal_ranks"],
-            w["finish_reasons"],
-            w["cumulative_scores"],
-            w["row_offsets"],
-            s["num_generated_tokens"],
-            w["execute"],
-            s["completed_token_ids"],
-            s["completed_scores"],
-            s["completed_parent_ids"],
-            s["completed_lengths"],
-            s["completed_finish_reasons"],
-            s["completed_tie_break_indices"],
-            # This kernel walks the per-parent candidate columns, so its
-            # stride is the candidate width K, not the beam width W.
-            WIDTH=candidate_width,
-            BLOCK=candidate_block,
-            PREFILL=prefill,
-        )
-        extent = self.state.sequence.shape[2]
-        if not final_decode:
-            ops._stage_sequence_kernel[(width,)](
-                s["sequence"],
-                self._selected_tokens,
-                self._selected_parents,
-                self._selected_flat,
-                self._next_sequence,
-                s["num_generated_tokens"],
-                w["execute"],
-                WIDTH=width,
-                SEQUENCE_STRIDE=extent,
-                OUT_STRIDE=self.workspace.max_decode_steps,
-                BLOCK=triton.next_power_of_2(extent),
-                PREFILL=prefill,
-            )
-        ops._commit_beams_kernel[(width,)](
-            self._selected_tokens,
-            self._selected_parents,
-            self._selected_scores,
-            self._selected_flat,
-            self._next_sequence,
-            s["sequence"],
-            s["beam_scores"],
-            s["input_ids"],
-            s["parent_ids"],
-            s["active_mask"],
-            s["sequence_lengths"],
-            s["history_token_ids"],
-            s["history_parent_ids"],
-            s["num_generated_tokens"],
-            w["execute"],
-            WIDTH=width,
-            SEQUENCE_STRIDE=extent,
-            NEXT_STRIDE=self.workspace.max_decode_steps,
-            BLOCK=triton.next_power_of_2(extent),
-            PREFILL=prefill,
-            FINAL_DECODE=final_decode,
-        )
-        if not prefill and not final_decode:
-            self._reorder_kv()
-        ops._commit_step_kernel[(1,)](
-            s["active_mask"],
-            s["num_generated_tokens"],
-            s["num_decode_steps"],
-            s["num_active_beams"],
-            s["num_completed"],
-            s["is_initialized"],
-            s["is_finished"],
-            w["next_completed"],
-            w["execute"],
-            WIDTH=width,
-            BLOCK=block,
-            PREFILL=prefill,
+            rows=rows,
+            prefill=prefill,
+            final_decode=final_decode,
+            select_candidates=self._select_candidates,
+            reorder_kv=self._reorder_kv,
         )
 
 
@@ -795,6 +959,86 @@ class BeamBatchSearchRunner:
         self.state_index = 0
         self.workspace_index = 0
         self._batch_session_reset: tuple[Any, ...] | None = None
+        self._state = {
+            name: value
+            for name, value in vars(self.state).items()
+            if isinstance(value, torch.Tensor)
+        }
+        batch_size = len(runners)
+        self._prefill_step_views: _BeamStepViews | None = None
+        self._decode_step_views: _BeamStepViews | None = None
+        if batch_size > 1:
+            scratch = self.workspace.state_scratch
+            assert scratch is not None
+            width = self.state.beam_width
+            candidate_width = self.workspace.key.top_k
+            seq_extent = self.state.sequence.shape[2]
+            common = dict(
+                batch_size=batch_size,
+                width=width,
+                candidate_width=candidate_width,
+                block=triton.next_power_of_2(width),
+                candidate_block=triton.next_power_of_2(candidate_width),
+                seq_extent=seq_extent,
+                seq_block=triton.next_power_of_2(seq_extent),
+                completed_capacity=self.state.completed_capacity,
+                kv_capacity=first._kv_capacity,
+                max_decode_steps=self.workspace.max_decode_steps,
+                beam_scores_batch_stride=self.state.beam_scores.stride(0),
+                stop_batch_stride=self.state.stop_token_ids.stride(0),
+                seq_batch_stride=self.state.sequence.stride(0),
+                history_batch_stride=self.state.history_token_ids.stride(0),
+                local_parent_ids=True,
+                state=self._state,
+                selected_tokens=self.workspace.selected_token_ids,
+                selected_parents=self.workspace.selected_parent_ids,
+                selected_scores=self.workspace.selected_scores,
+                selected_flat=self.workspace.selected_flat_indices,
+                next_sequence=self.workspace.next_sequence,
+            )
+            self._prefill_step_views = _BeamStepViews(
+                scratch=_build_batch_scratch_views(scratch, batch_size, candidate_width),
+                **common,
+            )
+            self._decode_step_views = _BeamStepViews(
+                scratch=_build_batch_scratch_views(scratch, batch_size * width, candidate_width),
+                **common,
+            )
+
+    def _assert_execution_owner(self) -> None:
+        if any(runner._closed for runner in self.runners):
+            raise RuntimeError("Beam runner's session has been released")
+        first = self.runners[0]
+        for owner in (
+            getattr(first.session.context, "_gr_execution_owner", None),
+            self.workspace.execution_owner,
+        ):
+            if owner is not None and getattr(owner, "beam", None) is not self:
+                raise RuntimeError("another runner owns the shared Beam execution scratch")
+
+    def _select_candidates_batched(
+        self,
+        parent_scores: torch.Tensor,
+        logprobs: torch.Tensor,
+        selection_mask: torch.Tensor,
+        rows: int,
+        prefill: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, int]:
+        return _hierarchical_topk_out(
+            parent_scores,
+            logprobs,
+            selection_mask,
+            len(self.runners),
+            rows,
+            self.workspace.key.top_k,
+            self.state.beam_width,
+            self.workspace.selection_scratch,
+            mask_invalid_indices=True,
+        )
+
+    def _reorder_all_kv(self) -> None:
+        for runner in self.runners:
+            runner._reorder_kv()
 
     @property
     def session(self) -> BeamSearchSession:
@@ -864,6 +1108,37 @@ class BeamBatchSearchRunner:
             tensors, sizes, starts, negative_infinity, BLOCK=256, num_warps=4
         )
 
+    def _advance_batched(
+        self,
+        candidates: BeamCandidateBatch,
+        *,
+        prefill: bool,
+        final_decode: bool = False,
+        _check_owner: bool = True,
+    ) -> None:
+        if _check_owner:
+            self._assert_execution_owner()
+        views = self._prefill_step_views if prefill else self._decode_step_views
+        assert views is not None
+        rows = 1 if prefill else views.width
+        total_rows = views.batch_size * rows
+        if candidates.token_ids.shape[0] != total_rows:
+            raise ValueError(
+                f"token_ids must have {total_rows} rows (batch_size * {rows}), "
+                f"got {candidates.token_ids.shape[0]}"
+            )
+        _launch_beam_step(
+            views,
+            candidates.token_ids,
+            candidates.logprobs,
+            candidates.valid_mask,
+            rows=rows,
+            prefill=prefill,
+            final_decode=final_decode,
+            select_candidates=self._select_candidates_batched,
+            reorder_kv=self._reorder_all_kv,
+        )
+
     def initialize_from_prefill(self, candidates: BeamCandidateBatch) -> None:
         candidates.validate(
             prefill=True,
@@ -871,12 +1146,29 @@ class BeamBatchSearchRunner:
             candidate_width=self.workspace.key.top_k,
         )
         self.assert_layout(candidates.layout)
+        self._assert_execution_owner()
+        if len(self.runners) == 1:
+            self.runners[0]._advance(
+                candidates.token_ids,
+                candidates.logprobs,
+                candidates.valid_mask,
+                prefill=True,
+                _check_owner=False,
+                _validate_inputs=False,
+            )
+            return
+        if self.workspace.key.top_k == self.state.beam_width:
+            self._advance_batched(candidates, prefill=True, _check_owner=False)
+            return
         for index, runner in enumerate(self.runners):
             row = slice(index, index + 1)
-            runner.initialize_from_prefill(
+            runner._advance(
                 candidates.token_ids[row],
                 candidates.logprobs[row],
                 candidates.valid_mask[row],
+                prefill=True,
+                _check_owner=False,
+                _validate_inputs=False,
             )
 
     def advance(self, candidates: BeamCandidateBatch) -> None:
@@ -886,15 +1178,47 @@ class BeamBatchSearchRunner:
             candidate_width=self.workspace.key.top_k,
         )
         self.assert_layout(candidates.layout)
+        self._assert_execution_owner()
         width = self.state.beam_width
+        expected_rows = len(self.runners) * width
+        if candidates.token_ids.shape[0] != expected_rows:
+            raise ValueError(
+                f"token_ids must have {expected_rows} rows (batch_size * beam_width), "
+                f"got {candidates.token_ids.shape[0]}"
+            )
         final_decode = candidates.layout.stage_index + 1 == self.state.max_new_tokens
+        if len(self.runners) == 1:
+            self.runners[0]._advance(
+                candidates.token_ids,
+                candidates.logprobs,
+                candidates.valid_mask,
+                prefill=False,
+                final_decode=final_decode,
+                _check_owner=False,
+                _validate_inputs=False,
+            )
+            return
+        # Opt-in radix selection uses per-runner batch_size=1 scratch and graphs;
+        # keep the per-runner path when radix_scratch is active (unless final_decode
+        # skips selection altogether).
+        if final_decode or self.workspace.radix_scratch is None:
+            self._advance_batched(
+                candidates,
+                prefill=False,
+                final_decode=final_decode,
+                _check_owner=False,
+            )
+            return
         for index, runner in enumerate(self.runners):
             rows = slice(index * width, (index + 1) * width)
-            runner.advance(
+            runner._advance(
                 candidates.token_ids[rows],
                 candidates.logprobs[rows],
                 candidates.valid_mask[rows],
+                prefill=False,
                 final_decode=final_decode,
+                _check_owner=False,
+                _validate_inputs=False,
             )
 
     def end_session(self, consumer_done: torch.Event | None = None) -> None:
