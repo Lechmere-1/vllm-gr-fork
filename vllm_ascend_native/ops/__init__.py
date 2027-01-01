@@ -2,6 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """Ascend device operators and their native adapters."""
 
+from contextvars import ContextVar
+
+# Only the thread capturing a qualifying TND Prefill graph opts in.
+use_offline_prefill = ContextVar("ascend_offline_prefill", default=False)
+
 
 def register_ir_ops() -> str:
     # Importing layers installs both IR providers and native OOT layers.

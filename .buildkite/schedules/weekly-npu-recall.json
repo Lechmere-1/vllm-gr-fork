@@ -1,0 +1,10 @@
+{
+  "label": "Weekly OneRec full Recall@32 (L5 NPU)",
+  "cronline": "30 23 * * 6 Asia/Shanghai",
+  "branch": "main",
+  "commit": "HEAD",
+  "env": {
+    "WEEKLY_NPU_RECALL": "1"
+  },
+  "enabled": true
+}

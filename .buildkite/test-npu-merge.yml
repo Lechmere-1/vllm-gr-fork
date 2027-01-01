@@ -8,3 +8,21 @@ steps:
     timeout_in_minutes: 90
     mirror_hardwares: a2b3_npu_1
     command: bash tools/ci/run_native_npu_tests.sh merge
+
+  - label: "NPU Decode benchmark (L3 - ad, product)"
+    key: l3-npu-decode-benchmark
+    depends_on: upload-npu-merge-pipeline
+    timeout_in_minutes: 90
+    mirror_hardwares: a2b3_npu_1
+    env:
+      VLLM_GR_TARGET_DEVICE: npu
+      VLLM_PLUGINS: vllm_gr,vllm_gr_ascend
+      V1_RECALL_OUTPUT_DIR: v1_recall_results_npu
+    command: >-
+      python -m pytest --run-slow --strict-test-levels -sv -m 'l3 and npu_test'
+      tests/e2e/test_beam_search_recall_npu.py
+    artifact_paths:
+      - "v1_recall_results_npu/**/*.json"
+      - "v1_recall_results_npu/**/*.log"
+      - "v1_recall_results_npu/**/*.txt"
+      - "v1_recall_results_npu/**/*.md"

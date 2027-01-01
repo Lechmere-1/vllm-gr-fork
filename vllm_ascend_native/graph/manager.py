@@ -14,6 +14,7 @@ import torch
 
 from ..attention.metadata import AscendAttentionMetadata, BeamDecodeMetadata
 from ..beam.state import PackedSuffixKV
+from ..ops import use_offline_prefill
 from . import _cleanup_on_graph_error
 from .decode import DecodeGraph, DecodeGraphMixin, PiecewiseDecode
 from .prefill import PrefillGraph, PrefillGraphMixin, parse_bsnd_specs
@@ -311,7 +312,7 @@ class AscendGraphManager(PrefillGraphMixin, DecodeGraphMixin):
 
     def startup_plan_factors(self) -> dict[str, object]:
         """Include the resolved graph shapes used by the memory probe."""
-        return {
+        factors: dict[str, object] = {
             "decode_shapes": self.decode_shapes,
             "piecewise_shape": self.piecewise_shape,
             "bsnd_specs": self.bsnd_specs,
@@ -327,6 +328,11 @@ class AscendGraphManager(PrefillGraphMixin, DecodeGraphMixin):
             **({"terminal_prefill": "a2_tnd_v1"} if self.terminal_layer is not None else {}),
             "options": self.options,
         }
+        # The grouped projection may reserve a different graph workspace.
+        if getattr(self.runner, "offline_prefill", False):
+            factors["offline_prefill"] = "a2_tnd_v2"
+            factors["offline_gmm"] = getattr(self.runner, "offline_gmm", False)
+        return factors
 
     def _has_graph_resources(self) -> bool:
         return (
@@ -534,10 +540,18 @@ class AscendGraphManager(PrefillGraphMixin, DecodeGraphMixin):
             # for BNSD which must preserve the eager fallback's model path.
             compiled = not (isinstance(entry, PrefillGraph) and entry.layout == "BNSD")
             rows = entry.final_rows if isinstance(entry, PrefillGraph) else None
-            with rows.capture() if rows is not None else nullcontext():
-                return self.runner._forward_hidden(
-                    entry.ids, entry.positions, metadata, use_compiled=compiled
-                )
+            token = use_offline_prefill.set(
+                isinstance(entry, PrefillGraph)
+                and entry.layout == "TND"
+                and getattr(self.runner, "offline_prefill", False)
+            )
+            try:
+                with rows.capture() if rows is not None else nullcontext():
+                    return self.runner._forward_hidden(
+                        entry.ids, entry.positions, metadata, use_compiled=compiled
+                    )
+            finally:
+                use_offline_prefill.reset(token)
 
         serving = torch.npu.current_stream()
         self.capture_stream.wait_stream(serving)

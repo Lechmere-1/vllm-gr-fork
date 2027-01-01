@@ -37,3 +37,21 @@ steps:
       -m 'l4 and npu_test' tests/e2e/test_npu_offline_benchmark.py
     artifact_paths:
       - generated_data/benchmark_e2e/**/vllm-gr-npu-e2e.json
+
+  - label: "NPU Decode benchmark (L4 - label_cond, interactive)"
+    key: npu-decode-benchmark
+    depends_on: upload-npu-nightly-pipeline
+    timeout_in_minutes: 90
+    mirror_hardwares: a2b3_npu_1
+    env:
+      VLLM_GR_TARGET_DEVICE: npu
+      VLLM_PLUGINS: vllm_gr,vllm_gr_ascend
+      V1_RECALL_OUTPUT_DIR: v1_recall_results_npu
+    command: >-
+      python -m pytest --run-slow --strict-test-levels -sv -m 'l4 and npu_test'
+      tests/e2e/test_beam_search_recall_npu.py
+    artifact_paths:
+      - "v1_recall_results_npu/**/*.json"
+      - "v1_recall_results_npu/**/*.log"
+      - "v1_recall_results_npu/**/*.txt"
+      - "v1_recall_results_npu/**/*.md"

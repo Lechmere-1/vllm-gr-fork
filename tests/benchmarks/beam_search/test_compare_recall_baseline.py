@@ -10,12 +10,66 @@ from pathlib import Path
 
 import pytest
 
-from benchmarks.beam_search.compare_recall_baseline import TASKS, summarize
+from benchmarks.beam_search.compare_recall_baseline import (
+    GPU_RECALL_BASELINE,
+    RECALL_SAMPLE_IDS,
+    TASKS,
+    read_recall_baseline,
+    summarize,
+)
 from tests.benchmarks.beam_search.beam_recall import (
     make_repeated_results,
     set_sid_recall,
 )
 from tests.helpers.paths import REPO_ROOT
+
+
+@pytest.mark.cpu_test  # type: ignore[misc]
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("field", ["tasks", "hardware_baselines"])  # type: ignore[misc]
+@pytest.mark.parametrize("value", [None, []])  # type: ignore[misc]
+def test_shared_recall_requires_objects(tmp_path: Path, field: str, value: object) -> None:
+    document = json.loads(GPU_RECALL_BASELINE.read_text(encoding="utf-8"))
+    document[field] = value
+    (tmp_path / RECALL_SAMPLE_IDS.name).write_bytes(RECALL_SAMPLE_IDS.read_bytes())
+    reference = tmp_path / "reference.json"
+    reference.write_text(json.dumps(document), encoding="utf-8")
+    with pytest.raises(ValueError, match=field) as error:
+        read_recall_baseline(reference)
+    assert str(reference) in str(error.value)
+
+
+@pytest.mark.cpu_test  # type: ignore[misc]
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "invalid",
+    ["missing", "task", "count", "duplicate", "negative", "boolean", "override", "profile"],
+)
+def test_invalid_shared_recall_samples(tmp_path: Path, invalid: str) -> None:
+    document = json.loads(GPU_RECALL_BASELINE.read_text(encoding="utf-8"))
+    samples = json.loads(RECALL_SAMPLE_IDS.read_text(encoding="utf-8"))
+    task = samples["video"]
+    if invalid == "task":
+        del samples["ad"]
+    elif invalid == "count":
+        task.pop()
+    elif invalid == "duplicate":
+        task[0] = task[1]
+    elif invalid == "negative":
+        task[0] = -1
+    elif invalid == "boolean":
+        task[0] = True
+    elif invalid == "override":
+        document["hardware_baselines"]["NVIDIA L4"]["tasks"]["video"]["sample_ids"] = task
+    elif invalid == "profile":
+        del document["tasks"]["video"]
+        del document["hardware_baselines"]["NVIDIA L4"]["tasks"]["video"]
+    if invalid != "missing":
+        (tmp_path / RECALL_SAMPLE_IDS.name).write_text(json.dumps(samples), encoding="utf-8")
+    reference = tmp_path / "reference.json"
+    reference.write_text(json.dumps(document), encoding="utf-8")
+    with pytest.raises(ValueError, match="Missing baseline|sample IDs"):
+        read_recall_baseline(reference)
 
 
 def test_ten_repeats_report_variation_and_confirm_task_specific_regression(
@@ -155,7 +209,9 @@ def test_recall_checks_explicit_bucket_grid_against_calibrated_inputs(
     path = tmp_path / "baseline.json"
     path.write_text(json.dumps(baseline), encoding="utf-8")
 
-    with pytest.raises(ValueError, match="invalid B=4 1000-sample Recall baseline"):
+    with pytest.raises(
+        ValueError, match="CUDA Prefill grid mismatch.*V1_RECALL_PREFILL_TOKEN_BUCKETS"
+    ):
         summarize(tmp_path, 1, path)
     assert summarize(tmp_path, 1, path, prefill_bucket_grid=grid)[3] == []
 

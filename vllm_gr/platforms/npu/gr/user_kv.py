@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from vllm_ascend_native.graph.user_kv import supports_repeat_source
+from vllm_gr.v1.core.user_kv_cache import UserKVPrefillUnavailable
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -36,7 +37,7 @@ class AscendUserKVGraphPolicy:
 
     def validate_prefill(self, query_tokens: int, kv_tokens: int) -> None:
         if self.prefill_bounds.get(query_tokens, 0) < kv_tokens:
-            raise ValueError(
+            raise UserKVPrefillUnavailable(
                 f"user_kv requires an exact TND Prefill capture for Q={query_tokens}, KV={kv_tokens}"
             )
 

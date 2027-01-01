@@ -536,6 +536,91 @@ def test_async_h2d_skipped_upload_failed_prepare_and_stage_control_ops():
 
 
 @pytest.mark.l2
+@pytest.mark.gpu_test
+def test_bind_reuses_one_kernel_across_decode_steps(monkeypatch: pytest.MonkeyPatch) -> None:
+    from functools import partial
+
+    from triton.runtime import JITFunction
+
+    from vllm_gr.ops.cuda import gr_stage_ops
+
+    # Isolate the cache but inherit the policy so removing either exemption fails this test.
+    production = gr_stage_ops._bind_device_inputs_kernel
+    fresh = JITFunction(
+        production.fn,
+        do_not_specialize=[p.name for p in production.params if p.do_not_specialize],
+    )
+    monkeypatch.setattr(gr_stage_ops, "_bind_device_inputs_kernel", fresh)
+    kernel_cache = fresh.device_caches[torch.accelerator.current_device_index()][0]
+    assert not kernel_cache
+
+    with torch.device("cuda"):
+        count = torch.empty(1, dtype=torch.int32)
+        actual_step = torch.empty_like(count)
+        error = torch.zeros_like(count)
+        decode_step = torch.empty_like(count)
+        prefixes = torch.empty((2, 2), dtype=torch.int32)
+        bind = partial(
+            gr_stage_ops.bind_device_inputs_cuda,
+            initialized=torch.ones(1, dtype=torch.bool),
+            finished=torch.zeros(1, dtype=torch.bool),
+            error=error,
+            count=count,
+            actual_step=actual_step,
+            active_view=torch.ones((1, 2), dtype=torch.bool),
+            in_ids_view=torch.tensor([[11, 21]], dtype=torch.int32),
+            seq_view=torch.tensor([[[11, 12], [21, 22]]], dtype=torch.int32),
+            device_positions=torch.tensor([7, 7], dtype=torch.int32),
+            execution_mask=torch.empty(2, dtype=torch.bool),
+            input_ids=torch.empty(2, dtype=torch.int32),
+            positions=torch.empty(2, dtype=torch.int32),
+            decode_step_buf=decode_step,
+            prefixes=prefixes,
+            suffix_lens=torch.empty(2, dtype=torch.int32),
+            suffix_cu=torch.empty(3, dtype=torch.int32),
+            error_code=ERROR_DISPATCH_STATE,
+        )
+
+    for step, columns, expected in (
+        (0, 1, [[11, -1], [21, -1]]),
+        (1, 2, [[11, 12], [21, 22]]),
+    ):
+        count.fill_(step + 1)
+        actual_step.fill_(step)
+        assert bind(step=step, columns=columns)
+        assert error.item() == 0
+        assert decode_step.item() == step
+        assert prefixes.tolist() == expected
+        assert len(kernel_cache) == 1, f"Decode step {step} created another Bind specialization"
+
+
+@pytest.mark.l2
+@pytest.mark.gpu_test
+def test_control_slots_keep_aligned_addresses_and_three_word_payloads():
+    from vllm_gr.ops.cuda.gr_stage_ops import (
+        snapshot_admit_control_cuda,
+        write_stage_control_cuda,
+    )
+
+    owner = runtime()
+    assert owner.device_control.shape == owner.host_control.shape == (2, 1, 3)
+    counts = torch.tensor([1, 2], dtype=torch.int32, device="cuda")
+    finished = torch.zeros_like(counts, dtype=torch.bool)
+    errors = torch.zeros_like(counts)
+    for slot in range(2):
+        row = owner.device_control[slot, 0]
+        assert row.is_contiguous() and row.data_ptr() % 16 == 0
+        assert snapshot_admit_control_cuda(counts, row, 2)
+        counts.add_(slot + 1)
+        assert write_stage_control_cuda(counts, finished, errors, row, 2)
+    # Both D2H copies read the original three fields after writing both slots.
+    for slot in range(2):
+        owner.host_control[slot].copy_(owner.device_control[slot], non_blocking=True)
+    torch.accelerator.synchronize()
+    assert owner.host_control.tolist() == [[[1, 0, 0]], [[2, 0, 0]]]
+
+
+@pytest.mark.l2
 def test_end_session_rejects_active_cuda_graph_capture():
     owner = runtime()
     batch_runner = owner.beam

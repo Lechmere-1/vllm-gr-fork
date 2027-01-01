@@ -72,6 +72,12 @@ def test_runtime_paths(uploader: dict[str, Any], path: bytes, expected: set[str]
     ("diff", "expected"),
     [
         (b"M\0tests/test_other.py\0", set()),
+        (b"M\0docker/Dockerfile.ci\0", set()),
+        (b"M\0docker/Dockerfile.npu.ci\0", set()),
+        (b"M\0requirements/common.txt\0", set()),
+        (b"M\0tests/baseline/beam_v1_recall_gpu.json\0", set()),
+        (b"M\0vllm_gr/config/default_config.yaml\0", {CUDA, NPU}),
+        (b"M\0vllm_gr/constraints/table.py\0", {CUDA, NPU}),
         (b"D\0vllm_gr/ops/cuda/a.py\0A\0docs/a.md\0", {CUDA}),
         (b"M\0vllm_gr/platforms/npu/a.py\0M\0vllm_gr/platforms/npu/b.py\0", {NPU}),
         (b"D\0vllm_gr/ops/cuda/a.py\0A\0vllm_ascend_native/ops/a.py\0", {CUDA, NPU}),

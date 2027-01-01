@@ -16,14 +16,23 @@ from uuid import UUID
 
 import pytest
 
-from benchmarks.beam_search.compare_recall_baseline import TASKS, summarize
+from benchmarks.beam_search.compare_recall_baseline import (
+    RECALL_SAMPLE_IDS,
+    TASKS,
+    main,
+    read_recall_baseline,
+    summarize,
+)
 from benchmarks.beam_search.measure_onerec_recall import recall_gr_config
 from tests.benchmarks.beam_search.beam_recall import (
+    check_profile_only_replay,
+    install_l4_reference,
     make_repeated_results,
     set_sid_recall,
 )
 from tests.e2e import beam_recall_gate as benchmark
 from tests.e2e import test_beam_search_recall_gpu as cuda
+from tests.helpers.baseline import select_hardware_baseline
 from tests.helpers.paths import REPO_ROOT
 from tests.helpers.result import write_json
 from tools.ci import cuda_devices
@@ -31,6 +40,139 @@ from vllm_gr.config import gr_config_from_mapping
 from vllm_gr.v1.attention.backends import beam_prefix_policy as policy
 
 pytestmark = [pytest.mark.l1, pytest.mark.cpu_test]
+
+
+def _record_cuda_tier(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Path, list[list[str]]]:
+    source = tmp_path / "source"
+    source.mkdir()
+    make_repeated_results(source, monkeypatch, accelerator="NVIDIA L4", native_v2=True)
+    reference, _, _, _ = summarize(source, 1)
+    install_l4_reference(tmp_path, monkeypatch, reference)
+    monkeypatch.delenv("VLLM_GR_TEST_MODEL", raising=False)
+    monkeypatch.setenv("V1_RECALL_OUTPUT_DIR", str(tmp_path / "results"))
+    monkeypatch.setenv("BUILDKITE", "true")
+    monkeypatch.setenv("V1_RECALL_PARALLEL_GROUPS", "1")
+    monkeypatch.delenv("V1_RECALL_PREFILL_TOKEN_BUCKETS", raising=False)
+    monkeypatch.delenv("V1_RECALL_REPEATS", raising=False)
+    monkeypatch.setitem(
+        sys.modules,
+        "huggingface_hub",
+        SimpleNamespace(snapshot_download=Mock(return_value="model")),
+    )
+    monkeypatch.setattr(
+        benchmark,
+        "_prepare_inputs",
+        lambda _, groups: (tmp_path, {g: tmp_path / g for g in groups}),
+    )
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: "test-commit\n")
+    monkeypatch.setattr(shutil, "which", lambda _: None)
+    calls: list[list[str]] = []
+
+    def measure(command: list[str], env: dict[str, str], log: Path) -> None:
+        tasks = command[command.index("--task-types") + 1 : command.index("--num-prompts")]
+        assert command[command.index("--num-prompts") + 1] == "1000"
+        assert Path(command[command.index("--sample-ids-file") + 1]) == RECALL_SAMPLE_IDS
+        if tasks != ["product"]:
+            assert command[command.index("--prefill-token-budget") + 1] == "10000"
+        calls.append(tasks)
+        run = Path(command[command.index("--result-dir") + 1])
+        for task in tasks:
+            shutil.copytree(source / "runs" / run.name / task, run / task)
+        log.write_text("CUDA V2\n")
+
+    monkeypatch.setattr(benchmark, "_run_logged", measure)
+    return source, calls
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "tier,expected",
+    [
+        ("ready", [["video"]]),
+        ("merge", [["ad"], ["product"]]),
+        ("nightly", [["label_cond", "interactive"]]),
+    ],
+)
+def test_cuda_tier_runs_in_one_job_and_replays_offline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tier: str, expected: list[list[str]]
+) -> None:
+    source, calls = _record_cuda_tier(tmp_path, monkeypatch)
+    set_sid_recall(source, 1, expected[0][0], 0.01)
+    getattr(cuda, f"test_beam_search_recall_gpu_{tier}")(tmp_path)
+    assert calls == expected * 3
+    output = tmp_path / "results" / tier
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["compare_recall_baseline", "--tier", tier, "--result-dir", str(output), "--repeats", "3"],
+    )
+    main()
+    report = json.loads((output / "b4_repeat_summary.json").read_text())
+    assert report["suspected_tasks"] == [expected[0][0]]
+    assert not report["confirmation_required"] and not report["baseline_failures"]
+    assert set(report["task_variability"]) == {task for group in expected for task in group}
+    (output / "runs/run-02/unexpected").mkdir()
+    with pytest.raises(ValueError, match=f"expected {tier} Recall tasks"):
+        main()
+
+
+@pytest.mark.parametrize("repeats", [1, 3])  # type: ignore[misc]
+def test_invalid_confirmation_stops_before_the_next_round(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, repeats: int
+) -> None:
+    source, calls = _record_cuda_tier(tmp_path, monkeypatch)
+    monkeypatch.setenv("V1_RECALL_REPEATS", str(repeats))
+    if repeats == 1:
+        set_sid_recall(source, 1, "ad", 0.01)
+    metrics = source / "runs/run-02/product/model_product_bw128_bs4_1000.json"
+    write_json(metrics, {**json.loads(metrics.read_text()), "commit": "wrong-commit"})
+
+    with pytest.raises(ValueError, match="run 2/product: metrics commit"):
+        benchmark.run_recall(tmp_path, device="cuda", tier="merge")
+    assert calls == [["ad"], ["product"]] * 2
+    output = tmp_path / "results/merge"
+    assert not (output / "runs/run-03").exists()
+    if repeats == 1:
+        report = json.loads((output / "b4_repeat_summary.json").read_text())
+        assert report["confirmation_required"] and report["repeat_count"] == 1
+    else:
+        assert not list(output.glob("b4_*"))
+
+
+def test_cuda_profile_only_replay(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    source, _ = _record_cuda_tier(tmp_path, monkeypatch)
+    check_profile_only_replay(source, monkeypatch, "cuda", "NVIDIA L4")
+
+
+@pytest.mark.parametrize("tier", ["ready", "merge", "nightly"])  # type: ignore[misc]
+def test_subset_budget_with_profile_only_reference(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tier: str
+) -> None:
+    shared = read_recall_baseline(REPO_ROOT / "tests/baseline/beam_v1_recall_gpu.json")
+    profile, _ = select_hardware_baseline(shared, "NVIDIA L4")
+    override = tmp_path / "override.json"
+    write_json(override, {"schema_version": 2, "hardware_baselines": {"NVIDIA L4": profile}})
+    monkeypatch.setenv("V1_RECALL_BASELINE_FILE", str(override))
+    monkeypatch.delenv("VLLM_GR_TEST_MODEL", raising=False)
+    monkeypatch.setenv("V1_RECALL_OUTPUT_DIR", str(tmp_path / "results"))
+    monkeypatch.setenv("BUILDKITE", "true")
+    monkeypatch.setitem(
+        sys.modules,
+        "huggingface_hub",
+        SimpleNamespace(snapshot_download=Mock(return_value="model")),
+    )
+    monkeypatch.setattr(
+        benchmark, "_prepare_inputs", lambda _, groups: (tmp_path, dict.fromkeys(groups, tmp_path))
+    )
+    monkeypatch.setattr(shutil, "which", lambda _: None)
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: "test-commit\n")
+    measure = Mock(side_effect=subprocess.CalledProcessError(1, "measure"))
+    monkeypatch.setattr(benchmark, "_run_logged", measure)
+    with pytest.raises(subprocess.CalledProcessError):
+        benchmark.run_recall(tmp_path, device="cuda", tier=tier)
+    command = measure.call_args.args[0]
+    assert command[command.index("--prefill-token-budget") + 1] == "22808"
 
 
 @pytest.mark.parametrize("kind", ["missing", "directory", "invalid-json"])  # type: ignore[misc]
@@ -48,7 +190,7 @@ def test_recall_validates_baseline_before_preparing_inputs(
     prepare = Mock()
     monkeypatch.setattr(benchmark, "_prepare_inputs", prepare)
     with pytest.raises(ValueError):
-        cuda.test_beam_search_recall_gpu(tmp_path)
+        benchmark.run_recall(tmp_path, device="cuda")
     prepare.assert_not_called()
 
 
@@ -63,7 +205,7 @@ def test_recall_rejects_invalid_repeat_counts_before_measurement(
     monkeypatch.setenv("V1_RECALL_REPEATS", count)
     monkeypatch.delenv("V1_RECALL_PREFILL_TOKEN_BUCKETS", raising=False)
     with pytest.raises(pytest.fail.Exception, match="Recall gate requires|positive integer"):
-        cuda.test_beam_search_recall_gpu(tmp_path)
+        benchmark.run_recall(tmp_path, device="cuda")
 
 
 def _assign_devices(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, indices: list[int]) -> None:
@@ -222,7 +364,7 @@ def test_recall_case_preserves_measurements_and_confirmation_policy(
     monkeypatch.setattr(
         benchmark,
         "_prepare_inputs",
-        lambda _: (tmp_path / "dataset", {key: tmp_path / key for key in ("sid2pid", "sid2iid")}),
+        lambda _, groups: (tmp_path / "dataset", {key: tmp_path / key for key in groups}),
     )
     monkeypatch.setattr(subprocess, "check_output", lambda *_args, **_kwargs: "test-commit\n")
     monkeypatch.setattr(shutil, "which", lambda _: None)
@@ -250,19 +392,22 @@ def test_recall_case_preserves_measurements_and_confirmation_policy(
     monkeypatch.setattr(benchmark, "_run_logged", measure)
     if outcome == "worker-error":
         with pytest.raises(subprocess.CalledProcessError):
-            cuda.test_beam_search_recall_gpu(tmp_path)
+            benchmark.run_recall(tmp_path, device="cuda")
         assert len(calls) == 2
         assert not (output / "b4_repeat_summary.json").exists()
         return
     if outcome == "regression":
         with pytest.raises(AssertionError, match="Recall gate failed.*video"):
-            cuda.test_beam_search_recall_gpu(tmp_path)
+            benchmark.run_recall(tmp_path, device="cuda")
     elif outcome == "legacy-stats":
-        with pytest.raises(AssertionError, match="requires native ModelRunner V2"):
-            cuda.test_beam_search_recall_gpu(tmp_path)
+        with pytest.raises(ValueError, match="requires native ModelRunner V2"):
+            benchmark.run_recall(tmp_path, device="cuda")
+        assert len(calls) == 2
+        assert not list(output.glob("b4_*"))
+        return
     else:
-        cuda.test_beam_search_recall_gpu(tmp_path)
-    repeats = 1 if outcome in ("passed", "legacy-stats") else 3
+        benchmark.run_recall(tmp_path, device="cuda")
+    repeats = 1 if outcome == "passed" else 3
     assert len(calls) == repeats * 2
     if parallel:
         # Completion order can differ, but no repeat can start before both groups join.
@@ -322,7 +467,9 @@ def test_recall_case_preserves_measurements_and_confirmation_policy(
     assert len(list(output.glob("runs/run-*/groups/*/run.log"))) == repeats * 2
     assert len(list(output.glob("runs/run-*/groups/*/attention_diagnostics.json"))) == repeats * 2
     snapshot.assert_called_once_with(
-        repo_id="OpenOneRec/OneRec-1.7B", revision="cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b"
+        repo_id="OpenOneRec/OneRec-1.7B",
+        revision="cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b",
+        ignore_patterns=[".gitattributes", "LICENSE", "README.md", "assets/*.png"],
     )
 
 

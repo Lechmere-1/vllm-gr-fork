@@ -16,6 +16,7 @@ from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 
 from tests.helpers.beam_requests import make_batch_request
 from vllm_gr.config.models import UserKVConfig
+from vllm_gr.platforms.npu.gr.user_kv import AscendUserKVGraphPolicy
 from vllm_gr.user_kv import UserKVRef, history_token_digest
 from vllm_gr.v1.core.user_kv_cache import UserKVCache, UserKVGraphPolicy
 
@@ -28,11 +29,12 @@ if TYPE_CHECKING:
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
 
-@pytest.fixture
-def directory() -> tuple[UserKVCache, SimpleNamespace]:
+def _directory(
+    block_size: int, graph_policy: UserKVGraphPolicy
+) -> tuple[UserKVCache, SimpleNamespace]:
     empty = KVCacheBlocks(([],))
     manager = SimpleNamespace(
-        block_pool=BlockPool(num_gpu_blocks=8, enable_caching=True, hash_block_size=2),
+        block_pool=BlockPool(num_gpu_blocks=8, enable_caching=True, hash_block_size=block_size),
         empty_kv_cache_blocks=empty,
         create_kv_cache_blocks=KVCacheBlocks,
         live_blocks=empty,
@@ -41,10 +43,17 @@ def directory() -> tuple[UserKVCache, SimpleNamespace]:
     cache = UserKVCache(
         cast(KVCacheManager, manager),
         UserKVConfig(True, "test", 1, 1),
-        2,
-        Mock(spec=["validate_decode_width", "validate_prefill", "supports_repeat_prefill"]),
+        block_size,
+        graph_policy,
     )
     return cache, manager
+
+
+@pytest.fixture
+def directory() -> tuple[UserKVCache, SimpleNamespace]:
+    return _directory(
+        2, Mock(spec=["validate_decode_width", "validate_prefill", "supports_repeat_prefill"])
+    )
 
 
 def _stage_history(
@@ -79,6 +88,32 @@ def test_legacy_policy_runs_two_full_populates(
         pool.free_blocks(blocks)
         cache.release(state)
     assert policy.validate_prefill.call_count == 2
+
+
+@pytest.mark.parametrize(("warm_bound", "cached_tokens"), [(319, 0), (320, 128)])
+def test_user_kv_prefill_respects_warm_graph_kv_bound(warm_bound: int, cached_tokens: int) -> None:
+    policy = AscendUserKVGraphPolicy({192: warm_bound, 320: 320}, frozenset({4}))
+    cache, manager = _directory(128, policy)
+    pool = manager.block_pool
+    prompt = list(range(320))
+    request = make_batch_request(prompt_token_ids=prompt).items[0].request
+    blocks = pool.get_new_blocks(3)
+    history = blocks[0]
+    digest = history_token_digest(prompt[:128])
+    populate = UserKVRef("a", "v1", 128, digest, "populate")
+    published = _stage_history(cache, manager, request, populate, blocks)
+    pool.free_blocks(blocks)
+    assert cache.publish(published)
+
+    reuse = UserKVRef("a", "v1", 128, digest, "reuse")
+    state = cache.admit(request, reuse.to_wire(), 4)
+    cache.plan_prefill(state, len(prompt))
+    computed, tokens, boundary = cache.computed_blocks(state)
+    assert (tokens, boundary) == (cached_tokens, 0)
+    assert computed.blocks == (([history] if cached_tokens else []),)
+    assert state.protected_history is not None
+    assert state.protected_history.blocks == (history,)
+    assert history.ref_cnt == 1
 
 
 def test_user_kv_validates_full_history_and_pins_complete_pages(

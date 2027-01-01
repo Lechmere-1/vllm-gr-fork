@@ -6,6 +6,8 @@ Exit status is 0 when the configured gate passes, 1 when it fails, and 2 when
 the result still needs confirmation (or the arguments are invalid).
 """
 
+from __future__ import annotations
+
 import argparse
 import json
 import math
@@ -13,6 +15,7 @@ import os
 import statistics
 import sys
 from pathlib import Path
+from typing import Any
 
 # Direct script invocation has the script directory on sys.path, not the checkout.
 if __package__ in (None, ""):
@@ -20,17 +23,24 @@ if __package__ in (None, ""):
 
 from benchmarks.baseline import (
     read_baseline,
-    read_json,
     select_hardware_baseline,
     write_json,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-RECALL_BASELINES = {
-    "cuda": "beam_v1_recall.json",
-    "npu": "beam_v1_recall_npu.json",
+GPU_RECALL_BASELINE = REPO_ROOT / "tests" / "baseline" / "beam_v1_recall_gpu.json"
+NPU_RECALL_BASELINE = GPU_RECALL_BASELINE.with_name("beam_v1_recall_npu.json")
+RECALL_SAMPLE_IDS = GPU_RECALL_BASELINE.with_name("beam_v1_recall_sample_ids.json")
+TIER_TASKS = {
+    "ready": ("video",),
+    "merge": ("ad", "product"),
+    "nightly": ("label_cond", "interactive"),
 }
-TASKS = ("video", "ad", "product", "label_cond", "interactive")
+TASKS = tuple(task for tasks in TIER_TASKS.values() for task in tasks)
+GROUPS = {
+    "sid2pid": ("video", "ad", "label_cond", "interactive"),
+    "sid2iid": ("product",),
+}
 SHARED_KEYS = (
     "source_sha256",
     "sample_ids",
@@ -47,30 +57,78 @@ IDENTITY_KEYS = SHARED_KEYS + (
 )
 
 
-def recall_baseline_path(device, *, override=None):
-    """Resolve the Recall reference for the CLI and the pytest gate alike.
+def recall_groups(tier: str | None) -> dict[str, tuple[str, ...]]:
+    """Keep the original engine boundaries within the selected gate."""
+    if tier is None:
+        return GROUPS
+    selected = TIER_TASKS[tier]
+    return {
+        group: tuple(task for task in tasks if task in selected)
+        for group, tasks in GROUPS.items()
+        if any(task in selected for task in tasks)
+    }
 
-    A blank or missing override selects the checked-in reference for the
-    device, so an accepted baseline gates every entry point by default.
-    """
-    if device not in RECALL_BASELINES:
-        raise ValueError(f"Unsupported Recall device: {device}")
-    if override:
-        return Path(override).resolve()
-    return (REPO_ROOT / "tests" / "baseline" / RECALL_BASELINES[device]).resolve()
+
+def read_recall_sample_ids(path: Path) -> dict[str, list[int]]:
+    """Validate the shared ordered source rows before measurement or replay."""
+    samples = read_baseline(path)
+    if set(samples) != set(TASKS):
+        raise ValueError(f"Expected sample IDs for all five Recall tasks in {path}")
+    for task, rows in samples.items():
+        if (
+            not isinstance(rows, list)
+            or len(rows) != 1000
+            or any(type(row) is not int or row < 0 for row in rows)
+            or len(set(rows)) != len(rows)
+        ):
+            raise ValueError(f"{task}: expected 1000 distinct nonnegative sample IDs in {path}")
+    return samples
 
 
-def select_recall_baseline(device, *, calibrate, override=None):
-    """Choose the reference to compare against, or None for explicit calibration.
+def read_recall_baseline(path: Path) -> dict[str, Any]:
+    """Expand shared IDs while keeping historical, self-contained references readable."""
+    document = read_baseline(path)
+    if "sample_ids_file" not in document:
+        return document
+    if document.pop("sample_ids_file") != RECALL_SAMPLE_IDS.name:
+        raise ValueError(f"Invalid Recall sample_ids_file in {path}")
+    samples = read_recall_sample_ids(path.with_name(RECALL_SAMPLE_IDS.name))
 
-    Calibration must be requested and must not bypass an accepted reference;
-    otherwise the caller receives a path, and a missing file remains an error.
-    """
-    if not calibrate:
-        return recall_baseline_path(device, override=override)
-    if override or recall_baseline_path(device).exists():
-        raise ValueError("Refusing to bypass an existing Recall baseline during NPU calibration")
-    return None
+    def require_object(value: Any, field: str) -> dict[str, Any]:
+        if not isinstance(value, dict):
+            raise ValueError(f"Expected a JSON object for {field} in {path}")
+        return value
+
+    tasks = require_object(document.setdefault("tasks", {}), "tasks")
+    profiles = require_object(document.get("hardware_baselines", {}), "hardware_baselines")
+    # Check each merged task set before adding shared rows. Otherwise an ID-only
+    # entry could hide a task missing from one of the hardware profiles.
+    for profile in profiles.values() or (document,):
+        require_object(profile, "hardware_baselines entry")
+        overrides = require_object(profile.get("tasks", {}), "tasks")
+        if set(tasks).union(overrides) != set(samples):
+            raise ValueError(f"Recall tasks do not match shared sample IDs in {path}")
+    for profile in (document, *profiles.values()):
+        for name, task in profile.get("tasks", {}).items():
+            if "sample_ids" in require_object(task, f"tasks.{name}"):
+                raise ValueError(f"Cannot override shared Recall sample IDs in {path}")
+    for task, rows in samples.items():
+        tasks.setdefault(task, {})["sample_ids"] = rows
+    return document
+
+
+def default_recall_baseline(device: str) -> Path:
+    """Select the platform's calibration independently of the shared sample IDs."""
+    if device == "npu":
+        return NPU_RECALL_BASELINE
+    if device == "cuda":
+        return GPU_RECALL_BASELINE
+    raise ValueError(f"Unsupported Recall device: {device}")
+
+
+def recall_baseline_path(device: str = "cuda") -> Path:
+    default = default_recall_baseline(device)
+    return Path(os.environ.get("V1_RECALL_BASELINE_FILE") or default).resolve()
 
 
 def _read_seconds(path):
@@ -142,7 +200,8 @@ def _valid_cuda_captures(runtime, effective_budget):
         or len(captures) != len(profiles)
     ):
         return False
-    for shapes, profile in zip(captures, profiles, strict=True):
+    # Lengths are checked above. The Buildkite CPU agent runs Python before 3.10.
+    for shapes, profile in zip(captures, profiles):
         if not isinstance(shapes, list) or not isinstance(profile, dict):
             return False
         runner = profile.get("runner")
@@ -327,38 +386,72 @@ def _select_recall_baseline(document, accelerator):
     return selected, name
 
 
+def _ascend_identity(expected):
+    """Apply the Ascend scheduler's 128-token alignment to a portable reference."""
+    config = expected["engine_config"]
+    budget = ((config["max_num_batched_tokens"] + 127) // 128) * 128
+    return {**expected, "engine_config": {**config, "max_num_batched_tokens": budget}}
+
+
 def _check_ascend_inputs(candidate, workload):
-    """Compare portable inputs to the committed workload, never to a GPU score."""
+    """Compare portable inputs with the committed workload using Ascend alignment."""
+    for key in ("batch_size", "beam_width", "temperature", "sample_count_per_task"):
+        if candidate[key] != workload.get(key):
+            raise ValueError(f"fixed Recall input differs: {key}")
     if candidate["engine_policy"] != workload["engine_policy"]:
         raise ValueError("NPU Recall engine policy differs from the fixed workload")
-    for task in TASKS:
-        expected = workload["tasks"][task]
+    for task in candidate["tasks"]:
+        expected = _ascend_identity(workload["tasks"][task])
         for key in SHARED_KEYS:
-            value = expected[key]
-            if key == "engine_config":
-                budget = value["max_num_batched_tokens"]
-                value = {**value, "max_num_batched_tokens": ((budget + 127) // 128) * 128}
-            if candidate["tasks"][task][key] != value:
+            if candidate["tasks"][task][key] != expected[key]:
                 raise ValueError(f"{task}: fixed Recall input differs: {key}")
 
 
-def recall_floors(baseline, candidate, *, keys=IDENTITY_KEYS, prefill_bucket_grid=None):
+def _check_baseline_groups(baseline):
+    if baseline.get("execution_groups") != [list(group) for group in GROUPS.values()]:
+        raise ValueError("invalid B=4 1000-sample Recall baseline: execution_groups")
+
+
+def recall_floors(baseline, candidate, *, keys=IDENTITY_KEYS, prefill_bucket_grid=None, tier=None):
     """Validate workload identity and calibration before using any SID floors."""
     graph_profile = baseline.get("graph_profile")
     if prefill_bucket_grid is not None and isinstance(graph_profile, dict):
         graph_profile = {**graph_profile, "prefill_bucket_grid": prefill_bucket_grid}
+    if isinstance(graph_profile, dict) and "prefill_bucket_grid" in graph_profile:
+        expected_grid = graph_profile["prefill_bucket_grid"]
+        recorded_grid = candidate["graph_profile"].get("prefill_bucket_grid")
+        if recorded_grid != expected_grid:
+            raise ValueError(
+                "CUDA Prefill grid mismatch. Check V1_RECALL_PREFILL_TOKEN_BUCKETS "
+                f"against the original job. Recorded {recorded_grid!r}, expected {expected_grid!r}."
+            )
+    _check_baseline_groups(baseline)
     if (
         baseline.get("schema_version") != 1
         or baseline.get("batch_size") != 4
         or baseline.get("beam_width") != 128
         or baseline.get("temperature") != 0.6
         or baseline.get("sample_count_per_task") != 1000
-        or baseline.get("execution_groups") != candidate["execution_groups"]
+        or candidate["execution_groups"] != [list(group) for group in recall_groups(tier).values()]
+        or set(candidate["tasks"]) != set(TASKS if tier is None else TIER_TASKS[tier])
         or graph_profile != candidate["graph_profile"]
         or baseline.get("engine_policy") != candidate["engine_policy"]
         or set(baseline.get("tasks", {})) != set(TASKS)
     ):
         raise ValueError("invalid B=4 1000-sample Recall baseline")
+    floors, calibration_repeats = _calibrated_sid_floors(baseline)
+    for task, measured in candidate["tasks"].items():
+        expected = baseline["tasks"][task]
+        if prefill_bucket_grid is not None:
+            expected = {**expected, "prefill_graph_buckets": prefill_bucket_grid}
+        for key in keys:
+            if measured[key] != expected.get(key):
+                raise ValueError(f"{task}: baseline input differs: {key}")
+    return {task: floors[task] for task in candidate["tasks"]}, calibration_repeats
+
+
+def _calibrated_sid_floors(baseline):
+    """Apply the same calibration checks and task overrides to each profile."""
     calibration = baseline.get("calibration_sid_recall32")
     if not isinstance(calibration, dict) or set(calibration) != set(TASKS):
         raise ValueError("baseline must contain SID calibration results for every task")
@@ -381,11 +474,6 @@ def recall_floors(baseline, candidate, *, keys=IDENTITY_KEYS, prefill_bucket_gri
         # PID is required for the diagnostic summary, but only SID has a floor.
         if not _valid_recall(expected.get("pid_recall@32")):
             raise ValueError(f"{task}: missing or invalid baseline pid_recall@32")
-        if prefill_bucket_grid is not None:
-            expected = {**expected, "prefill_graph_buckets": prefill_bucket_grid}
-        for key in keys:
-            if candidate["tasks"][task][key] != expected.get(key):
-                raise ValueError(f"{task}: baseline input differs: {key}")
         values = calibration[task]
         if (
             not isinstance(values, list)
@@ -397,6 +485,24 @@ def recall_floors(baseline, candidate, *, keys=IDENTITY_KEYS, prefill_bucket_gri
             raise ValueError(f"{task}: invalid historical SID calibration")
         floors[task] = floor_overrides.get(task, min(values))
     return floors, calibration_repeats
+
+
+def _l4_diagnostic(candidate, variability):
+    """Compare matched inputs after the Ascend verdict, without changing it."""
+    try:
+        l4, _ = _select_recall_baseline(read_recall_baseline(GPU_RECALL_BASELINE), "NVIDIA L4")
+        _check_baseline_groups(l4)
+        _check_ascend_inputs(candidate, l4)
+        floors, _ = _calibrated_sid_floors(l4)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+        return {"unavailable": str(error)}
+    return {
+        task: {
+            "sid_floor": floors[task],
+            "delta_pp": stats["sid_recall32_pp"]["median"] - 100 * floors[task],
+        }
+        for task, stats in variability.items()
+    }
 
 
 def recall_verdict(values, floor):
@@ -412,7 +518,7 @@ def check_run_commit(run, commit):
     """Require each task to identify the revision recorded in commit.txt."""
     if not commit:
         raise ValueError("Empty results commit in commit.txt")
-    for task in TASKS:
+    for task in run["tasks"]:
         recorded = run["tasks"][task]["commit"]
         if recorded != commit:
             raise ValueError(
@@ -422,23 +528,35 @@ def check_run_commit(run, commit):
 
 
 def has_ready_graph_stats(runs, device):
-    """Check every task, including confirmation runs, against the Ready runner."""
+    """Check every task, including confirmation runs, against the native runner."""
     expected_api = "ascend_v2" if device == "npu" else "native_v2"
     return all(
         run["tasks"][task]["graph_runtime"].get("stats_api") == expected_api
         for run in runs
-        for task in TASKS
+        for task in run["tasks"]
     )
 
 
 def summarize(
-    root, repeats, baseline_path=None, *, prefill_bucket_grid=None, device="cuda", workload=None
+    root,
+    repeats,
+    baseline_path=None,
+    *,
+    prefill_bucket_grid=None,
+    device="cuda",
+    workload=None,
+    tier=None,
 ):
     if device not in ("cuda", "npu"):
         raise ValueError(f"Unsupported Recall device: {device}")
     npu = device == "npu"
-    if npu and (not workload or prefill_bucket_grid is not None):
-        raise ValueError("Ascend Recall requires the fixed workload and no CUDA bucket override")
+    if npu:
+        if prefill_bucket_grid is not None:
+            raise ValueError("Ascend Recall does not accept a CUDA bucket override")
+        if baseline_path is None:
+            baseline_path = recall_baseline_path(device)
+    selected = TASKS if tier is None else TIER_TASKS[tier]
+    groups = recall_groups(tier)
     keys = SHARED_KEYS if npu else IDENTITY_KEYS
     if repeats <= 0:
         raise ValueError("repeats must be positive")
@@ -451,7 +569,7 @@ def summarize(
         "beam_width": 128,
         "temperature": 0.6,
         "sample_count_per_task": 1000,
-        "execution_groups": [["video", "ad", "label_cond", "interactive"], ["product"]],
+        "execution_groups": [list(tasks) for tasks in groups.values()],
         "graph_profile": None,
         "engine_policy": None,
         "runtime_provenance": None,
@@ -460,6 +578,10 @@ def summarize(
     runs = []
     for index in range(1, repeats + 1):
         run_dir = root / "runs" / f"run-{index:02d}"
+        if tier is not None:
+            measured = {p.name for p in run_dir.iterdir() if p.is_dir() and p.name != "groups"}
+            if measured != set(selected):
+                raise ValueError(f"{run_dir.name}: expected {tier} Recall tasks {selected}")
         run = {
             "number": index,
             "wall_seconds": _read_seconds(run_dir / "total_wall_seconds.txt"),
@@ -468,15 +590,17 @@ def summarize(
             ),
             "product_group_wall_seconds": _read_seconds(
                 run_dir / "groups" / "sid2iid" / "wall_seconds.txt"
-            ),
-            "tasks": {task: _task_result(run_dir, task, device) for task in TASKS},
+            )
+            if "sid2iid" in groups
+            else None,
+            "tasks": {task: _task_result(run_dir, task, device) for task in selected},
         }
-        if npu:
+        if baseline_path is not None:
             check_run_commit(run, candidate["commit"])
         if index == 1:
-            candidate["graph_profile"] = run["tasks"][TASKS[0]]["graph_profile"]
-            candidate["engine_policy"] = run["tasks"][TASKS[0]]["engine_policy"]
-            candidate["runtime_provenance"] = run["tasks"][TASKS[0]]["runtime_provenance"]
+            candidate["graph_profile"] = run["tasks"][selected[0]]["graph_profile"]
+            candidate["engine_policy"] = run["tasks"][selected[0]]["engine_policy"]
+            candidate["runtime_provenance"] = run["tasks"][selected[0]]["runtime_provenance"]
             candidate["tasks"] = {
                 task: {
                     "recall@32": run["tasks"][task]["recall@32"],
@@ -484,14 +608,14 @@ def summarize(
                     **run["tasks"][task]["identity"],
                     **run["tasks"][task]["runtime_identities"],
                 }
-                for task in TASKS
+                for task in selected
             }
         else:
-            for task in TASKS:
+            for task in selected:
                 for key in keys:
                     if run["tasks"][task]["identity"][key] != candidate["tasks"][task][key]:
                         raise ValueError(f"run {index}/{task}: input differs from run 1: {key}")
-        for task in TASKS:
+        for task in selected:
             if (
                 run["tasks"][task]["graph_profile"] != candidate["graph_profile"]
                 or run["tasks"][task]["engine_policy"] != candidate["engine_policy"]
@@ -500,35 +624,6 @@ def summarize(
                 raise ValueError(f"run {index}/{task}: graph, engine, or runtime profile differs")
         runs.append(run)
 
-    if npu:
-        _check_ascend_inputs(candidate, workload)
-        if baseline_path is None:
-            if repeats < 3:
-                raise ValueError("NPU calibration requires at least three measurements")
-            values_by_task = {
-                task: [run["tasks"][task]["recall@32"] for run in runs] for task in TASKS
-            }
-            for task, measurements in values_by_task.items():
-                if min(measurements) <= 0:
-                    raise ValueError(f"{task}: no SID hits in NPU calibration")
-            candidate["calibration_sid_recall32"] = values_by_task
-            recorded = {}
-            source_ci_path = root / "source_ci.json"
-            if source_ci_path.is_file():
-                recorded = read_json(source_ci_path)
-            build_url = recorded.get("build_url", os.environ.get("BUILDKITE_BUILD_URL"))
-            job_id = recorded.get("job_id", os.environ.get("BUILDKITE_JOB_ID"))
-            if any(
-                value is not None and not isinstance(value, str) for value in (build_url, job_id)
-            ):
-                raise ValueError("invalid Recall source_ci provenance")
-            candidate["source_ci"] = {
-                "calibration_repeats": repeats,
-                "build_url": build_url,
-                "job_id": job_id,
-                "commit": candidate["commit"],
-            }
-
     variability = {
         task: {
             "sid_recall32_pp": _stats([run["tasks"][task]["recall@32"] for run in runs], scale=100),
@@ -536,7 +631,7 @@ def summarize(
                 [run["tasks"][task]["pid_recall@32"] for run in runs], scale=100
             ),
         }
-        for task in TASKS
+        for task in selected
     }
     total_times = _stats([run["wall_seconds"] for run in runs])
     failures = []
@@ -546,14 +641,23 @@ def summarize(
     baseline_hardware = None
     suspected_tasks = []
     if baseline_path is not None:
-        baseline, baseline_hardware = _select_recall_baseline(
-            read_baseline(baseline_path),
-            (candidate["runtime_provenance"] or {}).get("accelerator"),
-        )
+        document = read_recall_baseline(baseline_path)
+        accelerator = (candidate["runtime_provenance"] or {}).get("accelerator")
+        baseline, baseline_hardware = _select_recall_baseline(document, accelerator)
+        if npu:
+            # A custom calibration must still use the committed Ascend inputs.
+            if workload is None and Path(baseline_path).resolve() != NPU_RECALL_BASELINE:
+                workload = read_recall_baseline(NPU_RECALL_BASELINE)
+            if workload is not None:
+                _check_ascend_inputs(candidate, workload)
         floors, calibration_repeats = recall_floors(
-            baseline, candidate, keys=keys, prefill_bucket_grid=prefill_bucket_grid
+            baseline,
+            candidate,
+            keys=keys,
+            prefill_bucket_grid=prefill_bucket_grid,
+            tier=tier,
         )
-        for task in TASKS:
+        for task in selected:
             values = [run["tasks"][task]["recall@32"] for run in runs]
             if values[0] < floors[task]:
                 suspected_tasks.append(task)
@@ -566,6 +670,7 @@ def summarize(
     result = {
         "schema_version": 1,
         "repeat_count": repeats,
+        "tier": tier,
         "device": device,
         "first_run_baseline_candidate": "b4_baseline_candidate.json",
         "runs": runs,
@@ -587,9 +692,10 @@ def summarize(
         runner_label = "Ascend ModelRunner V2"
     lines = [
         f"## {runner_label} B=4 OneRec Recall@32: {repeats} "
-        f"{'run' if repeats == 1 else 'runs'} × five tasks × 1000 samples",
+        f"{'run' if repeats == 1 else 'runs'} × {len(selected)} "
+        f"{'task' if len(selected) == 1 else 'tasks'} × 1000 samples",
         "",
-        "Each run starts two fresh engines, uses the same fixed samples, and includes "
+        "Each run starts a fresh engine per mapping, uses the same fixed samples, and includes "
         "model initialization, constraint artifact construction and graph capture in "
         "its wall time. Model download and source-catalog generation happen outside "
         "these timings.",
@@ -613,8 +719,6 @@ def summarize(
                 "",
             )
         )
-        if baseline is None:
-            lines.extend(("Calibration only. Review the candidate before enabling floors.", ""))
     if uses_native_v2:
         lines.extend(
             (
@@ -628,7 +732,7 @@ def summarize(
                 "| --- | ---: | ---: |",
             )
         )
-        for task in TASKS:
+        for task in selected:
             item = runs[0]["tasks"][task]
             largest = max(
                 tokens
@@ -657,7 +761,7 @@ def summarize(
                 "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
             )
         )
-        for task in TASKS:
+        for task in selected:
             sid_baseline = floors[task]
             sid_current = statistics.median(run["tasks"][task]["recall@32"] for run in runs)
             pid_baseline = baseline["tasks"][task]["pid_recall@32"]
@@ -667,28 +771,29 @@ def summarize(
                 f"{(sid_current - sid_baseline) * 100:+.4f} | {pid_baseline:.4%} | "
                 f"{pid_current:.4%} | {(pid_current - pid_baseline) * 100:+.4f} |"
             )
-    lines.extend(
-        (
-            "",
-            (
-                "| Five-task wall s | Shared SID group s | Product group s |"
-                if repeats == 1
-                else "| Run | Five-task wall s | Shared SID group s | Product group s |"
-            ),
-            "| ---: | ---: | ---: |" if repeats == 1 else "| ---: | ---: | ---: | ---: |",
-        )
-    )
-    for run in runs:
-        if repeats == 1:
-            lines.append(
-                f"| {run['wall_seconds']} | {run['sid_group_wall_seconds']} | "
-                f"{run['product_group_wall_seconds']} |"
-            )
+    if npu:
+        diagnostic = _l4_diagnostic(candidate, variability)
+        result["nvidia_l4_diagnostic"] = diagnostic
+        lines.extend(["", "### NVIDIA L4 comparison (diagnostic only)", ""])
+        if "unavailable" in diagnostic:
+            lines.append(f"Comparison unavailable: {diagnostic['unavailable']}")
         else:
-            lines.append(
-                f"| {run['number']} | {run['wall_seconds']} | "
-                f"{run['sid_group_wall_seconds']} | {run['product_group_wall_seconds']} |"
+            lines.extend(
+                [
+                    "| Task | NVIDIA L4 SID floor | Ascend median minus L4 floor (pp) |",
+                    "| --- | ---: | ---: |",
+                ]
             )
+            for task, row in diagnostic.items():
+                lines.append(f"| {task} | {row['sid_floor']:.4%} | {row['delta_pp']:+.4f} |")
+    columns = {"Wall s": "wall_seconds", "Shared SID group s": "sid_group_wall_seconds"}
+    if "sid2iid" in groups:
+        columns["Product group s"] = "product_group_wall_seconds"
+    if repeats > 1:
+        columns = {"Run": "number", **columns}
+    lines.extend(["", "| " + " | ".join(columns) + " |", "| ---: " * len(columns) + "|"])
+    for run in runs:
+        lines.append("| " + " | ".join(str(run[key]) for key in columns.values()) + " |")
     if repeats > 1:
         lines.extend(
             (
@@ -698,7 +803,7 @@ def summarize(
                 "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
             )
         )
-        for task in TASKS:
+        for task in selected:
             sid = variability[task]["sid_recall32_pp"]
             pid = variability[task]["pid_recall32_pp"]
             lines.append(
@@ -722,7 +827,7 @@ def summarize(
             ("", "| Task | Run | SID Recall@32 | PID Recall@32 | Inference s | Task work s |")
         )
         lines.append("| --- | ---: | ---: | ---: | ---: | ---: |")
-    for task in TASKS:
+    for task in selected:
         for run in runs:
             item = run["tasks"][task]
             if single_baseline:
@@ -765,9 +870,17 @@ def summarize(
 
 
 def write_summary(
-    root, repeats, baseline_path=None, *, prefill_bucket_grid=None, device="cuda", workload=None
+    root,
+    repeats,
+    baseline_path=None,
+    *,
+    prefill_bucket_grid=None,
+    device="cuda",
+    workload=None,
+    tier=None,
+    publish=True,
 ):
-    """Persist the comparison before the caller decides whether the gate fails."""
+    """Validate the completed runs and optionally publish their comparison."""
     candidate, result, summary, failures = summarize(
         root,
         repeats,
@@ -775,7 +888,14 @@ def write_summary(
         prefill_bucket_grid=prefill_bucket_grid,
         device=device,
         workload=workload,
+        tier=tier,
     )
+    # CI, local pytest and offline replay must validate every repeat before
+    # publishing a verdict. Historical calibration analysis uses summarize().
+    if result["baseline_file"] is not None and not has_ready_graph_stats(result["runs"], device):
+        raise ValueError("Recall gate requires native ModelRunner V2 graph statistics")
+    if not publish:
+        return result, failures
     write_json(root / "b4_baseline_candidate.json", candidate)
     write_json(root / "b4_repeat_summary.json", result)
     (root / "b4_repeat_summary.md").write_text(summary, encoding="utf-8")
@@ -789,32 +909,19 @@ def write_summary(
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", choices=("cuda", "npu"), default="cuda")
+    parser.add_argument("--tier", choices=TIER_TASKS, help="Omit for a five-task recording")
     parser.add_argument("--result-dir", type=Path, required=True)
     parser.add_argument("--repeats", type=int, required=True)
     args = parser.parse_args()
-    override = os.environ.get("V1_RECALL_BASELINE_FILE")
+    baseline_path = recall_baseline_path(args.device)
+    if not baseline_path.is_file():
+        raise SystemExit(f"Missing Recall baseline: {baseline_path}")
     bucket_grid = None
-    workload = None
-    if args.device == "npu":
-        calibrate = os.environ.get("V1_RECALL_NPU_CALIBRATE") == "1"
-        try:
-            baseline_path = select_recall_baseline(
-                args.device, calibrate=calibrate, override=override
-            )
-        except ValueError as error:
-            raise SystemExit(str(error)) from None
-        if baseline_path is not None and not baseline_path.is_file():
-            raise SystemExit(
-                f"Missing Ascend Recall baseline: {baseline_path}. "
-                "Save the reviewed reference or set V1_RECALL_NPU_CALIBRATE=1 to calibrate."
-            )
-        workload = read_baseline(recall_baseline_path("cuda"))
-    else:
-        baseline_path = Path(override) if override else None
+    if args.device == "cuda":
         bucket_grid = (
             ",".join(os.environ.get("V1_RECALL_PREFILL_TOKEN_BUCKETS", "").split()) or None
         )
-    if baseline_path is not None and args.repeats == 2:
+    if args.repeats == 2:
         parser.error("A configured Recall gate requires one screening run or at least three runs")
     result, failures = write_summary(
         args.result_dir,
@@ -822,7 +929,7 @@ def main():
         baseline_path,
         prefill_bucket_grid=bucket_grid,
         device=args.device,
-        workload=workload,
+        tier=args.tier,
     )
     if failures:
         raise SystemExit("Recall gate failed: " + "; ".join(failures))

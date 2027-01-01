@@ -352,12 +352,12 @@ does not invalidate the cache. This behavior is independent of JIT warmup.
 At model load, the worker probes FilteredTopK for eligible sliced shapes
 even when hint persistence is disabled. A request's `per_parent_beam_widths`
 can raise K above the configured candidate width, up to the stage's retained
-width. The worker probes if the scalar K is 128 or 256 or if a per-parent
+width. The worker probes if the scalar K is 128, 256 or 512, or if a per-parent
 override can reach 128. Larger unsupported scalar values alone do not
 trigger a probe. The workspace keeps its configured size.
 
 On compatible devices, the first slice uses FlashInfer for BF16 or FP16
-logits with more than 256 rows, K of 128 or 256 and temperatures in [0, 1].
+logits with more than 256 rows, K of 128, 256 or 512, and temperatures in [0, 1].
 Each row's current Kth score bounds later selection. Only tiles with a
 strictly lower maximum can skip selection. Ties still participate in token-ID
 ordering and all tiles contribute to normalization.

@@ -43,19 +43,17 @@ steps:
       tests/e2e/test_onerec_public_api_npu.py::test_onerec_npu_offline_online_parity
     artifact_paths: "results/onerec-npu-parity/*/onerec-npu-offline-reference.json"
 
-  - label: "NPU Decode benchmark"
-    key: npu-decode-benchmark
+  - label: "NPU Decode benchmark (L2 - video)"
+    key: l2-npu-decode-benchmark
     depends_on: upload-npu-ready-pipeline
-    timeout_in_minutes: 360
+    timeout_in_minutes: 90
     mirror_hardwares: a2b3_npu_1
     env:
       VLLM_GR_TARGET_DEVICE: npu
       VLLM_PLUGINS: vllm_gr,vllm_gr_ascend
       V1_RECALL_OUTPUT_DIR: v1_recall_results_npu
-      # Remove with the first reviewed Ascend five-task calibration.
-      V1_RECALL_NPU_CALIBRATE: "1"
     command: >-
-      python -m pytest --run-slow --strict-test-levels -sv -m 'l4 and npu_test'
+      python -m pytest --run-slow --strict-test-levels -sv -m 'l2 and npu_test'
       tests/e2e/test_beam_search_recall_npu.py
     artifact_paths:
       - "v1_recall_results_npu/**/*.json"

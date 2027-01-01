@@ -59,6 +59,7 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 GR_LOOKAHEAD_DEPTH = 2
+_FALLBACK_CAPACITY_ERROR = "user_kv could not reserve KV capacity while retaining user history"
 _DRAINING_STATUSES = frozenset(
     {
         GRSessionStatus.FINISHING,
@@ -290,22 +291,27 @@ def _first_prefill_cache_pins(
             f"Beam batch Prefill needs {prefill_tokens} tokens with a scheduling budget of {budget}"
         )
     static_watermark = manager.watermark_blocks if len(owner.request_ids) > 1 else 0
-    if new_blocks + len(held_block_ids | pin_blocks.keys()) + static_watermark > (
-        pool.num_gpu_blocks - 1
-    ):
+    required_blocks = new_blocks + len(held_block_ids | pin_blocks.keys()) + static_watermark
+    usable_blocks = pool.num_gpu_blocks - 1
+    if required_blocks > usable_blocks:
         raise GRAdmissionError("Asynchronous scheduling batch exceeds the total native KV capacity")
+    user_kv = owner.user_kv
+    fallback = user_kv.fallback_history if user_kv is not None else None
+    # A fresh cold plan has no adopted pages, so its extent is disjoint from the history.
+    if fallback is not None and required_blocks + len(fallback.blocks) > usable_blocks:
+        raise ValueError(_FALLBACK_CAPACITY_ERROR)
     waiting_count = sum(request_id not in running_ids for request_id in owner.request_ids)
     if waiting_count + len(running_ids) > scheduler.max_num_active_reqs:
         return None
     watermark = 0
     if waiting_count:
         watermark = manager.watermark_blocks if running_ids else static_watermark
-    source = owner.user_kv.source if owner.user_kv is not None else None
+    protected = user_kv.protected_history if user_kv is not None else None
     while (
         new_blocks + watermark + sum(block.ref_cnt == 0 for block in pin_blocks.values())
         > pool.get_num_free_blocks()
     ):
-        if cache is None or not cache.evict_idle(source):
+        if cache is None or not cache.evict_idle(protected):
             return None
     return tuple(pin_blocks.values())
 
@@ -363,8 +369,8 @@ def _user_kv_allocation(
             # A pre-replay rejection produces no tokens and must leave no new APC entries.
             kwargs["delay_cache_blocks"] = True
         result = allocate(request, num_new_tokens, *args, **kwargs)
-        source = user_kv.source if user_kv is not None else None
-        while result is None and cache.evict_idle(source):
+        protected = user_kv.protected_history if user_kv is not None else None
+        while result is None and cache.evict_idle(protected):
             result = allocate(request, num_new_tokens, *args, **kwargs)
         if managed and lookup is not None:
             failed_prefill = result is None
@@ -381,9 +387,15 @@ def _user_kv_allocation(
             manager.get_computed_blocks = lookup
 
     if failed_prefill:
-        assert owner is not None
-        # Native scheduling has already counted tokens using the previous hit.
-        _retry_user_kv_prefill(scheduler, owner, cache)
+        assert owner is not None and user_kv is not None
+        if user_kv.fallback_history is not None:
+            _begin_terminal_drain(
+                owner, _make_failure_result(owner, "user_kv_admission", _FALLBACK_CAPACITY_ERROR)
+            )
+            _progress(scheduler)
+        else:
+            # Native scheduling has already counted tokens using the previous hit.
+            _retry_user_kv_prefill(scheduler, owner, cache)
 
 
 @contextmanager

@@ -4,6 +4,7 @@
 """Exercise baseline review with recorded results, without loading a model."""
 
 import json
+import shutil
 import subprocess
 from argparse import Namespace
 from pathlib import Path
@@ -20,7 +21,9 @@ from tests.benchmarks.beam_search.beam_recall import (
 from tests.helpers.paths import REPO_ROOT
 from tools.ci.review_baselines import (
     LATENCY,
+    LEGACY_RECALL,
     RECALL,
+    SAMPLE_IDS,
     compare_files,
     performance_gate,
     report,
@@ -30,7 +33,9 @@ pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 
 
 def options() -> Namespace:
-    return Namespace(recall_dir=None, latency_result=None, repeats=1, prefill_bucket_grid=None)
+    return Namespace(
+        recall_dir=None, recall_tier=None, latency_result=None, repeats=1, prefill_bucket_grid=None
+    )
 
 
 def latency(ms: float, source: Path = REPO_ROOT / LATENCY) -> dict[str, Any]:
@@ -215,7 +220,8 @@ def test_incompatible_confirmation_evidence(
     args.repeats = 3
     text = "\n".join(compare_files(RECALL, baseline, baseline, args))
     assert "Not comparable" in text and "PASS" not in text
-    assert ("run 2/ad" if field == "commit" else "native_v2") in text
+    expected = "run 2/ad" if field == "commit" else "CUDA Recall recordings require native_v2"
+    assert expected in text
 
 
 @pytest.mark.parametrize("workers, incomplete", [(1, 1), (2, 250)])  # type: ignore[misc]
@@ -368,6 +374,44 @@ def test_recall_shows_distinct_floors_near_boundary(
     assert measured.split(", ") == [after] * 3
 
 
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "tier, tasks",
+    [
+        ("ready", ("video",)),
+        ("merge", ("ad", "product")),
+        ("nightly", ("label_cond", "interactive")),
+        (None, TASKS),
+    ],
+)
+def test_recorded_recall_compares_both_policies_for_selected_tasks(
+    tmp_path: Path, recall_profile: dict[str, Any], tier: str | None, tasks: tuple[str, ...]
+) -> None:
+    old, new = tmp_path / "old", tmp_path / "new"
+    write_json(old, recall_profile)
+    recall_profile["sid_recall32_floor_overrides"] = {tasks[0]: 0.038}
+    write_json(new, recall_profile)
+    recording = tmp_path / (tier or "full")
+    recording.mkdir()
+    for name in ("commit.txt", "total_wall_seconds.txt"):
+        shutil.copy(tmp_path / name, recording)
+    excluded = set(TASKS).difference(tasks)
+    if "product" not in tasks:
+        excluded.add("sid2iid")
+    for number in (1, 2, 3):
+        run = f"runs/run-{number:02d}"
+        shutil.copytree(tmp_path / run, recording / run, ignore=shutil.ignore_patterns(*excluded))
+        set_sid_recall(recording, number, tasks[0], 0.038)
+
+    args = options()
+    args.recall_dir = recording
+    args.recall_tier = tier
+    args.repeats = 3
+    lines = compare_files(RECALL, old, new, args)
+    rows = [line for line in lines if line.startswith("| ") and "%" in line]
+    assert [line.split(" | ")[0][2:] for line in rows] == list(tasks)
+    assert "| FAIL | PASS | **FAIL -> PASS**" in rows[0]
+
+
 def test_recall_screening_confirmation_and_recovery(
     tmp_path: Path, recall_profile: dict[str, Any]
 ) -> None:
@@ -431,7 +475,7 @@ def test_changed_files_and_hardware_profiles(
         device: {"runtime_provenance": {"accelerator": device}}
         for device in ("NVIDIA A100-PCIE-40GB", "NVIDIA L4")
     }
-    write_json(Path(RECALL), document)
+    write_json(Path(LEGACY_RECALL), document)
     write_json(Path(LATENCY), {})
     commit("original")
     args = options()
@@ -441,6 +485,8 @@ def test_changed_files_and_hardware_profiles(
     profiles.pop("NVIDIA A100-PCIE-40GB")
     profiles["NVIDIA L4"]["sid_recall32_floor_overrides"] = {"video": 0.0}
     profiles["NVIDIA L4"]["environment_binding"] = {"gpu_memory_utilization": 0.7}
+    # Even a renamed reference must show changes to hardware profiles and floors.
+    Path(LEGACY_RECALL).unlink()
     write_json(Path(RECALL), document)
     Path(LATENCY).unlink()
     write_json(Path("tests/baseline/other file.json"), {})
@@ -448,8 +494,29 @@ def test_changed_files_and_hardware_profiles(
     # An uncommitted edit must not change the report for the committed PR.
     Path(RECALL).write_text("invalid", encoding="utf-8")
     text = report(args)
+    assert RECALL in text and LEGACY_RECALL not in text
     assert text.count("Manual review required") == 2
     assert "Removed device" in text and "NVIDIA A100-PCIE-40GB" in text
     assert "NVIDIA L4" in text and "| 0.000000% |" in text
     assert "Not comparable" not in text
     assert "environment_binding" in text
+
+    # Migrate the committed inline baseline without changing any input.
+    args.base = git("rev-parse", "HEAD")
+    samples = {task: document["tasks"][task].pop("sample_ids") for task in TASKS}
+    document["sample_ids_file"] = Path(SAMPLE_IDS).name
+    write_json(Path(SAMPLE_IDS), samples)
+    write_json(Path(RECALL), document)
+    commit("share sample IDs")
+    Path(SAMPLE_IDS).write_text("invalid", encoding="utf-8")
+    text = report(args)
+    assert "Not comparable" not in text and "| video |" in text
+
+    # A change only to row order must compare the two different committed lists.
+    args.base = git("rev-parse", "HEAD")
+    samples["video"].reverse()
+    write_json(Path(SAMPLE_IDS), samples)
+    commit("reverse video IDs")
+    text = report(args)
+    assert "Shared CUDA and Ascend" in text
+    assert "Not comparable" in text and "sample_ids" in text and "| video |" not in text

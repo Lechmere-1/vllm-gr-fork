@@ -27,7 +27,8 @@ hardware runs that need shared infrastructure.
 
 [Buildkite](../../../.buildkite/pipeline.yml) checks the diff for PRs targeting
 `main` before building CUDA or NPU CI images or uploading the `ready`,
-`merge-test`, and `nightly-test` pipelines. A PR skips those steps if every
+`merge-test`, `nightly-test`, and [`weekly-test`](benchmark_acceptance.md#weekly-full-split-recall)
+pipelines. A PR skips those steps if every
 changed path is under `docs/`, ends in `.md`, or is the root `mkdocs.yml`.
 Changes to `docs/design/runtime_patch_inventory.md` or
 `docs/design/patch_inventory.yaml` use the usual Buildkite flow because the
@@ -49,7 +50,10 @@ parity case on their respective devices. Both start separate engines with
 separate compile caches and compare ordered beam tokens and scores for one
 prompt. The CUDA case uses constrained Beam Search with ModelRunner V2 and the
 default capture batch sizes. The NPU case uses the native `AscendModelRunner`
-with graph replay. Broader OneRec coverage runs in L3 Merge.
+with graph replay. This L2 smoke test catches disagreements between the two
+paths. The [tiered Recall gate](#recall-on-pull-requests) measures
+SID Recall@32 against fixed floors on a separate schedule. Broader OneRec integration
+coverage runs in L3 Merge.
 
 See the [CPU L1 comparison](l1_parity.md) for the optional paired test on main.
 
@@ -123,8 +127,35 @@ both jobs. A path match alone cannot start device tests on an unlabeled PR.
 
 When Merge runs, it supplies both L3 jobs. With `ready` and `nightly-test`
 but no `merge-test`, [native NPU Nightly](../../../tools/ci/run_native_npu_tests.sh)
-already covers the NPU Merge tests. Ready still adds the CUDA scheduler job
+already covers the NPU L3 tests. Ready still adds the CUDA scheduler job
 for CUDA or shared changes because CUDA Nightly omits it.
+
+### Recall on pull requests
+
+Each matching pipeline runs one [OneRec Recall@32](benchmark_acceptance.md#recall-job-layout)
+job per platform. CUDA and Ascend use the same fixed rows and select
+SID floors from their respective hardware calibrations.
+
+| PR label | Test level | Datasets | Samples per platform per round |
+| --- | --- | --- | ---: |
+| `ready` | L2 | `video` | 1,000 |
+| `merge-test` | L3 | `ad` and `product` | 2,000 |
+| `nightly-test` | L4 | `label_cond` and `interactive` | 2,000 |
+
+Labels select independent sets. For example, `ready` plus `merge-test` covers
+three datasets on each device. A regular push to `main` selects Merge. A
+scheduled build with `NIGHTLY=1` selects Nightly. Video-100 is a separate
+Nightly benchmark.
+
+For changes to Beam selection, constraints or scheduling that could affect
+ranking across datasets, request all three labels before merging. Check that
+Ready, Merge and Nightly passed on both platforms at the same PR head.
+Ready and Merge alone omit `label_cond` and `interactive`. A scheduled
+Nightly run on another commit cannot establish coverage for this revision.
+
+The documentation-only exemption, PR authorization rules, additional L3
+integration tests and Ready latency jobs still apply. The file diff only
+affects the extra integration tests. It cannot change the Recall dataset list.
 
 ### Ready coverage experiment
 
@@ -378,8 +409,8 @@ not give you that option, ask a maintainer in the PR.
 3. Verify that the PR meets the target branch's required checks and review requirements.
 
 After merge, [Buildkite Merge](../../../.buildkite/ci-steps.yml) covers L3
-on pushes to `main`. The CUDA and NPU nightly pipelines cover L4 using
-the triggers described above. Use those runs to follow up on regressions.
+on regular pushes to `main`. Nightly runs L4. Use those runs to follow up
+on regressions.
 See [test levels](test_levels.md#running-by-level) for device coverage and
 how to reproduce a run.
 
@@ -389,7 +420,8 @@ CUDA and Ascend retry explicit agent-loss signals at most once per rule.
 The `-1` rule requires `signal_reason: none`, excluding `stack_error`
 provisioning failures. Ascend does not retry exit status 128: its failure source has not been verified.
 Ordinary test failures, OOM and timeouts have no added automatic retry rule.
-The existing Recall confirmation policy remains in the benchmark itself.
+A below-floor SID score triggers two more rounds for that tier in the same
+device job. Agent retry rules are independent of this accuracy check.
 
 Device jobs upload per-attempt start/finish JSON and links to the redacted Buildkite job logs under
 `ci-diagnostics/<job-id>/`. A CPU summary runs after the dynamically uploaded

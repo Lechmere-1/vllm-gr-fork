@@ -21,9 +21,11 @@ from triton.language.extra.cann.extension import (
     insert_slice,
 )
 
+from vllm_ascend_native.ops import use_offline_prefill
 from vllm_ascend_native.runtime.soc import (
     ASCEND_950_SOC,
     get_vector_core_count,
+    is_a2_soc,
     needs_qkv_rsqrt_refinement,
 )
 
@@ -32,6 +34,7 @@ from vllm_ascend_native.runtime.soc import (
 def _rotate_store(
     out_ptr,
     x,
+    start,
     rows,
     valid,
     cos,
@@ -40,6 +43,7 @@ def _rotate_store(
     HEADS: tl.constexpr,
     DIM: tl.constexpr,
     STORE_HALVES: tl.constexpr,
+    PACKED_INPUT: tl.constexpr,
 ):
     HALF: tl.constexpr = DIM // 2
     WIDTH: tl.constexpr = HEADS * DIM
@@ -63,12 +67,18 @@ def _rotate_store(
         rotated = insert_slice(
             rotated, hi, offsets=(0, 0, HALF), sizes=(TILE, HEADS, HALF), strides=(1, 1, 1)
         )
-        out_cols = tl.arange(0, WIDTH)
-        tl.store(
-            out_ptr + rows[:, None] * WIDTH + out_cols[None, :],
-            rotated.reshape(TILE, WIDTH),
-            mask=valid[:, None] & (out_cols[None, :] < WIDTH),
-        )
+        if PACKED_INPUT:
+            tl.store(
+                out_ptr + start * WIDTH + tl.arange(0, TILE * WIDTH),
+                rotated.reshape(TILE * WIDTH),
+            )
+        else:
+            out_cols = tl.arange(0, WIDTH)
+            tl.store(
+                out_ptr + rows[:, None] * WIDTH + out_cols[None, :],
+                rotated.reshape(TILE, WIDTH),
+                mask=valid[:, None] & (out_cols[None, :] < WIDTH),
+            )
 
 
 # Specializing a single token can unroll the wide projection past the UB limit.
@@ -97,12 +107,20 @@ def _split_qkv_norm_rope(
     REFINE_RSQRT: tl.constexpr,
     ONE_TILE: tl.constexpr,
     DIRECT_POSITION: tl.constexpr,
+    PACKED_INPUT: tl.constexpr,
 ):
     pid = tl.program_id(0)
     scalar_dtype: tl.constexpr = input_ptr.dtype.element_ty
-    rows_per_core = ROW_TILE if ONE_TILE else tl.cdiv(num_tokens, CORES)
-    first_row = pid * rows_per_core
-    last_row = num_tokens if ONE_TILE else min(first_row + rows_per_core, num_tokens)
+    if PACKED_INPUT:
+        # Partition complete tiles, keeping each worker's rows contiguous.
+        tiles = num_tokens // ROW_TILE
+        first_row = (pid * tiles // CORES) * ROW_TILE
+        last_row = ((pid + 1) * tiles // CORES) * ROW_TILE
+        rows_per_core = last_row - first_row
+    else:
+        rows_per_core = ROW_TILE if ONE_TILE else tl.cdiv(num_tokens, CORES)
+        first_row = pid * rows_per_core
+        last_row = num_tokens if ONE_TILE else min(first_row + rows_per_core, num_tokens)
     row_offsets = first_row + tl.arange(0, ROW_TILE)
     qk_cols = tl.arange(0, Q_SIZE + KV_SIZE)
     kv_cols = tl.arange(0, KV_SIZE)
@@ -114,11 +132,29 @@ def _split_qkv_norm_rope(
     for iteration in tl.range(iterations):
         rows = row_offsets + iteration * ROW_TILE
         valid = rows < last_row
-        qk = tl.load(
-            input_ptr + rows[:, None] * TOTAL_SIZE + qk_cols[None, :],
-            mask=valid[:, None] & (qk_cols[None, :] < Q_SIZE + KV_SIZE),
-            other=0,
-        )
+        start = first_row + iteration * ROW_TILE
+        if PACKED_INPUT:
+            # A full QKV row is contiguous. Read it once and retire the untouched
+            # V columns before materializing the larger FP32 head intermediates.
+            packed = tl.load(
+                input_ptr + start * TOTAL_SIZE + tl.arange(0, ROW_TILE * TOTAL_SIZE)
+            ).reshape(ROW_TILE, TOTAL_SIZE)
+            values = extract_slice(
+                packed, offsets=(0, Q_SIZE + KV_SIZE), sizes=(ROW_TILE, KV_SIZE), strides=(1, 1)
+            )
+            tl.store(
+                v_ptr + start * KV_SIZE + tl.arange(0, ROW_TILE * KV_SIZE),
+                values.reshape(ROW_TILE * KV_SIZE),
+            )
+            qk = extract_slice(
+                packed, offsets=(0, 0), sizes=(ROW_TILE, Q_SIZE + KV_SIZE), strides=(1, 1)
+            )
+        else:
+            qk = tl.load(
+                input_ptr + rows[:, None] * TOTAL_SIZE + qk_cols[None, :],
+                mask=valid[:, None] & (qk_cols[None, :] < Q_SIZE + KV_SIZE),
+                other=0,
+            )
         if ONE_TILE:
             qk = qk.reshape(ROW_TILE, Q_HEADS + KV_HEADS, HEAD_DIM)
             # Beam siblings often share one position. Load it once and replace
@@ -145,7 +181,10 @@ def _split_qkv_norm_rope(
             cache = tl.load(cache_ptr + pos * HEAD_DIM + rotary_cols)
         else:
             qk = qk.reshape(ROW_TILE * (Q_HEADS + KV_HEADS), HEAD_DIM)
-            positions = tl.load(positions_ptr + rows, mask=valid, other=0)
+            if PACKED_INPUT:
+                positions = tl.load(positions_ptr + rows)
+            else:
+                positions = tl.load(positions_ptr + rows, mask=valid, other=0)
             cache = tl.zeros((ROW_TILE, HEAD_DIM), dtype=scalar_dtype)
             for i in tl.range(ROW_TILE):
                 position = get_element(positions, (i,))
@@ -190,7 +229,20 @@ def _split_qkv_norm_rope(
             normalized, offsets=(0, 0, 0), sizes=(ROW_TILE, Q_HEADS, HEAD_DIM), strides=(1, 1, 1)
         )
         q = (q * q_weight).to(scalar_dtype)
-        _rotate_store(q_ptr, q, rows, valid, cos, sin, ROW_TILE, Q_HEADS, HEAD_DIM, ONE_TILE)
+        _rotate_store(
+            q_ptr,
+            q,
+            start,
+            rows,
+            valid,
+            cos,
+            sin,
+            ROW_TILE,
+            Q_HEADS,
+            HEAD_DIM,
+            ONE_TILE,
+            PACKED_INPUT,
+        )
 
         k = extract_slice(
             normalized,
@@ -199,21 +251,35 @@ def _split_qkv_norm_rope(
             strides=(1, 1, 1),
         )
         k = (k * k_weight).to(scalar_dtype)
-        _rotate_store(k_ptr, k, rows, valid, cos, sin, ROW_TILE, KV_HEADS, HEAD_DIM, False)
-
-    # On Ascend 950, each tiled program copies V for exactly its own Q/K rows.
-    v_rows = first_row + tl.arange(0, V_ROW_TILE)
-    v_iterations = 1 if ONE_TILE else tl.cdiv(rows_per_core, V_ROW_TILE)
-    for _ in tl.range(v_iterations):
-        valid = v_rows < last_row
-        mask = valid[:, None] & (kv_cols[None, :] < KV_SIZE)
-        values = tl.load(
-            input_ptr + v_rows[:, None] * TOTAL_SIZE + Q_SIZE + KV_SIZE + kv_cols[None, :],
-            mask=mask,
-            other=0,
+        _rotate_store(
+            k_ptr,
+            k,
+            start,
+            rows,
+            valid,
+            cos,
+            sin,
+            ROW_TILE,
+            KV_HEADS,
+            HEAD_DIM,
+            False,
+            PACKED_INPUT,
         )
-        tl.store(v_ptr + v_rows[:, None] * KV_SIZE + kv_cols[None, :], values, mask=mask)
-        v_rows += V_ROW_TILE
+
+    if not PACKED_INPUT:
+        # On Ascend 950, each tiled program copies V for exactly its own Q/K rows.
+        v_rows = first_row + tl.arange(0, V_ROW_TILE)
+        v_iterations = 1 if ONE_TILE else tl.cdiv(rows_per_core, V_ROW_TILE)
+        for _ in tl.range(v_iterations):
+            valid = v_rows < last_row
+            mask = valid[:, None] & (kv_cols[None, :] < KV_SIZE)
+            values = tl.load(
+                input_ptr + v_rows[:, None] * TOTAL_SIZE + Q_SIZE + KV_SIZE + kv_cols[None, :],
+                mask=mask,
+                other=0,
+            )
+            tl.store(v_ptr + v_rows[:, None] * KV_SIZE + kv_cols[None, :], values, mask=mask)
+            v_rows += V_ROW_TILE
 
 
 @lru_cache(maxsize=None)
@@ -337,5 +403,13 @@ def fused_qkv_rmsnorm_rope(
         needs_qkv_rsqrt_refinement(soc),
         bool(tile),
         soc == ASCEND_950_SOC and not tile and row_tile == 1,
+        PACKED_INPUT=(
+            use_offline_prefill.get()
+            and is_a2_soc(soc)
+            and tokens >= 2048
+            and tokens % row_tile == 0
+            and qkv.dtype == torch.bfloat16
+            and (q_size, kv_size, row_tile) == (2048, 1024, 2)
+        ),
     )
     return q, k, v

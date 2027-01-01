@@ -101,6 +101,8 @@ def boot(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Any:
         )
         runner = Mock(
             _startup_repeat_routes=None,
+            offline_prefill=False,
+            offline_gmm=False,
             vllm_config=config,
             device=torch.device("cpu"),
             kv_cache=None,
@@ -135,6 +137,8 @@ def test_completed_plan_reuses_final_budget(boot: Any, tmp_path: Path) -> None:
     graph = cold.model_runner.graph_manager
     expected = 550 * MIB - 6 * 65536
     assert graph.extra_blocks == 6
+    assert "offline_prefill" not in graph.startup_plan_factors()
+    assert "offline_gmm" not in graph.startup_plan_factors()
     assert cold.determine_available_memory() == cold.determine_available_memory() == expected
     graph._capture_graphs.assert_called_once()
     assert not list(tmp_path.glob("startup_plan/*.json"))

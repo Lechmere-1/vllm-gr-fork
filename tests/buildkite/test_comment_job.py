@@ -17,6 +17,7 @@ from tools.pre_commit.check_buildkite_schema import SCHEMA
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
 SHA = "a" * 40
+TIERED_GATE = (REPO_ROOT / "tests/e2e/beam_recall_gate.py").read_bytes()
 
 
 @pytest.fixture  # type: ignore[misc]
@@ -61,7 +62,8 @@ def test_all_existing_commands_have_one_platform_image(
                 with pytest.raises(ValueError, match="conditions"):
                     selector["pipeline"](target, selectors, SHA)
                 continue
-            result = selector["pipeline"](target, selectors, SHA)
+            with patch.object(subprocess, "check_output", return_value=TIERED_GATE):
+                result = selector["pipeline"](target, selectors, SHA)
             validator.validate(result)
             image, job = result["steps"]
             assert image["key"] == job["depends_on"] == f"{device}-image-build"
@@ -72,6 +74,98 @@ def test_all_existing_commands_have_one_platform_image(
                 assert first == f"git rev-parse HEAD | grep -Fxq {SHA} || exit 1"
             assert "mirror_hardwares" not in job
             assert job.get("env") == original.get("env")
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "device,legacy,has_baseline",
+    [
+        ("cuda", True, False),
+        ("cuda", False, False),
+        ("npu", True, False),
+        ("npu", True, True),
+        ("npu", False, False),
+    ],
+)
+def test_manual_recall_uses_the_pinned_gate(
+    selector: dict[str, Any], device: str, legacy: bool, has_baseline: bool
+) -> None:
+    npu = device == "npu"
+    key = "npu-decode-benchmark" if npu else "decode-benchmark"
+    gate = (
+        b'calibrate = npu and os.environ.get("V1_RECALL_NPU_CALIBRATE")\nselected=GROUPS[ group ]'
+        if legacy
+        else b"RECALL_GATE_TIERS=1  # tiered Recall"
+    )
+    baseline = b"tests/baseline/beam_v1_recall_npu.json"
+    with patch.object(
+        subprocess, "check_output", side_effect=[gate, baseline if has_baseline else b""]
+    ) as git:
+        label = "NPU Decode benchmark" if npu else "Decode benchmark"
+        selectors = [key, label, f"nightly/{label} (L4 - label_cond, interactive)"]
+        _, job = selector["pipeline"](device, selectors, SHA)["steps"]
+    assert job["key"] == key
+    assert git.call_args_list[0].args[0] == ["git", "show", f"{SHA}:tests/e2e/beam_recall_gate.py"]
+    if npu and legacy:
+        git.assert_called_with(["git", "ls-tree", "--name-only", SHA, "--", baseline.decode()])
+    else:
+        assert git.call_count == 1
+    assert job["timeout_in_minutes"] == (360 if legacy else 90)
+    assert job["env"].get("V1_RECALL_NPU_CALIBRATE") == (
+        "1" if npu and legacy and not has_baseline else None
+    )
+    assert ("l4 and npu_test" if npu else "l4 and gpu_test") in job["command"]
+
+
+@pytest.mark.parametrize("device", ["cuda", "npu"])  # type: ignore[misc]
+@pytest.mark.parametrize("tier,level", [("ready", "l2"), ("merge", "l3")])  # type: ignore[misc]
+@pytest.mark.parametrize("legacy", [True, False])  # type: ignore[misc]
+def test_manual_recall_tiers_require_pinned_support(
+    selector: dict[str, Any], device: str, tier: str, level: str, legacy: bool
+) -> None:
+    key = "npu-decode-benchmark" if device == "npu" else "decode-benchmark"
+    tier_key = f"{level}-{key}"
+    gate = b"# RECALL_GATE_TIERS = 1" if legacy else TIERED_GATE
+    with patch.object(subprocess, "check_output", return_value=gate) as git:
+        if legacy:
+            for name in (tier_key, f"{tier}/{tier_key}"):
+                with pytest.raises(ValueError, match=f"Use /ci-{device} {key} for the full gate"):
+                    selector["pipeline"](device, [name], SHA)
+        else:
+            names = [tier_key, f"{tier}/{tier_key}"]
+            _, job = selector["pipeline"](device, names, SHA)["steps"]
+            assert job["key"] == tier_key
+            assert job["timeout_in_minutes"] == 90
+            assert "V1_RECALL_NPU_CALIBRATE" not in job.get("env", {})
+            marker = "npu_test" if device == "npu" else "gpu_test"
+            assert f"{level} and {marker}" in job["command"]
+    git.assert_called_once_with(["git", "show", f"{SHA}:tests/e2e/beam_recall_gate.py"])
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "device,key,label,other",
+    [
+        ("cuda", "decode-benchmark", "Decode benchmark", "unit-tests"),
+        ("npu", "npu-decode-benchmark", "NPU Decode benchmark", "l3-npu-e2e"),
+    ],
+)
+@pytest.mark.parametrize("tiered", [False, True])  # type: ignore[misc]
+def test_old_ready_recall_selectors_keep_other_jobs(
+    selector: dict[str, Any], device: str, key: str, label: str, other: str, tiered: bool
+) -> None:
+    event, env = payload()
+    env["BUILDKITE_PIPELINE_SLUG"] = f"vllm-gr-{device}-comment"
+    event["comment"]["body"] = (
+        f"/ci-{device} ready/{key}\n/ci-{device} {other}\n/ci-{device} ready/{label}"
+    )
+    target, selectors = selector["request"](event, env, SHA)
+    gate = TIERED_GATE if tiered else b"# RECALL_GATE_TIERS = 1\nRECALL_GATE_TIERS = 0"
+    with patch.object(subprocess, "check_output", return_value=gate) as git:
+        image, recall, extra = selector["pipeline"](target, selectors, SHA)["steps"]
+    git.assert_called_once_with(["git", "show", f"{SHA}:tests/e2e/beam_recall_gate.py"])
+    assert recall["key"] == (f"l2-{key}" if tiered else key)
+    assert recall["timeout_in_minutes"] == (90 if tiered else 360)
+    assert extra["key"] == other
+    assert recall["depends_on"] == extra["depends_on"] == image["key"]
 
 
 @pytest.mark.parametrize(
@@ -151,7 +245,8 @@ def test_mixed_comment_shares_one_image_per_platform(
     env["BUILDKITE_PIPELINE_SLUG"] = f"vllm-gr-{device}-comment"
     event["comment"]["body"] = body
     target, selectors = selector["request"](event, env, SHA)
-    result = selector["pipeline"](target, selectors, SHA)
+    with patch.object(subprocess, "check_output", return_value=b""):
+        result = selector["pipeline"](target, selectors, SHA)
     Draft7Validator(json.loads(SCHEMA.read_text(encoding="utf-8"))).validate(result)
     image, *jobs = result["steps"]
     assert image["key"] == f"{device}-image-build"
@@ -176,7 +271,8 @@ def test_ready_l3_label_reuses_merge_job(
         f"/ci-{device} {label}\n/ci-{device} {other}\n/ci-{device} {key}\n/ci-{device} ready/{label}"
     )
     target, selectors = selector["request"](event, env, SHA)
-    steps = selector["pipeline"](target, selectors, SHA)["steps"]
+    with patch.object(subprocess, "check_output", return_value=b""):
+        steps = selector["pipeline"](target, selectors, SHA)["steps"]
     assert [step["key"] for step in steps] == [f"{device}-image-build", key, other]
     assert steps[1]["depends_on"] == steps[0]["key"]
     assert "if" not in steps[1]

@@ -294,6 +294,9 @@ def _check_graph_bits(monkeypatch: pytest.MonkeyPatch) -> None:
         from vllm_ascend_native.attention.kv_cache import PagedKVCache
 
         mgr = _manager(m, device, 8, protected)
+        # Enable the offline fast path only on the protected side. It must
+        # still honor the reserved page instead of writing scratch slots.
+        mgr.runner.offline_prefill = protected
         owner: Any = PagedKVCache.__new__(PagedKVCache)
         owner.device, owner.num_blocks, owner.block_size = device, 8, 128
         mgr.runner.kv_cache = owner
@@ -318,6 +321,8 @@ def _check_graph_bits(monkeypatch: pytest.MonkeyPatch) -> None:
 
     for tensor in (query, key, value):
         tensor.normal_()
+    scratch_scatter = Mock(side_effect=AssertionError("unexpected scratch write"))
+    monkeypatch.setattr("vllm_ascend_native.ops.triton.paged_scatter.scatter_runs", scratch_scatter)
     runs = [capture(False), capture(True)]
     try:
         assert not runs[1][1].view(torch.int16).any().item()
