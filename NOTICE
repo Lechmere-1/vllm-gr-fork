@@ -281,6 +281,12 @@ vLLM-Ascend v0.30.0rc2, ops/triton/linearnorm/split_qkv_rmsnorm_rope.py
 https://github.com/vllm-project/vllm-ascend/blob/v0.30.0rc2/vllm_ascend/ops/triton/linearnorm/split_qkv_rmsnorm_rope.py
 The independent kernel uses the public Triton-Ascend 3.6.0.post2 runtime.
 
+The paired Q/K kernel in vllm_gr/platforms/npu/ops/paired_kv.py adapts
+the Q/K RMSNorm and NeoX RoPE math of the above GR kernel, originally
+derived from vLLM-Ascend v0.30.0rc2 at the path and revision cited above.
+It processes two rows together and writes K/V directly to paged Prefill
+or Beam Decode caches. The same Apache-2.0 license and notices apply.
+
 Static/SuperKernel and Ascend 950 capability integration reference:
 vLLM-Ascend v0.34.0rc1 (Apache License 2.0), compilation/compiler_interface.py,
 compilation/static_kernel.py, compilation/acl_graph.py and device/hardware.py:

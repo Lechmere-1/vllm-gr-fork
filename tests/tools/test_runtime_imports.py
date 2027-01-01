@@ -67,6 +67,7 @@ def test_kernel_exceptions_are_specific(tmp_path: Path) -> None:
     for filename in (
         "vllm_gr/ops/cuda/op.py",
         "vllm_gr/platforms/npu/gr/beam/catalog_scoring.py",
+        "vllm_gr/platforms/npu/ops/paired_kv.py",
         "vllm_gr/platforms/npu/ops/repeat_delta_kernel.py",
         "vllm_gr/v1/worker/cuda/beam_final_output.py",
         "vllm_ascend_native/ops/triton/beam_kernel.py",
@@ -77,6 +78,9 @@ def test_kernel_exceptions_are_specific(tmp_path: Path) -> None:
         assert check(tmp_path, "from base64 import b64encode", filename) == 1
     assert check(tmp_path, text, "vllm_gr/ops/cuda_other/op.py") == 1
     assert check(tmp_path, text, "vllm_gr/platforms/npu/ops/other.py") == 1
+    slices = "from triton.language.extra.cann.extension import extract_slice, insert_slice"
+    assert check(tmp_path, slices, "vllm_gr/platforms/npu/ops/paired_kv.py") == 0
+    assert check(tmp_path, slices, "vllm_gr/platforms/npu/ops/paired_kv_helper.py") == 1
     assert check(tmp_path, text, "vllm_ascend_native/ops/triton/other.py") == 1
     assert check(tmp_path, "from triton import jit", "vllm_gr/v1/worker/cuda/other.py") == 1
 

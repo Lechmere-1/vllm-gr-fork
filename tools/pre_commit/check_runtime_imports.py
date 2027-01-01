@@ -25,6 +25,8 @@ HUB_APIS = {
 TRITON_KERNELS = {
     "vllm_gr/platforms/npu/gr/beam/catalog_mask.py",
     "vllm_gr/platforms/npu/gr/beam/catalog_scoring.py",
+    # The paired kernel and its JIT helper use Triton-Ascend CANN slice intrinsics.
+    "vllm_gr/platforms/npu/ops/paired_kv.py",
     "vllm_gr/platforms/npu/ops/repeat_delta_kernel.py",
     "vllm_gr/v1/attention/backends/beam_prefix_kernels.py",
     "vllm_gr/v1/attention/backends/beam_short_suffix.py",

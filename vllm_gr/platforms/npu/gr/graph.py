@@ -19,6 +19,8 @@ from .runtime import use_offline_beam_kernels
 
 
 def build_graph_manager(runner, gr, options, *, constrained=False):
+    from vllm.config import CompilationMode
+
     config = runner.vllm_config
     deployment = gr.deployment
     table = runtime_constraint_table(gr)
@@ -47,4 +49,58 @@ def build_graph_manager(runner, gr, options, *, constrained=False):
         prefix_caching=deployment.prefix_policy != "off",
         piecewise_supported=lambda: projection_capabilities(runner.get_model()).piecewise_capture,
     )
-    return AscendGraphManager(runner, settings, options, constrained=constrained)
+
+    enabled = (
+        settings.offline
+        and settings.offline_beam
+        and getattr(config.model_config.hf_text_config, "qk_norm", True)
+        and settings.width == 128
+        and all(w == 128 for w in settings.widths)
+        and 1 <= settings.max_batch <= 8
+        and settings.steps == 2
+        and getattr(getattr(config, "compilation_config", None), "mode", None)
+        == CompilationMode.VLLM_COMPILE
+        and (getattr(config, "additional_config", None) or {}).get("ascend_fused_qkv", True) is True
+    )
+    if enabled:
+        from .capture_view import uses_ascend_norms
+
+        enabled = uses_ascend_norms(config)
+    manager = _PairedGraphManager if enabled else AscendGraphManager
+    return manager(runner, settings, options, constrained=constrained)
+
+
+class _PairedGraphManager(AscendGraphManager):
+    """Use a per-capture view, leaving the serving runner and module tree untouched."""
+
+    def startup_plan_factors(self):
+        factors = super().startup_plan_factors()
+        from .capture_view import paired_model
+
+        if self.use_zero_page and paired_model(self.runner, self.device) is not None:
+            factors["paired_kv_policy"] = "paired-kv-v1"
+        return factors
+
+    def _capture(self, entry, metadata):
+        if self.use_zero_page and self.steps == 2:
+            from copy import copy
+
+            from .capture_view import capture_view
+
+            variant = capture_view(self, entry, metadata)
+            if variant is not None:
+                from vllm.logger import init_logger
+
+                scope = copy(self)
+                scope.runner = copy(self.runner)
+                scope.runner.model = variant
+                AscendGraphManager._capture(scope, entry, metadata)
+                entry.paired_kv = True
+                init_logger(f"vllm.{__name__}").info(
+                    "Paired KV capture layout=%s rows=%d",
+                    getattr(entry, "layout", "decode"),
+                    len(entry.ids),
+                )
+                return
+        super()._capture(entry, metadata)
+        entry.paired_kv = False
