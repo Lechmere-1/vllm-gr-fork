@@ -25,7 +25,7 @@ settings and supported combinations, see
 ### Decode attention
 
 - [CUDA Beam Decode attention](feature/cuda_decode_attention.md) follows the shared prompt pages and per-beam suffix KV through attention and the final merge.
-- [Ascend Beam Decode execution](feature/npu_decode_execution.md) covers xLLM XAttention, parent KV reordering and output ownership.
+- [Ascend Beam Decode execution](feature/npu_decode_execution.md) covers ops-rec XAttention, parent KV reordering and output ownership.
 
 ### KV and memory
 

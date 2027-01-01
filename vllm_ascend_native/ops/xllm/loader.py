@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 
-"""Shared lazy loader for the xLLM Ascend operator binding."""
+"""Shared lazy loader for the ops-rec Ascend operator library."""
 
 from __future__ import annotations
 
-import ctypes
-from importlib import import_module
-from types import ModuleType
+from typing import Any
+
+from .ops_rec_loader import custom_ops, has_op, reason
 
 REQUIRED_OPS = (
     "cache_unshared_kv",
@@ -19,37 +19,23 @@ REQUIRED_OPS = (
 )
 
 
-def load_xllm_ops() -> None:
-    """Best-effort preload for installations exposing a separate xLLM library."""
-    try:
-        ctypes.CDLL("libxllm_ops.so", mode=ctypes.RTLD_GLOBAL)
-    except OSError:
-        # The CANN OPP package may instead resolve its library via the binding.
-        pass
-
-
-def custom_ops() -> ModuleType | None:
-    """Resolve the Python binding without compiling an extension at runtime."""
-    try:
-        return import_module("custom_ops_lib")
-    except (ImportError, OSError):
-        load_xllm_ops()
-        try:
-            return import_module("custom_ops_lib")
-        except (ImportError, OSError):
-            return None
-
-
-def has_op(name: str) -> bool:
-    module = custom_ops()
-    return module is not None and callable(getattr(module, name, None))
-
-
-def require_ops(*names: str) -> ModuleType:
+def require_ops(*names: str) -> Any:
+    """Return the operator facade, or explain which part of it is unavailable."""
     module = custom_ops()
     if module is None:
-        raise RuntimeError("Ascend requires the xLLM custom_ops_lib binding and CANN operators")
-    missing = [name for name in names if not callable(getattr(module, name, None))]
+        raise RuntimeError(
+            _with_reason("Ascend requires the ops-rec operator wheel and CANN operators")
+        )
+    missing = [name for name in names if not has_op(name)]
     if missing:
-        raise RuntimeError(f"xLLM custom_ops_lib does not export {', '.join(missing)}")
+        raise RuntimeError(_with_reason(f"ops_rec does not register {', '.join(missing)}"))
     return module
+
+
+def _with_reason(message: str) -> str:
+    """Append the loader's diagnosis so the caller sees the original cause."""
+    detail = reason()
+    return f"{message}: {detail}" if detail else message
+
+
+__all__ = ["REQUIRED_OPS", "custom_ops", "has_op", "reason", "require_ops"]

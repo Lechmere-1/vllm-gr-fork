@@ -3,9 +3,10 @@
 """Compatibility checks for the first independent Ascend runtime stack."""
 
 import os
+import sys
 from functools import wraps
 
-from vllm_ascend_native.runtime.soc import is_supported_soc
+from vllm_ascend_native.runtime.soc import is_a2_soc, is_supported_soc
 
 
 def check_runtime() -> None:
@@ -24,6 +25,26 @@ def check_device() -> None:
     soc = torch.npu.get_soc_version()
     if not is_supported_soc(soc):
         raise RuntimeError(f"The native Ascend backend does not support SoC {soc}")
+    built_soc = os.environ.get("OPS_REC_BUILT_SOC")
+    if (built_soc == "ascend910b" and not is_a2_soc(soc)) or (
+        built_soc == "ascend950" and soc != 260
+    ):
+        raise RuntimeError(f"The image was built for {built_soc} but the bound SoC is {soc}")
+
+    expected_variant = "atlas_a2" if is_a2_soc(soc) else "atlas_950"
+    loaded = sys.modules.get("ops_rec")
+    if loaded is not None:
+        selected = getattr(loaded, "_variant", "unknown")
+        if selected != expected_variant:
+            raise RuntimeError(
+                f"ops_rec selected {selected} for SoC {soc}; expected {expected_variant}"
+            )
+    # Keep the validated image default. A child process importing a custom
+    # module may need the exact canonical family used by the installer.
+    forced = os.environ.get("OPS_REC_FORCE_BUILD_VER")
+    if built_soc in ("ascend910b", "ascend950") and forced == built_soc:
+        return
+    os.environ["OPS_REC_FORCE_BUILD_VER"] = expected_variant
 
 
 def install_npu_allocator_compat() -> bool:

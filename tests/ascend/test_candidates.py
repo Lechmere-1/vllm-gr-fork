@@ -1889,7 +1889,9 @@ def test_low_mass_singleton_loses_to_confident_parent(compact: bool) -> None:
         backend.close()
 
 
-def _check_xllm_rank_ids(device: torch.device, compact: bool, dtype: torch.dtype) -> None:
+def _check_xllm_rank_ids(
+    device: torch.device, compact: bool, dtype: torch.dtype, vocab_size: int = 512
+) -> None:
     from vllm_ascend_native.beam.state import BeamState, advance_beams
 
     workspace = None
@@ -1900,7 +1902,7 @@ def _check_xllm_rank_ids(device: torch.device, compact: bool, dtype: torch.dtype
 
         workspace = BeamAdvanceWorkspace(1, 2, 2, 3, device)
     backend = AscendConstraintBackend(
-        _table([[(11, 7, 101), (11, 7, 102), (53, 137, 221)]]),
+        _table([[(11, 7, 101), (11, 7, 102), (53, 137, 221)]], vocab_size=vocab_size),
         device=device,
         max_top_k=2,
         max_rows=2,
@@ -1919,7 +1921,7 @@ def _check_xllm_rank_ids(device: torch.device, compact: bool, dtype: torch.dtype
         # The level's fallback ID (101) is legal for the first parent only.
         # It must neither replace 221 nor occupy both slots of the first row.
         for value, temp in ((-torch.inf, 1.0), (torch.finfo(dtype).min, 1.0), (-4.0, 1.25e-38)):
-            full = torch.full((2, 512), -10.0, dtype=dtype)
+            full = torch.full((2, vocab_size), -10.0, dtype=dtype)
             full[:, [101, 102, 221]] = torch.tensor([[10, value, 0], [9, 0, 9]], dtype=dtype)
             for singleton in (False, True):
                 if singleton:
@@ -2013,9 +2015,12 @@ def test_rank_ids_survive_extreme_logits_and_temperatures(
 @pytest.mark.npu_test  # type: ignore[misc]
 @pytest.mark.parametrize("compact", [False, True])  # type: ignore[misc]
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])  # type: ignore[misc]
-def test_real_xllm_rank_ids(compact: bool, dtype: torch.dtype) -> None:
+# Rows wider than 16384 elements leave the Ascend 950 vector path and stream
+# through the scalar one, so the wide case exercises that path as well.
+@pytest.mark.parametrize("vocab_size", [512, 32768])  # type: ignore[misc]
+def test_real_xllm_rank_ids(compact: bool, dtype: torch.dtype, vocab_size: int) -> None:
     require_npu()
-    _check_xllm_rank_ids(torch.device("npu:0"), compact, dtype)
+    _check_xllm_rank_ids(torch.device("npu:0"), compact, dtype, vocab_size)
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
@@ -2463,9 +2468,14 @@ def test_constrained_topk_requires_native_binding(monkeypatch: pytest.MonkeyPatc
     from vllm_ascend_native.ops.xllm import loader as xllm
 
     table = _table()
-    for binding in (None, SimpleNamespace(), SimpleNamespace(rec_constrained_topk=None)):
+    monkeypatch.setattr(xllm, "custom_ops", lambda: None)
+    monkeypatch.setattr(xllm, "has_op", lambda name: False)
+    with pytest.raises(RuntimeError, match="requires the ops-rec"):
+        AscendConstraintBackend(table, device=torch.device("cpu"), max_top_k=2, max_rows=2)
+    for binding in (SimpleNamespace(), SimpleNamespace(rec_constrained_topk=None)):
         monkeypatch.setattr(xllm, "custom_ops", Mock(return_value=binding))
-        with pytest.raises(RuntimeError, match="custom_ops_lib"):
+        monkeypatch.setattr(xllm, "has_op", lambda name: callable(getattr(binding, name, None)))
+        with pytest.raises(RuntimeError, match="does not register rec_constrained_topk"):
             AscendConstraintBackend(table, device=torch.device("cpu"), max_top_k=2, max_rows=2)
 
 
@@ -2476,6 +2486,7 @@ def test_constrained_topk_native_dispatch(monkeypatch: pytest.MonkeyPatch) -> No
 
     op = Mock(side_effect=_fused_candidate_set_op)
     monkeypatch.setattr(xllm, "custom_ops", lambda: SimpleNamespace(rec_constrained_topk=op))
+    monkeypatch.setattr(xllm, "has_op", lambda name: name == "rec_constrained_topk")
     table = _table()
     backend = AscendConstraintBackend(table, device=torch.device("cpu"), max_top_k=2, max_rows=2)
     try:

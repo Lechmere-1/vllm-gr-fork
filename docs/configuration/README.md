@@ -354,12 +354,12 @@ See [Resolved plan](../design/feature/ascend_kv_startup_plan.md#resolved-plan).
 
 ### xLLM fixed-width Beam decision
 
-Ascend Beam Decode always uses xLLM XAttention. After the forward pass,
-`gr.npu_xllm_beam_decision` (default `true`) lets the runner use xLLM to
+Ascend Beam Decode always uses ops-rec XAttention. After the forward pass,
+`gr.npu_xllm_beam_decision` (default `true`) lets the runner use ops-rec to
 select surviving beams and reorder their suffix KV. Set it to `false` to
 use the standard ModelRunner V2 decision for every step.
 
-The xLLM decision operators require 1 to 48 requests and a fixed Beam width
+The ops-rec decision operators require 1 to 48 requests and a fixed Beam width
 W. Every step must use the same W and take W candidates per parent. The
 request must also return W sequences. The runner checks each Decode step
 separately against these additional limits.
@@ -370,7 +370,7 @@ separately against these additional limits.
 | Final | W is a multiple of 32 up to 1024. There is no KV copy. |
 
 Prefill and ineligible steps use the standard decision. For example, with
-W = 16 and enough buffer space, xLLM can select intermediate beams while
+W = 16 and enough buffer space, the ops-rec operators can select intermediate beams while
 the standard decision selects the final results. Exact score ties can
 change which beams survive. See [KV reorder](../design/feature/npu_decode_execution.md#kv-reorder)
 for the operator sequence.

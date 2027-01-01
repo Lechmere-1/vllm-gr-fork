@@ -28,7 +28,7 @@ steps:
         build.pull_request.labels includes "nightly-test" ||
         build.pull_request.labels includes "weekly-test"))
     agents:
-      # Build the ARM64 xLLM operators and Python binding on a native host.
+      # Build the ARM64 ops-rec operator wheel on a native host.
       queue: arm64_cpu_queue_premerge
     env:
       VLLM_GR_NPU_PIP_INDEX_URL: "https://pypi.tuna.tsinghua.edu.cn/simple"

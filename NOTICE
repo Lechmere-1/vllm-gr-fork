@@ -270,9 +270,9 @@ and were investigated against vLLM-Ascend commit 65cfb06d07df9954bad4ddaa7d9e4f1
 (Apache License 2.0):
 https://github.com/vllm-project/vllm/tree/v0.34.0
 https://github.com/vllm-project/vllm-ascend/tree/65cfb06d07df9954bad4ddaa7d9e4f1fb18b84be
-The native runner implements these contracts independently and uses the xLLM
-custom_ops_lib ABI at commit 6bda7623e4b07374e936d91a5b2dde9242c656f8:
-https://github.com/xLLM-AI/xllm-ops/tree/6bda7623e4b07374e936d91a5b2dde9242c656f8
+The native runner implements these contracts independently and uses the
+ops-rec operator schemas at commit 9203d49180cde30684038a97c7f65a40b17378ea:
+https://gitcode.com/Ascend/ops-rec/tree/9203d49180cde30684038a97c7f65a40b17378ea
 
 The A2 QKV split, Q/K RMSNorm and NeoX RoPE SIMD kernel in
 vllm_ascend_native/ops/triton/qkv_kernel.py is adapted from

@@ -480,7 +480,8 @@ def test_slice_cache_uses_admitted_decode_shapes(
         ((64, 64, 64), (64, 128, 128), True),  # Scalar K can exceed the beam width.
         ((64, 64, 64), (64, 256, 256), True),
         ((64, 64, 64), (64, 192, 192), False),  # An unsupported scalar is not a range.
-        ((64, 64, 64), (64, 512, 512), False),
+        ((64, 64, 64), (64, 512, 512), True),
+        ((64, 64, 64), (64, 1024, 1024), False),
         ((64, 64, 64), (64, 64, 64), False),  # Both limits are below 128.
     ],
 )

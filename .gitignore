@@ -235,6 +235,9 @@ results/
 # setuptools-scm generated version file
 vllm_gr/_version.py
 
+# ops-rec checkouts cloned by tools/npu/install_ops_rec.sh
+/third_party/ops-rec-*/
+
 # AI coding assistants
 .claude/
 .codex/

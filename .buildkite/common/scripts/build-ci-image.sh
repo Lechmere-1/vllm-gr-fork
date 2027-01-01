@@ -24,8 +24,8 @@ case "${1:-cuda}" in
     image="${repository}:vllm-gr-npu-${BUILDKITE_COMMIT}-a2"
     dockerfile="docker/Dockerfile.npu.ci"
     npu_build_files=(docker/npu-ci.hcl docker/ascend/pip-install.sh docker/ascend/runtime-constraints.txt
-      docker/ascend/triton-torch-cxx20.patch docker/ascend/xllm-ops-info.patch
-      tools/npu/build_xllm_binding.py tools/packaging/apply_gr_cli_patch.py
+      docker/ascend/triton-torch-cxx20.patch tools/npu/ops_rec_env.sh
+      tools/packaging/apply_gr_cli_patch.py
       docs/cli/patches/vllm-0.36.0-gr-cli.patch)
     ;;
   *) echo "Usage: $0 [cuda|npu]" >&2; exit 2 ;;

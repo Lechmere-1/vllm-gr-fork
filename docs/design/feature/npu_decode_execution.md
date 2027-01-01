@@ -25,8 +25,9 @@ and the winning tokens.
 The native attention backend uses paged fused infer attention for Prefill.
 For each Beam Decode step, `cache_unshared_kv` appends new keys and values to
 the suffix bank. `x_attention` reads the shared paged prompt and each beam's
-suffix together. The operator binding checks the row count, KV geometry,
-block table and Decode step before launching.
+suffix together. Both operators come from the ops-rec wheel on
+`torch.ops.ops_rec`; the binding checks the row count, KV geometry, block
+table and Decode step before launching.
 
 ### KV reorder
 
@@ -155,7 +156,7 @@ capture size, no LoRA adapters and no speculative decoding.
 
 See [Ascend execution limits](../../configuration/README.md#ascend-npu-execution-limits)
 for supported requests and [Beam decision settings](../../configuration/README.md#xllm-fixed-width-beam-decision)
-for the steps that can use xLLM selection after XAttention.
+for the steps that can use ops-rec selection after ops-rec XAttention.
 
 ## Performance
 

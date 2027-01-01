@@ -913,7 +913,8 @@ _FLASH_BACKENDS = pytest.mark.parametrize("backend", ["flashinfer", "reference_t
 
 @pytest.mark.l2  # type: ignore[misc]
 @pytest.mark.parametrize(  # type: ignore[misc]
-    "backend,top_k", [("flashinfer", 256), ("reference_topk", 128), ("unavailable", 128)]
+    "backend,top_k",
+    [("flashinfer", 256), ("flashinfer", 512), ("reference_topk", 128), ("unavailable", 128)],
 )
 @pytest.mark.parametrize("scaled", [False, True])  # type: ignore[misc]
 def test_flash_sliced_prunes_only_strict_losers(
@@ -1007,7 +1008,7 @@ def test_flash_sliced_prunes_only_strict_losers(
     if backend == "reference_topk":
         assert calls == [(rows, vocab - 2 * cols)]
     elif backend == "flashinfer":
-        assert flash_slice_calls == [(6, (512, 1037), 256, True)]
+        assert flash_slice_calls == [(6, (512, 1037), top_k, True)]
 
 
 @_FLASH_BACKENDS  # type: ignore[misc]

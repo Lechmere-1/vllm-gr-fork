@@ -111,6 +111,7 @@ for path in (
     "vllm_ascend_native/graph/manager.py",
     "vllm_ascend_native/ops/xllm/loader.py",
     "vllm_ascend_native/ops/xllm/xattention.py",
+    "vllm_ascend_native/ops/xllm/ops_rec_loader.py",
 ):
     if not (install_dir / path).is_file():
         raise SystemExit(f"file missing from installed wheel: {path}")

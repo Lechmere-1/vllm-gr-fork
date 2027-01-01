@@ -34,14 +34,14 @@ the platform in the process.
 Check the revisions in the [NPU image](../docker/Dockerfile.npu.ci)
 and the [runtime version checks](../vllm_gr/platforms/compat.py) together on upgrades.
 The current image builds vLLM `v0.36.0` (`770a0d5e`) with the empty target
-and xLLM operators from `6bda7623`.
+and the Beam operators from ops-rec `9203d491`.
 
 | Upstream source or interface | Local adaptation |
 | --- | --- |
 | vLLM `platforms/interface.py` and `v1/worker/worker_base.py` | [Platform](platform.py) selects the native worker and maps the previous worker path. [Worker](worker/worker.py) initializes one Ascend rank and owns device teardown. |
 | vLLM `v1/core/sched/output.py` and `v1/outputs.py` | [Model runner](worker/model_runner.py) builds native empty outputs. Async Beam completion implements `AsyncModelRunnerOutput`. |
 | vLLM `v1/attention/backend.py` and `v1/kv_cache_interface.py` | [Attention](attention/backend.py) handles paged Prefill KV. [Graph management](graph/manager.py) keeps capture and replay buffers alive. |
-| xLLM operator schemas | [Operator loading](ops/xllm/loader.py), [XAttention](ops/xllm/xattention.py) and [Beam selection](ops/xllm/beam.py) adapt Decode inputs and reorder suffix KV. |
+| ops-rec operator schemas | [Operator loading](ops/xllm/loader.py), [XAttention](ops/xllm/xattention.py) and [Beam selection](ops/xllm/beam.py) adapt Decode inputs and reorder suffix KV. |
 
 See [UPSTREAM.md](UPSTREAM.md) for the tracked hardware helper, manual
 ports and focused upgrade tests.

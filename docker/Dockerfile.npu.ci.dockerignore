@@ -10,8 +10,8 @@
 !setup.py
 !tools/packaging/git_version.py
 !tools/packaging/apply_gr_cli_patch.py
-!tools/npu/build_xllm_binding.py
 !docs/cli/patches/vllm-0.36.0-gr-cli.patch
+!tools/npu/ops_rec_env.sh
 !requirements/
 !vllm_gr/
 !vllm_ascend_native/

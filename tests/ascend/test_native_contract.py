@@ -5,10 +5,13 @@
 from __future__ import annotations
 
 import importlib
+import os
+import subprocess
 import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any, Self
 from unittest.mock import Mock
@@ -31,6 +34,16 @@ def native(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
     before_imports = set(sys.modules)
     events = []
     state = SimpleNamespace(distributed=False, workspace=False)
+    # Image build settings must not leak into host contract tests; the cases
+    # that exercise them set them explicitly.
+    monkeypatch.delenv("OPS_REC_BUILT_SOC", raising=False)
+    # The runtime under test assigns OPS_REC_FORCE_BUILD_VER directly. A key
+    # that is absent when the test starts leaves monkeypatch nothing to undo,
+    # so the variable is cleared and restored by hand, at this fixture's own
+    # teardown, before a child process of a later test inherits it.
+    forced_before = os.environ.get("OPS_REC_FORCE_BUILD_VER")
+    os.environ.pop("OPS_REC_FORCE_BUILD_VER", None)
+    monkeypatch.delitem(sys.modules, "ops_rec", raising=False)
 
     def module(name: str, **attrs: Any) -> Any:
         result = ModuleType(name)
@@ -293,6 +306,10 @@ def native(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
         events=events,
         state=state,
     )
+    if forced_before is None:
+        os.environ.pop("OPS_REC_FORCE_BUILD_VER", None)
+    else:
+        os.environ["OPS_REC_FORCE_BUILD_VER"] = forced_before
     # A first import in the worker can bind the Torch double in shared
     # constraint scoring. Leave pre-existing modules for real-tensor tests.
     for key in sys.modules.keys() - before_imports:
@@ -698,9 +715,151 @@ def test_worker_rejects_wrong_rank_and_soc(native: SimpleNamespace) -> None:
     native.distributed.init_distributed_environment.assert_not_called()
 
 
-def test_runtime_accepts_ascend_950_soc(native: SimpleNamespace) -> None:
-    native.npu.get_soc_version.return_value = 260
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("built_soc", "soc", "accepted"),
+    [
+        ("ascend910b", 220, True),
+        ("ascend910b", 260, False),
+        ("ascend950", 260, True),
+        ("ascend950", 220, False),
+    ],
+)
+def test_runtime_checks_soc_against_the_image_build_target(
+    native: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    built_soc: str,
+    soc: int,
+    accepted: bool,
+) -> None:
+    monkeypatch.setenv("OPS_REC_BUILT_SOC", built_soc)
+    os.environ["OPS_REC_FORCE_BUILD_VER"] = built_soc
+    native.npu.get_soc_version.return_value = soc
+    assert native.runtime.is_a2_soc(soc) is (soc == 220)
+    if accepted:
+        native.runtime.check_device()
+    else:
+        with pytest.raises(RuntimeError, match=f"built for {built_soc} but the bound SoC is {soc}"):
+            native.runtime.check_device()
+    assert os.environ["OPS_REC_FORCE_BUILD_VER"] == built_soc
+
+
+@pytest.mark.parametrize("soc", [220, 260])  # type: ignore[misc]
+def test_runtime_accepts_either_soc_without_a_build_target(
+    native: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, soc: int
+) -> None:
+    native.npu.get_soc_version.return_value = soc
+    # The runtime assigns this key, and ``native`` restores what it found at
+    # teardown. A monkeypatch record taken in between would delete the key
+    # again when pytest undoes it after that restoration, so that a following
+    # module would not see the value the image exported.
+    os.environ["OPS_REC_FORCE_BUILD_VER"] = "ascend950"
+    monkeypatch.setenv("SOC_VERSION", "Ascend950DT_9572")
+    monkeypatch.delitem(sys.modules, "ops_rec", raising=False)
+
     native.runtime.check_device()
+
+    expected = "atlas_a2" if soc == 220 else "atlas_950"
+    assert os.environ["OPS_REC_FORCE_BUILD_VER"] == expected
+
+    wheel = ModuleType("ops_rec")
+    wheel.__dict__["_variant"] = expected
+    monkeypatch.setitem(sys.modules, "ops_rec", wheel)
+    native.runtime.check_device()
+
+
+@pytest.mark.parametrize("soc, family", [(220, "atlas_a2"), (260, "atlas_950")])  # type: ignore[misc]
+def test_runtime_preserves_the_probed_family_for_a_child_import(
+    native: SimpleNamespace, tmp_path: Path, soc: int, family: str
+) -> None:
+    # A custom module may accept only the canonical names used by the installer.
+    (tmp_path / "ops_rec.py").write_text(
+        "import os\n"
+        "_variant = os.environ['OPS_REC_FORCE_BUILD_VER']\n"
+        "if _variant not in ('atlas_a2', 'atlas_950'):\n"
+        "    raise ImportError(_variant)\n",
+        encoding="utf-8",
+    )
+    native.npu.get_soc_version.return_value = soc
+    os.environ["OPS_REC_FORCE_BUILD_VER"] = family
+    native.runtime.check_device()
+    selected = subprocess.check_output(
+        [sys.executable, "-E", "-S", "-c", "import ops_rec; print(ops_rec._variant)"],
+        cwd=tmp_path,
+        text=True,
+    )
+    assert selected.strip() == family
+
+
+@pytest.fixture  # type: ignore[misc]
+def inherited_forced_chip(inherited: str | None) -> Iterator[None]:
+    """Stand in for a host that exports, or does not export, the forced chip.
+
+    The test requests this fixture before ``native``, so it is set up first
+    and torn down last: the check below sees what the ``native`` teardown
+    left behind.
+    """
+    original = os.environ.get("OPS_REC_FORCE_BUILD_VER")
+    if inherited is None:
+        os.environ.pop("OPS_REC_FORCE_BUILD_VER", None)
+    else:
+        os.environ["OPS_REC_FORCE_BUILD_VER"] = inherited
+    try:
+        yield
+        assert os.environ.get("OPS_REC_FORCE_BUILD_VER") == inherited
+    finally:
+        if original is None:
+            os.environ.pop("OPS_REC_FORCE_BUILD_VER", None)
+        else:
+            os.environ["OPS_REC_FORCE_BUILD_VER"] = original
+
+
+@pytest.mark.parametrize("inherited", [None, "ascend950"])  # type: ignore[misc]
+def test_native_restores_the_forced_chip_variable_after_the_test(
+    inherited_forced_chip: None, native: SimpleNamespace, inherited: str | None
+) -> None:
+    # The runtime assigns the variable for the chip it bound; the fixture
+    # puts back the state it found, including an absent key.
+    native.runtime.check_device()
+    assert os.environ["OPS_REC_FORCE_BUILD_VER"] == "atlas_a2"
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("soc", "selected", "expected"),
+    [(220, "atlas_950", "atlas_a2"), (260, "atlas_a2", "atlas_950")],
+)
+def test_runtime_rejects_a_loaded_ops_rec_variant_for_another_soc(
+    native: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    soc: int,
+    selected: str,
+    expected: str,
+) -> None:
+    native.npu.get_soc_version.return_value = soc
+    wheel = ModuleType("ops_rec")
+    wheel.__dict__["_variant"] = selected
+    monkeypatch.setitem(sys.modules, "ops_rec", wheel)
+    # A complete registration namespace cannot make the wrong adapter valid.
+    native.torch.ops = SimpleNamespace(
+        ops_rec=SimpleNamespace(
+            **{
+                name: Mock()
+                for name in (
+                    "cache_unshared_kv",
+                    "x_attention",
+                    "select_unshared_kv",
+                    "beam_search_group",
+                    "beam_search_rec_final_select",
+                    "rec_constrained_topk",
+                )
+            }
+        )
+    )
+
+    with pytest.raises(
+        RuntimeError,
+        match=f"ops_rec selected {selected}.*SoC {soc}.*{expected}",
+    ):
+        native.runtime.check_device()
 
 
 def test_worker_rejects_gloo_fallback(native: SimpleNamespace) -> None:

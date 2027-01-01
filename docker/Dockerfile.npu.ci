@@ -45,15 +45,15 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 
 # Keep the pinned source retrieval separate from the expensive compilation.
 # A matching local source snapshot may override this stage via --build-context.
-FROM ${NATIVE_VLLM_IMAGE} AS xllm-source
+FROM ${NATIVE_VLLM_IMAGE} AS ops-rec-source
 
 SHELL ["/bin/bash", "-eo", "pipefail", "-c"]
-RUN git init /xllm-source \
-    && git -C /xllm-source remote add origin https://github.com/xLLM-AI/xllm-ops.git \
-    && git -C /xllm-source fetch --depth 1 origin 6bda7623e4b07374e936d91a5b2dde9242c656f8 \
-    && git -C /xllm-source checkout --detach FETCH_HEAD \
-    && git -C /xllm-source submodule update --init third_party/catlass third_party/pto-isa \
-    && git -C /xllm-source rev-parse HEAD > /xllm-source/.vllm-gr-source-revision
+RUN git init /ops-rec-source \
+    && git -C /ops-rec-source remote add origin https://gitcode.com/Ascend/ops-rec.git \
+    && git -C /ops-rec-source fetch --depth 1 origin 9203d49180cde30684038a97c7f65a40b17378ea \
+    && git -C /ops-rec-source checkout --detach FETCH_HEAD \
+    && git -C /ops-rec-source submodule update --init \
+    && git -C /ops-rec-source rev-parse HEAD > /ops-rec-source/.vllm-gr-source-revision
 
 FROM ${NATIVE_VLLM_IMAGE} AS npu-ci
 
@@ -82,29 +82,53 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 
 # Keep the selected custom operators cached independently of GR source edits.
 # Explicit SOC selection avoids querying physical devices during image builds.
-COPY tools/npu/build_xllm_binding.py docker/ascend/xllm-ops-info.patch /opt/ascend-build/
 ARG ASCEND_SOC=ascend910b
-RUN --mount=type=bind,from=xllm-source,source=/xllm-source,target=/opt/xllm-source \
-    read -r source_revision < /opt/xllm-source/.vllm-gr-source-revision \
-    && test "$source_revision" = 6bda7623e4b07374e936d91a5b2dde9242c656f8 \
-    && cp -a /opt/xllm-source /tmp/xllm-ops \
-    && cd /tmp/xllm-ops \
-    && git apply /opt/ascend-build/xllm-ops-info.patch \
+RUN --mount=type=bind,from=ops-rec-source,source=/ops-rec-source,target=/opt/ops-rec-source \
+    read -r source_revision < /opt/ops-rec-source/.vllm-gr-source-revision \
+    && test "$source_revision" = 9203d49180cde30684038a97c7f65a40b17378ea \
+    && cp -a /opt/ops-rec-source /tmp/ops-rec \
+    && cd /tmp/ops-rec \
     && source "${ASCEND_TOOLKIT_HOME}/set_env.sh" \
-    && case "${ASCEND_SOC}" in ascend910b|ascend950) ;; *) exit 1 ;; esac \
-    && bash build.sh -c "${ASCEND_SOC}" -n 'beam_search_group;cache_unshared_kv;onerec_final_beam_select;rec_constrained_top_k;select_unshared_kv;x_attention' \
-        --no-build-transformer --no-build-flash \
-    && ln -s "${ASCEND_HOME_PATH}/opp/vendors/custom_xllm_math" /opt/xllm-opp \
-    && test -d /opt/xllm-opp/op_api/lib \
-    && printf '%s\n' /opt/xllm-opp/op_api/lib > /etc/ld.so.conf.d/xllm-ops.conf \
-    && ldconfig \
-    && cd test/python_test \
-    && TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 /opt/ascend-build/build_xllm_binding.py bdist_wheel \
-    && cp dist/custom_ops-*.whl /opt/ascend-build/ \
-    && cd /opt && rm -rf /tmp/xllm-ops
-RUN env -u PYTHONPATH python3 -m pip install --no-cache-dir --no-deps --force-reinstall /opt/ascend-build/custom_ops-*.whl \
-    && python3 -c "from importlib.util import find_spec; assert find_spec('custom_ops_lib') is not None"
-ENV ASCEND_CUSTOM_OPP_PATH=/opt/xllm-opp
+    && case "${ASCEND_SOC}" in \
+        ascend910b) socs=atlas_a2 ;; \
+        ascend950) socs=atlas_950 ;; \
+        *) exit 1 ;; \
+    esac \
+    && bash build.sh --socs "${socs}" --install \
+    && printf '%s\n' "$source_revision" > /opt/ops-rec-built-revision \
+    && printf '%s\n' "${socs}" > /opt/ops-rec-built-socs \
+    && cd /opt && rm -rf /tmp/ops-rec
+
+# The image builds the adapter and the operator package of one chip family.
+# ops-rec picks that family at import time from this variable, SOC_VERSION or
+# acl.get_soc_name(); pin it to the family the image carries so that an import
+# cannot select a family whose operators are absent and register nothing.
+ENV OPS_REC_FORCE_BUILD_VER=${ASCEND_SOC}
+
+ENV OPS_REC_BUILT_SOC=${ASCEND_SOC}
+
+# Login shells must not source the wheel's env_setup.sh, which enables
+# errexit in that shell. Record the operator paths it exports in a profile
+# snippet that only assigns ASCEND_CUSTOM_OPP_PATH, and stamp the wheel with
+# the source revision and chip variant that built it.
+# For non-login shells, Python supplies the same defaults unless the caller
+# already selected another ops-rec wheel or chip with load_ops_rec_env.
+COPY tools/npu/ops_rec_env.sh /opt/vllm-gr-ops-rec-env.sh
+RUN source /opt/vllm-gr-ops-rec-env.sh \
+    && package_dir="$(python3 -c 'import importlib.util, os; \
+        print(os.path.dirname(importlib.util.find_spec("ops_rec").origin))')" \
+    && test -f "${package_dir}/env_setup.sh" \
+    && read -r built_revision < /opt/ops-rec-built-revision \
+    && read -r built_socs < /opt/ops-rec-built-socs \
+    && ops_rec_family_is_complete "${package_dir}" "${built_socs}" \
+    && ops_rec_stamp_build "${package_dir}" "${built_revision}" "${built_socs}" \
+    && ops_rec_stamp_matches "${package_dir}" "${built_revision}" "${built_socs}" \
+    && OPS_REC_PKG_DIR="${package_dir}" ops_rec_profile_snippet > /etc/profile.d/ops-rec-env.sh \
+    && unset ASCEND_CUSTOM_OPP_PATH \
+    && source /etc/profile.d/ops-rec-env.sh \
+    && test -n "${ASCEND_CUSTOM_OPP_PATH}" \
+    && ops_rec_write_image_pth "$(dirname "${package_dir}")" \
+    && rm /opt/vllm-gr-ops-rec-env.sh
 
 WORKDIR /opt/vllm-gr
 COPY LICENSE NOTICE README.md MANIFEST.in pyproject.toml setup.py ./
@@ -180,7 +204,14 @@ actual = {name: version(name) for name in pins}
 assert actual == pins, (actual, pins)
 assert find_spec('vllm_ascend') is None
 assert not any(d.metadata['Name'].lower().replace('_', '-') == 'vllm-ascend' for d in distributions())
-assert all(find_spec(name) is not None for name in ('torch_npu', 'custom_ops_lib'))
+assert all(find_spec(name) is not None for name in ('torch_npu', 'ops_rec'))
+# The wheel must carry the adapter and the operators of the family that
+# ops-rec selects in this image. The module is not imported here: that needs
+# the device, and an import without these files registers no operator.
+variant = {'ascend910b': 'a2', 'ascend950': '950'}[os.environ['OPS_REC_FORCE_BUILD_VER']]
+package = Path(find_spec('ops_rec').origin).parent
+assert (package / f'ops_rec_atlas_{variant}.so').is_file(), sorted(p.name for p in package.iterdir())
+assert (package / 'opp' / f'atlas_{variant}' / 'vendors').is_dir()
 assert any(e.name == 'vllm_gr_ascend' and e.value == 'vllm_gr.platforms.npu:register'
            for e in entry_points(group='vllm.platform_plugins'))
 gr_deps = {r.name.lower().replace('_', '-'): str(r.specifier)

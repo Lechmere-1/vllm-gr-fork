@@ -1590,7 +1590,7 @@ def _seed_flash_slice_kernel(
     tl.store(repair_flag + row, 1)
 
 
-_FLASH_SLICE_TOP_K = (128, 256)
+_FLASH_SLICE_TOP_K = (128, 256, 512)
 
 
 def _flash_slice_rows_supported(rows: int) -> bool:

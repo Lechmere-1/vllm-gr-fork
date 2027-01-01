@@ -117,12 +117,15 @@ class AscendModelRunner:
         stage_adapter: StageAdapter | None = None,
         beam_provider: ConstraintProvider | None = None,
         unquantized_moe: bool | None = None,
+        offline_prefill: bool = False,
     ) -> None:
         self.vllm_config = vllm_config
         self.device = device
         self.stage_adapter = stage_adapter
         self.beam_provider = beam_provider
         self.unquantized_moe = unquantized_moe
+        self.offline_prefill = offline_prefill
+        self.offline_gmm = False
         self._replay_error = beam_provider.replay_error if beam_provider else RuntimeError
         self.model: Module | None = None
         self.model_memory_usage = 0
@@ -210,6 +213,10 @@ class AscendModelRunner:
                 process_weights_after_loading(model, model_config, target_device)
                 gc.collect()
                 torch.npu.empty_cache()
+                if self.offline_prefill:
+                    from ..ops.long_gemm import configure_projection
+
+                    self.offline_gmm = configure_projection(model)
                 self.model = model.eval()
         finally:
             # Construction registers layers even if loading fails before self.model is set.

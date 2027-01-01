@@ -225,6 +225,7 @@ def test_xllm_group_reorder_and_terminal_with_invalid_candidates(
         beam_search_rec_final_select=Mock(side_effect=_beam_search_rec_final_select_torch),
     )
     monkeypatch.setattr(xllm, "custom_ops", lambda: binding)
+    monkeypatch.setattr(xllm, "has_op", lambda name: callable(getattr(binding, name, None)))
     _exercise_fixed_width(torch.device("cpu"), invalid=True, track_parents=track_parents)
     binding.beam_search_group.assert_called_once()
     binding.select_unshared_kv.assert_called_once()
@@ -236,6 +237,7 @@ def test_xllm_group_reorder_and_terminal_with_invalid_candidates(
 def test_group_preserves_history_for_unaligned_final(monkeypatch: pytest.MonkeyPatch) -> None:
     binding = SimpleNamespace(beam_search_group=_beam_search_group_torch)
     monkeypatch.setattr(xllm, "custom_ops", lambda: binding)
+    monkeypatch.setattr(xllm, "has_op", lambda name: callable(getattr(binding, name, None)))
     tokens = torch.arange(16, dtype=torch.int32).view(1, 16, 1)
     state = BeamState(
         tokens,

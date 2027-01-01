@@ -33,7 +33,7 @@ or the [Ascend system tests](../../../tests/e2e/test_onerec_public_api_npu.py).
 ### Ascend test runtime
 
 Use the [Ascend A2 image](../../getting_started/installation/npu.md#build-the-a2-image)
-or an equivalent native runtime with the xLLM operators already installed.
+or an equivalent native runtime with the ops-rec operators already installed.
 Run from the checkout root on a device assigned by the scheduler.
 
 ```bash

@@ -57,7 +57,7 @@ def uploader(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         (b"vllm_gr/platforms/npu/gr/worker.py", {"npu"}),
         (b"vllm_ascend_native/worker/model_runner.py", {"npu"}),
         (b"vllm_ascend_native/ops/triton/beam_kernel.py", {"npu"}),
-        (b"tools/npu/build_xllm_binding.py", {"npu"}),
+        (b"tools/npu/install_ops_rec.sh", {"npu"}),
         (b"vllm_gr/v1/worker/musa/worker.py", set()),
         (b"vllm_gr/engine_extra/startup.py", set()),
         (b"tests/v1/engine/test_engine.py", set()),
